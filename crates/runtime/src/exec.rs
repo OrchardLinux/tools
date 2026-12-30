@@ -186,10 +186,16 @@ fn release_info(rel: &Release) -> orchard_flow::ReleaseInfo {
         version: rel.version.clone(),
         account_user: rel.account_user.clone(),
         account_pin: rel.account_pin,
-        ready: rel.ready.is_some(),
-        // A release names no boards yet: every one is for every board of
-        // its architecture.
-        boards: Vec::new(),
+        // A system with its own kernel isn't started by the install:
+        // nothing of it says that it is up.
+        ready: rel.ready.is_some() && !rel.finishes_itself(),
+        boards: rel.boards.clone(),
+        no_account: rel.no_account,
+        access: match rel.access {
+            crate::release::Access::Ssh => orchard_flow::WayIn::Ssh,
+            crate::release::Access::Adb => orchard_flow::WayIn::Adb,
+        },
+        own_kernel: rel.finishes_itself(),
     }
 }
 

@@ -46,7 +46,10 @@ and touches nothing on USB: `--demo=fresh` (the default), `--demo=existing`
 stays), `--demo=shrink` (no room), `--demo=erase` (no room, iPadOS is erased),
 `--demo=retry` (the first start fails), `--demo=lost` (it doesn't come back on
 USB until its plug is put in again), `--demo=phone32` (an iPhone 5, from
-its own iOS) or `--demo=firetv` (a Fire TV Stick).
+its own iOS), `--demo=firetv` (a Fire TV Stick), or a system that sets no
+account (`--demo=no-account`), lets this computer in by USB debugging
+(`--demo=usb-debugging`), brings its own kernel (`--demo=own-kernel`) or all
+three, as an Android image does (`--demo=android`).
 
 What it prints fits the terminal's width, as it is at that moment (`COLUMNS`
 where it is set, else the terminal's own): long lines are wrapped between

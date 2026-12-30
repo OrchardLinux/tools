@@ -142,7 +142,10 @@ thread_local! {
 /// - `retry`: the first start of the install system doesn't work;
 /// - `lost`: the start comes back only once the plug was put in again;
 /// - `phone32`: an iPhone 5 on its own iOS, taken into kDFU from there;
-/// - `firetv`: a Fire TV Stick in download mode.
+/// - `firetv`: a Fire TV Stick in download mode;
+/// - `no-account`, `usb-debugging`, `own-kernel`: the system sets no
+///   account; lets this computer in by USB debugging; brings its own
+///   kernel. `android`: all three, as an Android image has them.
 pub fn play(case: &str) -> bool {
     // A demo is on: nothing real is touched from here.
     seal();
@@ -160,6 +163,8 @@ pub fn play(case: &str) -> bool {
             }
         }
         "firetv" => set("ORCHARD_DEMO_DEVICE", "firetv"),
+        "no-account" | "usb-debugging" | "own-kernel" => set("ORCHARD_DEMO_RELEASE", case),
+        "android" => set("ORCHARD_DEMO_RELEASE", "no-account usb-debugging own-kernel"),
         _ => return false,
     }
     set(
@@ -409,7 +414,21 @@ fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution], termi
         None => flow.systems.first(),
     }?;
     let version = if terminal { RELEASE_VERSION.to_owned() } else { String::new() };
-    Some(orchard_flow::ReleaseInfo { name: system.name.clone(), version, account_user: Some("tablet".into()), account_pin: true, ready: terminal, ..Default::default() })
+    // ORCHARD_DEMO_RELEASE: what the release declares ([`play`]).
+    let declared = std::env::var("ORCHARD_DEMO_RELEASE").unwrap_or_default();
+    let says = |what: &str| declared.split_whitespace().any(|word| word == what);
+    let own_kernel = says("own-kernel");
+    Some(orchard_flow::ReleaseInfo {
+        name: system.name.clone(),
+        version,
+        account_user: Some("tablet".into()),
+        account_pin: true,
+        ready: terminal && !own_kernel,
+        no_account: says("no-account"),
+        access: if says("usb-debugging") { orchard_flow::WayIn::Adb } else { orchard_flow::WayIn::Ssh },
+        own_kernel,
+        ..Default::default()
+    })
 }
 
 /// ORCHARD_DEMO_SPLIT=interrupted: whether this resize is the one a

@@ -154,11 +154,13 @@ impl Observer for Bridge {
     }
     fn system(&mut self, system: &orchard_runtime::distributions::Distribution) {
         assets::WORDMARK.set(system.wordmark.clone().map(String::into_bytes));
-        // --demo with ORCHARD_DEMO_OWN_KERNEL=1: the chosen system as one that
-        // brings its own kernel, has no account here and takes USB debugging
-        // (an Android image), to click through its screens.
-        if DEMO.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("ORCHARD_DEMO_OWN_KERNEL").is_some() {
-            *SYSTEM_ACCOUNT.lock().unwrap() = Some(SystemAccount { user: String::new(), pin: false, none: true, adb: true, own_kernel: true });
+        // --demo with ORCHARD_DEMO_RELEASE: what the chosen system's release
+        // declares, in the words of the terminal's demo cases ("no-account
+        // usb-debugging own-kernel" is an Android image), to click through
+        // its screens.
+        if let Some(declared) = std::env::var("ORCHARD_DEMO_RELEASE").ok().filter(|_| DEMO.load(std::sync::atomic::Ordering::Relaxed)) {
+            let says = |what: &str| declared.split_whitespace().any(|word| word == what);
+            *SYSTEM_ACCOUNT.lock().unwrap() = Some(SystemAccount { user: "tablet".into(), pin: true, none: says("no-account"), adb: says("usb-debugging"), own_kernel: says("own-kernel") });
             return;
         }
         // The account form's defaults from its release, read off this thread.

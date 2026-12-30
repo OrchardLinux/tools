@@ -419,6 +419,11 @@ fn the_chosen_device_is_waited_for_by_name() {
 /// that `ends` so draws it: `each` gets what led there, the flow and its
 /// step.
 fn walked(ends: EndsAt, demo: bool, each: &mut dyn FnMut(String, &Program, &Flow, &Step)) {
+    walked_with(&|_| {}, ends, demo, each)
+}
+
+/// [`walked`], for a release changed by `kind`.
+fn walked_with(release: &dyn Fn(&mut orchard_flow::ReleaseInfo), ends: EndsAt, demo: bool, each: &mut dyn FnMut(String, &Program, &Flow, &Step)) {
     use UsbMode::*;
     for app in [App::Installer, App::Launcher] {
         for helper in [None, Some(Helper::Ramdisk)] {
@@ -469,6 +474,7 @@ fn walked(ends: EndsAt, demo: bool, each: &mut dyn FnMut(String, &Program, &Flow
                 events.push(("Attached(other,Normal)".into(), vec![Event::Attached { device: other, mode: Normal }]));
                 for (label, sent) in events {
                     let mut flow = flow_of(state.clone(), at, helper);
+                    release(flow.release.as_mut().expect("a release"));
                     flow.options.quiet_fetches = true;
                     flow.options.leaves_proxy = app == App::Launcher;
                     flow.options.only_room = ends == EndsAt::Room;
@@ -493,9 +499,29 @@ fn walked(ends: EndsAt, demo: bool, each: &mut dyn FnMut(String, &Program, &Flow
 /// something runs that ends them, named here.
 #[test]
 fn every_state_after_every_usb_event_says_something_and_can_be_left() {
+    says_and_can_be_left(&|_| {});
+}
+
+/// The same for a release of each kind a system may declare: no account,
+/// USB debugging as the way in, its own kernel, and all three (Android).
+#[test]
+fn every_state_says_something_and_can_be_left_for_a_release_of_each_kind() {
+    use orchard_flow::WayIn;
+    let kinds: [fn(&mut orchard_flow::ReleaseInfo); 4] = [
+        |r| r.no_account = true,
+        |r| r.access = WayIn::Adb,
+        |r| r.own_kernel = true,
+        |r| (r.no_account, r.access, r.own_kernel) = (true, WayIn::Adb, true),
+    ];
+    for kind in kinds {
+        says_and_can_be_left(&kind);
+    }
+}
+
+fn says_and_can_be_left(kind: &dyn Fn(&mut orchard_flow::ReleaseInfo)) {
     let mut wrong = Vec::new();
     let mut rows = 0;
-    walked(EndsAt::Started, false, &mut |what, program, flow, shown| {
+    walked_with(kind, EndsAt::Started, false, &mut |what, program, flow, shown| {
         rows += 1;
         let local = Local { account: AccountAt::Done, ..Local::default() };
         let says = shown.end.is_some() || shown.ask != Ask::Nothing || matches!(&shown.live, Some(Live::Now(text) | Live::At(text, _) | Live::Percent(text, _) | Live::Fetching(text, _)) if !text.is_empty());

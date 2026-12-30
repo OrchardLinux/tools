@@ -4355,7 +4355,7 @@ fn secrets_never_show_in_a_formatted_effect_state_or_event() {
 // ---- The release, as the flow knows it ----
 
 fn release_of(name: &str) -> ReleaseInfo {
-    ReleaseInfo { name: name.into(), version: "3.2".into(), account_user: Some("tablet".into()), account_pin: true, ready: true, boards: Vec::new() }
+    ReleaseInfo { name: name.into(), version: "3.2".into(), account_user: Some("tablet".into()), account_pin: true, ready: true, ..Default::default() }
 }
 
 /// The screens read the release from the flow: the chosen system's, and
@@ -4405,6 +4405,48 @@ fn a_release_for_other_boards_stops_at_the_device() {
     // The launcher installs nothing: a release is none of its business.
     let (flow, _) = steps(App::Launcher, vec![Event::Started, device, Event::Release(only(&["n41"]))]);
     assert!(matches!(flow.state, State::Found { .. }));
+}
+
+/// A system without an account: the flow's account says so by itself the
+/// moment the form is there and the release is read, whichever comes
+/// first, keeps the answer for this computer's way in, and is ready to
+/// install without anything typed.
+#[test]
+fn a_system_without_an_account_fills_the_flows_account_itself() {
+    let release = || ReleaseInfo { no_account: true, access: WayIn::Adb, ..release_of("Android") };
+    let account = |flow: &Flow| match &flow.state {
+        State::CreateAccount { account, .. } => account.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut flow = Flow { state: create_account(), ..Flow::new() };
+    flow.release = Some(release());
+    let (flow, _) = step(App::Installer, flow, Event::Timeout);
+    assert!(account(&flow).none && account(&flow).valid() && !account(&flow).ssh);
+    // The release read while the form is open.
+    let (flow, _) = step(App::Installer, Flow { state: create_account(), ..Flow::new() }, Event::Release(release()));
+    assert!(account(&flow).none);
+    // USB debugging allowed: kept, and nothing typed counts.
+    let typed = Account { username: "tablet".into(), password: "typed".into(), ssh: true, ..Account::default() };
+    let (flow, _) = step(App::Installer, flow, Event::EditAccount(typed));
+    assert_eq!(account(&flow), Account { ssh: true, none: true, ..Account::default() });
+    // Any other release: the form is the person's.
+    let (flow, _) = step(App::Installer, Flow { state: create_account(), ..Flow::new() }, Event::Release(release_of("Omarchy A")));
+    assert!(!account(&flow).none && !account(&flow).valid());
+}
+
+/// A system with its own kernel doesn't go into a disk file, which the
+/// install's kernel would have to start: the flow stops with the reason.
+#[test]
+fn a_system_with_its_own_kernel_is_not_for_a_disk_file() {
+    let own = ReleaseInfo { own_kernel: true, ..release_of("Android") };
+    let device = seen(on(ipad6(), "16.5"), UsbMode::Normal);
+    let mut flow = Flow::new();
+    flow.disk_install = true;
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::Started, device.clone(), Event::Release(own.clone())]);
+    assert!(matches!(&flow.state, State::Unsupported { not_for: Some(not_for), .. } if not_for.why == "Android brings its own kernel, which a disk file on this computer can't start. Install it on the device."), "{:?}", flow.state);
+    // On the device itself it goes on.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, device, Event::Release(own)]);
+    assert!(matches!(flow.state, State::Found { .. }), "{:?}", flow.state);
 }
 
 // ---- What the command line does without asking ----

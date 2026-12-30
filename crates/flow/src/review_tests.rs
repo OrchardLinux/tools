@@ -862,6 +862,25 @@ fn way(app: App, flow: &Flow, started: &[Effect]) -> Option<Way> {
 /// over there. Nothing waits for good without one of them.
 #[test]
 fn every_state_leads_on_after_every_usb_event() {
+    leads_on_with(&|_| {});
+}
+
+/// The same for a release of each kind a system may declare: no account,
+/// USB debugging as the way in, its own kernel, and all three (Android).
+#[test]
+fn every_state_leads_on_for_a_release_of_each_kind() {
+    let kinds: [fn(&mut ReleaseInfo); 4] = [
+        |r| r.no_account = true,
+        |r| r.access = WayIn::Adb,
+        |r| r.own_kernel = true,
+        |r| (r.no_account, r.access, r.own_kernel) = (true, WayIn::Adb, true),
+    ];
+    for kind in kinds {
+        leads_on_with(&|flow| kind(flow.release.as_mut().expect("a release")));
+    }
+}
+
+fn leads_on_with(with: &dyn Fn(&mut Flow)) {
     let mut stuck = Vec::new();
     let mut counted = std::collections::BTreeMap::new();
     for app in [App::Installer, App::Launcher] {
@@ -882,6 +901,7 @@ fn every_state_leads_on_after_every_usb_event() {
                     let mut flow = at(state.clone(), mode);
                     flow.options.helper = helper;
                     flow.companion = true;
+                    with(&mut flow);
                     // (The round that told Linux to restart: it was sent.)
                     flow.linux_restart_sent = name == "Round/Install/linux/started";
                     let (flow, effects) = run(app, flow, events);

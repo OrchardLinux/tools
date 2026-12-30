@@ -841,6 +841,30 @@ pub struct ReleaseInfo {
     /// architecture (an image with one device's own kernel). Empty: every
     /// board.
     pub boards: Vec<String>,
+    /// The system has no account for the installer to set (`account =
+    /// false` under `[install]`): the account's step has no form, and the
+    /// flow's account is [`Account::none`].
+    pub no_account: bool,
+    /// How this computer is let in, where the person allows it.
+    pub access: WayIn,
+    /// The system brings its own kernel (`base = "none"`): the install
+    /// writes it and the device restarts; nothing starts it here.
+    pub own_kernel: bool,
+}
+
+/// How a system lets this computer in ([`Account::ssh`] allows it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WayIn {
+    /// With this computer's SSH keys.
+    #[default]
+    Ssh,
+    /// By USB debugging, with this computer's adb key.
+    Adb,
+}
+
+/// Why a system with its own kernel doesn't go into a disk file.
+pub fn no_disk_text(system: &str) -> String {
+    format!("{system} brings its own kernel, which a disk file on this computer can't start. Install it on the device.")
 }
 
 impl ReleaseInfo {
@@ -3269,6 +3293,7 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     settle_quiet(&mut flow, &mut effects);
     asked_for(app, &mut flow, &mut effects);
     keep_answered(&mut flow, on_form);
+    no_account(&mut flow);
     // What a running Linux asks or refuses belongs to the round that
     // found it running; its name, to the device while it runs it.
     if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Installed), .. }) {
@@ -3363,6 +3388,20 @@ fn keep_answered(flow: &mut Flow, on_form: bool) {
             flow.answered = Some((device.clone(), account.clone()));
         }
         _ => {}
+    }
+}
+
+/// A system without an account for the installer to set: the flow's
+/// account says so by itself, whatever opened the form or was typed into
+/// it, so nobody answers what isn't asked.
+fn no_account(flow: &mut Flow) {
+    if !flow.release.as_ref().is_some_and(|release| release.no_account) {
+        return;
+    }
+    if let State::CreateAccount { account, .. } | State::ConfirmErase { account, .. } = &mut flow.state {
+        if !account.none {
+            *account = Account { ssh: account.ssh, none: true, ..Account::default() };
+        }
     }
 }
 
@@ -5352,7 +5391,13 @@ fn not_for_device(flow: &mut Flow) {
         let release = flow.release.as_ref().filter(|r| !r.has_board(&device.board))?;
         Some(NotFor { system: release.name.clone(), why: format!("{} {} is for these boards: {}.", release.name, release.version, release.boards.join(", ")) })
     };
-    if let Some(not_for) = by_list.or_else(by_release) {
+    // A disk file's system is started from the file by the install's own
+    // kernel; a system that brings its kernel can't be.
+    let by_disk = || {
+        let release = flow.release.as_ref().filter(|r| r.own_kernel && flow.disk_install)?;
+        Some(NotFor { system: release.name.clone(), why: no_disk_text(&release.name) })
+    };
+    if let Some(not_for) = by_list.or_else(by_release).or_else(by_disk) {
         flow.state = State::Unsupported { device, not_for: Some(not_for) };
     }
 }
