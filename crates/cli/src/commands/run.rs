@@ -16,7 +16,6 @@ use orchard_boards::data::firmware::Inputs;
 use orchard_boards::{pack, peripheral};
 use orchard_cache::store::Store;
 use orchard_cache::{Code, Context, Error, Result};
-use orchard_device::host::M1n1Proxy;
 use orchard_device::select::{Choice, Selector};
 use orchard_device::session::Session;
 use orchard_device::{deadline::Deadline, usb};
