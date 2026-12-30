@@ -186,10 +186,16 @@ fn release_info(rel: &Release) -> orchard_flow::ReleaseInfo {
         version: rel.version.clone(),
         account_user: rel.account_user.clone(),
         account_pin: rel.account_pin,
-        ready: rel.ready.is_some(),
-        // A release names no boards yet: every one is for every board of
-        // its architecture.
-        boards: Vec::new(),
+        // A system with its own kernel isn't started by the install:
+        // nothing of it says that it is up.
+        ready: rel.ready.is_some() && !rel.finishes_itself(),
+        boards: rel.boards.clone(),
+        no_account: rel.no_account,
+        access: match rel.access {
+            crate::release::Access::Ssh => orchard_flow::WayIn::Ssh,
+            crate::release::Access::Adb => orchard_flow::WayIn::Adb,
+        },
+        own_kernel: rel.finishes_itself(),
     }
 }
 
@@ -1378,6 +1384,13 @@ impl Executor {
         }
         if let Some(platform) = &self.platform {
             rel.set_platform(platform.clone());
+        }
+        // A root for some boards is never written to another: its platforms
+        // cover no other board.
+        if !rel.boards.is_empty() {
+            for platform in &mut rel.platforms {
+                platform.boards.retain(|b| rel.boards.contains(b));
+            }
         }
         // Asked for, they win over a release's own too.
         if let Some((_, tools)) = self.install_tools.as_ref().filter(|(for_arm, _)| *for_arm == arm) {

@@ -219,6 +219,10 @@ const U_BOOT: &str = "u-boot";
 /// Why an install into partitions that stay stops on a receiver without it.
 const IN_PLACE_UNSUPPORTED: &str = "This system's install tools can't install into the partitions this device keeps. Nothing was changed; a newer release of the system can.";
 /// Why a whole-disk install stops on an install system without `erase`.
+/// The receiver's feature: a plan whose `finish` is `own` (a system that
+/// brings its own kernel and finishing program, [`Release::finishes_itself`]).
+const OWN_FINISH: &str = "own-finish";
+const OWN_FINISH_UNSUPPORTED: &str = "This Orchard build's install tools can't install a system that brings its own kernel. Nothing was changed; a newer Orchard build can.";
 const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
 
 /// An install into a disk file (`--disk`) goes only into that file. The
@@ -1104,6 +1108,14 @@ impl Worker {
         let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
         let devicetree = self.executor.devicetree(&device.board)?;
         let mut plan = build_plan(&release, &gpt, &devicetree, &map, &platform.layer, (mixin.len() as u64, &mixin_sha), self.in_place.as_ref())?;
+        // A system that finishes itself: only a receiver that runs its
+        // program gets the plan; an older one would look for Python in it.
+        if release.finishes_itself() {
+            if !self.session()?.info()?.features.iter().any(|f| f == OWN_FINISH) {
+                return Err(Fail::Other(Error::new(Code::Unsupported, OWN_FINISH_UNSUPPORTED)));
+            }
+            plan["finish"] = json!("own");
+        }
         if !erase.is_empty() {
             plan["erase"] = json!(erase);
         }
@@ -1111,8 +1123,13 @@ impl Worker {
             orchard_cache::note!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
             plan["kernel_package"] = kernel_package_plan(pkg);
         }
-        if let Some(a) = plan.get_mut("account").filter(|a| a.is_object()) {
+        if let Some(a) = plan.get_mut("account").filter(|a| a.is_object() && release.access == crate::release::Access::Ssh) {
             self.ssh_access(a, account, &device)?;
+        }
+        // USB debugging, where that is the system's way in and it was
+        // chosen: this computer's adb key, for the system's finishing program.
+        if release.access == crate::release::Access::Adb && account.ssh {
+            plan["usb_debugging"] = json!({"key": crate::adb_key::here()?});
         }
         // The started system says when it is ready (orchard's install step adds that to it).
         if let Some(ready) = release.ready.as_ref().filter(|_| self.disk.is_none()) {

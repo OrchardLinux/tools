@@ -9,6 +9,9 @@ const PARTLY_WRITTEN: &str = "iOS and its data are untouched. The Linux partitio
 /// How long an iPhone 5 may take back into its iOS.
 const BACK_IN_IOS: f32 = 300.;
 
+/// Where a device is after the install of a system with its own kernel.
+const OWN_KERNEL_RESTARTS: &str = "Your iPad restarts into iPadOS.";
+
 pub fn step(cx: &Cx) -> Step {
     let flow = cx.flow;
     let name = cx.system();
@@ -77,6 +80,11 @@ fn installed(cx: &Cx, device: &orchard_flow::Device, name: &str) -> Step {
     if let Some(line) = orchard_flow::after_install(model) {
         return end(Close { note: line.to_owned(), ..Close::default() });
     }
+    // A system with its own kernel is written, not started: the device
+    // restarts into its own system, and a launch starts the new one.
+    if flow.release.as_ref().is_some_and(|release| release.own_kernel) {
+        return end(Close { commands: vec![("Start it", "orchard launch".to_owned())], note: cx.says(OWN_KERNEL_RESTARTS), ..Close::default() });
+    }
     // The system says when it is up, where its release has it do so.
     let listens = flow.release.as_ref().is_some_and(|release| release.ready) && cx.program.ready > 0;
     if listens && !flow.system_ready && cx.local.seconds < cx.program.ready as f32 {
@@ -92,7 +100,9 @@ fn installed(cx: &Cx, device: &orchard_flow::Device, name: &str) -> Step {
         (true, false) => close.warns = Some(format!("{name} hasn't said yet that it is up. Look at the screen of your {}.", cx.word())),
         _ => {}
     }
-    let account = flow.answered.as_ref().map(|(_, account)| account).filter(|account| account.ssh);
+    // (USB debugging has no sign-in to name: adb finds the device itself.)
+    let by_ssh = flow.release.as_ref().is_none_or(|release| release.access == orchard_flow::WayIn::Ssh);
+    let account = flow.answered.as_ref().map(|(_, account)| account).filter(|account| account.ssh && by_ssh);
     if let Some(account) = account {
         close.commands.push(("Sign in", orchard_flow::ssh_command(&account.username, flow.ssh_name.as_deref())));
     }
@@ -102,4 +112,41 @@ fn installed(cx: &Cx, device: &orchard_flow::Device, name: &str) -> Step {
     }
     close.note = own.unwrap_or_else(|| if flow.whole_ipad { cx.says(orchard_flow::RESTART_WITHOUT_IPADOS) } else { String::new() });
     end(close)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::flow_view::tests::{device, flow, program};
+    use super::super::flow_view::{view, End, Local};
+    use orchard_flow::{Account, App, State, WayIn};
+
+    /// A system with its own kernel is installed, not started: the end
+    /// names the launch, waits for nothing and gives no SSH sign-in.
+    #[test]
+    fn a_system_with_its_own_kernel_ends_installed_with_the_launch() {
+        let mut flow = flow(State::Starting { device: device(), title: "Android".into() });
+        flow.release = Some(orchard_flow::ReleaseInfo { name: "Android".into(), no_account: true, access: WayIn::Adb, own_kernel: true, ..Default::default() });
+        flow.answered = Some((device(), Account { ssh: true, none: true, ..Account::default() }));
+        let mut listens = program(App::Installer);
+        listens.ready = 90;
+        let step = view(&flow, &listens, &Local::default());
+        let Some(End::Done(close)) = &step.end else { panic!("{step:?}") };
+        assert_eq!(close.commands, [("Start it", "orchard launch".to_owned())]);
+        assert_eq!((close.says.as_str(), close.note.as_str(), &close.warns), ("", "Your iPad restarts into iPadOS.", &None));
+    }
+
+    /// SSH's sign-in is named only where SSH is the system's way in.
+    #[test]
+    fn usb_debugging_has_no_ssh_sign_in_at_the_end() {
+        let ends = |access| {
+            let mut flow = flow(State::Starting { device: device(), title: "Omarchy A".into() });
+            flow.release = Some(orchard_flow::ReleaseInfo { name: "Omarchy A".into(), access, ..Default::default() });
+            flow.answered = Some((device(), Account { username: "tablet".into(), ssh: true, ..Account::default() }));
+            let step = view(&flow, &program(App::Installer), &Local::default());
+            let Some(End::Done(close)) = step.end else { panic!("{step:?}") };
+            close.commands.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(ends(WayIn::Ssh), ["Sign in", "After a restart"]);
+        assert_eq!(ends(WayIn::Adb), ["After a restart"]);
+    }
 }

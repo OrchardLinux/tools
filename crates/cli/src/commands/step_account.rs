@@ -20,19 +20,34 @@ fn known(cx: &Cx) -> Known {
         pin: answers.pin.clone(),
         ssh: answers.ssh,
         access: super::account_step::access_title(release),
+        none: no_account(cx),
     }
 }
 
 /// The account the flags give whole: nobody is asked.
 fn given(cx: &Cx) -> Option<(Account, String)> {
+    // Without an account and without a way in, the flow's own account is it.
+    if no_account(cx) && account_step(cx).is_none() {
+        return None;
+    }
     let form = Form::new(known(cx));
     form.answered().then(|| (form.account(), form.answer()))
+}
+
+/// The release sets no account ([`orchard_flow::ReleaseInfo::no_account`]).
+fn no_account(cx: &Cx) -> bool {
+    cx.flow.release.as_ref().is_some_and(|release| release.no_account)
 }
 
 /// What the account's step asks for a release: the one place that says
 /// whether there is a form at all (a release may set none).
 fn account_step(cx: &Cx) -> Option<Ask> {
-    cx.flow.release.as_ref()?;
+    let release = cx.flow.release.as_ref()?;
+    // No account to set: the one question left is letting this computer
+    // in, where the system has a way for it that needs no account.
+    if release.no_account && release.access != orchard_flow::WayIn::Adb {
+        return None;
+    }
     Some(Ask::Account { known: known(cx), needs: meanwhile(cx) })
 }
 
@@ -46,7 +61,8 @@ pub fn asking(cx: &Cx) -> Option<Step> {
     }
     let open = cx.local.account == AccountAt::Asking;
     let goes_on = match &flow.state {
-        State::CreateAccount { account, .. } => !account.valid(),
+        // (Without an account the flow's is valid by itself: the way in is asked.)
+        State::CreateAccount { account, .. } => !account.valid() || account.none,
         State::EnteringKdfu { left: true, problem: None, .. } => true,
         State::DfuAgain { why: Again::Retry, recovery: None, by_hand: false, .. } => open && flow.start_problem.is_some(),
         _ => false,
@@ -98,7 +114,8 @@ pub fn step(cx: &Cx) -> Step {
     };
     // The account the flags give: its own step, and the flow's from here.
     if let (Some((account, answer)), State::CreateAccount { account: has, .. }) = (given(cx), &flow.state) {
-        step.said.insert(0, Said { key: "account".into(), what: What::Answered("Account".into(), answer) });
+        let title = if no_account(cx) { super::account_step::access_title(flow.release.as_ref()) } else { "Account" };
+        step.said.insert(0, Said { key: "account".into(), what: What::Answered(title.into(), answer) });
         if *has != account {
             // A step of its own: what a step sends goes out once.
             step.key.push_str(" account");
@@ -263,6 +280,36 @@ mod tests {
         // Answered: the failed start is the question now.
         let done = view(&failed, &program(App::Installer), &Local { account: AccountAt::Done, ..Local::default() });
         assert_eq!(done.id, StepId::StartFailed);
+    }
+
+    /// A system without an account has no form: the start is the step. One
+    /// whose way in is USB debugging asks that alone, and the flags answer it.
+    #[test]
+    fn a_system_without_an_account_asks_at_most_for_usb_debugging() {
+        use orchard_flow::WayIn;
+        let of = |access| {
+            let mut flow = starting();
+            flow.release = Some(orchard_flow::ReleaseInfo { name: "Android".into(), no_account: true, access, ..Default::default() });
+            flow.state = State::CreateAccount { device: device(), account: Account { none: true, ..Account::default() }, env: None, erase_approved: false, slow: false };
+            flow
+        };
+        let step = view(&of(WayIn::Ssh), &program(App::Installer), &Local::default());
+        assert_eq!((step.ask.clone(), step.send.is_empty()), (Ask::Nothing, true), "{step:?}");
+        let step = view(&of(WayIn::Adb), &program(App::Installer), &Local::default());
+        let Ask::Account { known, .. } = &step.ask else { panic!("{step:?}") };
+        assert!(known.none && known.access == "USB debugging");
+        let form = Form::new(known.clone());
+        assert_eq!(form.account(), Account { ssh: true, none: true, ..Account::default() });
+        let rows = form.rows(60, None).join("\n");
+        assert!(rows.contains("USB debugging") && !rows.contains("Password") && !rows.contains("SSH"), "{rows}");
+        // Answered: the storage's turn, as ever.
+        let done = view(&of(WayIn::Adb), &program(App::Installer), &Local { account: AccountAt::Done, ..Local::default() });
+        assert_eq!(done.ask, Ask::Nothing);
+        // --no-ssh answers it.
+        let answers = Answers { ssh: Some(false), ..Default::default() };
+        let step = view(&of(WayIn::Adb), &Program { answers, ..program(App::Installer) }, &Local::default());
+        assert_eq!(step.ask, Ask::Nothing);
+        assert!(step.said.iter().any(|said| matches!(&said.what, What::Answered(title, answer) if title == "USB debugging" && answer == "No USB debugging")), "{step:?}");
     }
 
     #[test]

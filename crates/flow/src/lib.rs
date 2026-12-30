@@ -841,6 +841,30 @@ pub struct ReleaseInfo {
     /// architecture (an image with one device's own kernel). Empty: every
     /// board.
     pub boards: Vec<String>,
+    /// The system has no account for the installer to set (`account =
+    /// false` under `[install]`): the account's step has no form, and the
+    /// flow's account is [`Account::none`].
+    pub no_account: bool,
+    /// How this computer is let in, where the person allows it.
+    pub access: WayIn,
+    /// The system brings its own kernel (`base = "none"`): the install
+    /// writes it and the device restarts; nothing starts it here.
+    pub own_kernel: bool,
+}
+
+/// How a system lets this computer in ([`Account::ssh`] allows it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WayIn {
+    /// With this computer's SSH keys.
+    #[default]
+    Ssh,
+    /// By USB debugging, with this computer's adb key.
+    Adb,
+}
+
+/// Why a system with its own kernel doesn't go into a disk file.
+pub fn no_disk_text(system: &str) -> String {
+    format!("{system} brings its own kernel, which a disk file on this computer can't start. Install it on the device.")
 }
 
 impl ReleaseInfo {
@@ -919,10 +943,14 @@ pub struct Account {
     pub password_again: String,
     pub pin: String,
     pub pin_again: String,
-    /// "Allow SSH from this computer": import this computer's keys.
+    /// "Allow SSH from this computer": import this computer's keys. For a
+    /// system whose way in is USB debugging (`access = "adb"`), that.
     pub ssh: bool,
     /// The release asks for a lock screen PIN (`pin` under `[install.account]`).
     pub pin_asked: bool,
+    /// The system has no account for the installer to set (`account = false`
+    /// under `[install]`): nothing is asked, and nothing above counts.
+    pub none: bool,
 }
 
 /// The password and the PIN as `(hidden)`: an account formatted for a log
@@ -938,18 +966,21 @@ impl std::fmt::Debug for Account {
             .field("pin_again", &format_args!("{}", hidden(&self.pin_again)))
             .field("ssh", &self.ssh)
             .field("pin_asked", &self.pin_asked)
+            .field("none", &self.none)
             .finish()
     }
 }
 
 impl Account {
-    /// Ready to install: the PIN counts only where the release asks for one.
+    /// Ready to install: the PIN counts only where the release asks for one,
+    /// and nothing where the system has no account here.
     pub fn valid(&self) -> bool {
-        !self.username.is_empty()
-            && self.username.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-            && self.password.chars().count() >= 8
-            && self.password == self.password_again
-            && (!self.pin_asked || (self.pin.len() == 6 && self.pin.chars().all(|c| c.is_ascii_digit()) && self.pin == self.pin_again))
+        self.none
+            || (!self.username.is_empty()
+                && self.username.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+                && self.password.chars().count() >= 8
+                && self.password == self.password_again
+                && (!self.pin_asked || (self.pin.len() == 6 && self.pin.chars().all(|c| c.is_ascii_digit()) && self.pin == self.pin_again)))
     }
 }
 
@@ -3262,6 +3293,7 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     settle_quiet(&mut flow, &mut effects);
     asked_for(app, &mut flow, &mut effects);
     keep_answered(&mut flow, on_form);
+    no_account(&mut flow);
     // What a running Linux asks or refuses belongs to the round that
     // found it running; its name, to the device while it runs it.
     if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Installed), .. }) {
@@ -3356,6 +3388,20 @@ fn keep_answered(flow: &mut Flow, on_form: bool) {
             flow.answered = Some((device.clone(), account.clone()));
         }
         _ => {}
+    }
+}
+
+/// A system without an account for the installer to set: the flow's
+/// account says so by itself, whatever opened the form or was typed into
+/// it, so nobody answers what isn't asked.
+fn no_account(flow: &mut Flow) {
+    if !flow.release.as_ref().is_some_and(|release| release.no_account) {
+        return;
+    }
+    if let State::CreateAccount { account, .. } | State::ConfirmErase { account, .. } = &mut flow.state {
+        if !account.none {
+            *account = Account { ssh: account.ssh, none: true, ..Account::default() };
+        }
     }
 }
 
@@ -5345,7 +5391,13 @@ fn not_for_device(flow: &mut Flow) {
         let release = flow.release.as_ref().filter(|r| !r.has_board(&device.board))?;
         Some(NotFor { system: release.name.clone(), why: format!("{} {} is for these boards: {}.", release.name, release.version, release.boards.join(", ")) })
     };
-    if let Some(not_for) = by_list.or_else(by_release) {
+    // A disk file's system is started from the file by the install's own
+    // kernel; a system that brings its kernel can't be.
+    let by_disk = || {
+        let release = flow.release.as_ref().filter(|r| r.own_kernel && flow.disk_install)?;
+        Some(NotFor { system: release.name.clone(), why: no_disk_text(&release.name) })
+    };
+    if let Some(not_for) = by_list.or_else(by_release).or_else(by_disk) {
         flow.state = State::Unsupported { device, not_for: Some(not_for) };
     }
 }

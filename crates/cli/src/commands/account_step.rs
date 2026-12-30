@@ -24,14 +24,23 @@ pub struct Known {
     pub ssh: Option<bool>,
     /// What letting this computer in is called ([`access_title`]).
     pub access: &'static str,
+    /// The system has no account to set: only letting this computer in is
+    /// asked, where the release has a way for it.
+    pub none: bool,
 }
 
 /// What a release calls "let this computer in": the one place that says
 /// so, for the question's title (a release may let it in by other means
 /// than SSH).
-pub fn access_title(_release: Option<&orchard_flow::ReleaseInfo>) -> &'static str {
-    "SSH"
+pub fn access_title(release: Option<&orchard_flow::ReleaseInfo>) -> &'static str {
+    match release.map(|release| release.access) {
+        Some(orchard_flow::WayIn::Adb) => ADB,
+        _ => "SSH",
+    }
 }
+
+/// The access question's title where the way in is USB debugging.
+const ADB: &str = "USB debugging";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ends {
@@ -60,10 +69,10 @@ const NAMES: usize = 8;
 impl Form {
     pub fn new(known: Known) -> Form {
         let mut questions = Vec::new();
-        if known.password.is_none() {
+        if known.password.is_none() && !known.none {
             questions.push(Question::Password);
         }
-        if known.wants_pin && known.pin.is_none() {
+        if known.wants_pin && known.pin.is_none() && !known.none {
             questions.push(Question::Pin);
         }
         if known.ssh.is_none() {
@@ -226,7 +235,7 @@ impl Form {
         let rows = match question {
             Question::Password => typed("Password", &self.password),
             Question::Pin => typed("6 digits", &self.pin),
-            Question::Ssh => vec![choice_row(self.ssh, HERE, KEY, room), choice_row(!self.ssh, &format!("{:<width$}", "Off", width = HERE.len()), "", room)],
+            Question::Ssh => vec![choice_row(self.ssh, HERE, if self.known.access == ADB { ADB_KEY } else { KEY }, room), choice_row(!self.ssh, &format!("{:<width$}", "Off", width = HERE.len()), "", room)],
         };
         let end = self.note.or(needs).map(|text| term::cut_end(text, room.saturating_sub(3)));
         block.extend(footed(&self.title(question), rows, end.as_deref()));
@@ -235,19 +244,25 @@ impl Form {
 
     /// The answer in one line where nothing is asked: "tablet, SSH from this Mac".
     pub fn answer(&self) -> String {
-        match self.ssh {
-            true => format!("{}, SSH from this {}", self.known.user, computer()),
-            false => format!("{}, no SSH", self.known.user),
+        let access = if self.known.access.is_empty() { access_title(None) } else { self.known.access };
+        match (self.known.none, self.ssh) {
+            (true, true) => format!("{access} from this {}", computer()),
+            (true, false) => format!("No {access}"),
+            (false, true) => format!("{}, {access} from this {}", self.known.user, computer()),
+            (false, false) => format!("{}, no {access}", self.known.user),
         }
     }
 
     pub fn account(&self) -> Account {
+        if self.known.none {
+            return Account { ssh: self.ssh, none: true, ..Account::default() };
+        }
         let password = self.known.password.clone().unwrap_or_else(|| self.password[0].clone());
         let pin = self.known.pin.clone().filter(|_| self.known.wants_pin).unwrap_or_else(|| self.pin[0].clone());
         for secret in [&password, &pin] {
             orchard_cache::runlog::secret(secret);
         }
-        Account { username: self.known.user.clone(), password_again: password.clone(), password, pin_again: pin.clone(), pin, ssh: self.ssh, pin_asked: self.known.wants_pin }
+        Account { username: self.known.user.clone(), password_again: password.clone(), password, pin_again: pin.clone(), pin, ssh: self.ssh, pin_asked: self.known.wants_pin, none: false }
     }
 }
 
@@ -287,6 +302,8 @@ fn caret() -> String {
 
 /// What SSH from here means.
 const KEY: &str = if cfg!(target_os = "macos") { "sign in with this Mac's key" } else { "sign in with this computer's key" };
+/// What USB debugging from here means.
+const ADB_KEY: &str = if cfg!(target_os = "macos") { "adb with this Mac's key" } else { "adb with this computer's key" };
 const HERE: &str = if cfg!(target_os = "macos") { "From this Mac" } else { "From this computer" };
 
 fn computer() -> &'static str {

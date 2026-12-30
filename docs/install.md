@@ -46,7 +46,10 @@ and touches nothing on USB: `--demo=fresh` (the default), `--demo=existing`
 stays), `--demo=shrink` (no room), `--demo=erase` (no room, iPadOS is erased),
 `--demo=retry` (the first start fails), `--demo=lost` (it doesn't come back on
 USB until its plug is put in again), `--demo=phone32` (an iPhone 5, from
-its own iOS) or `--demo=firetv` (a Fire TV Stick).
+its own iOS), `--demo=firetv` (a Fire TV Stick), or a system that sets no
+account (`--demo=no-account`), lets this computer in by USB debugging
+(`--demo=usb-debugging`), brings its own kernel (`--demo=own-kernel`) or all
+three, as an Android image does (`--demo=android`).
 
 What it prints fits the terminal's width, as it is at that moment (`COLUMNS`
 where it is set, else the terminal's own): long lines are wrapped between
@@ -109,9 +112,16 @@ the release. Each file is checked before it is used.
    `--password-file FILE` and `--pin-file FILE` (`-`: the next line of
    stdin, password first). `--ssh` lets this computer sign in over SSH with
    its keys, and remembers the user for `orchard shell`
-   ([remote.md](remote.md)); `--no-ssh` doesn't and doesn't ask.
+   ([remote.md](remote.md)); `--no-ssh` doesn't and doesn't ask. A system
+   that has no account for the installer to set (its release says
+   `account = false`: Android asks its owner on the device) is asked none of
+   this. Where the system's way in is USB debugging (`access = "adb"`),
+   `--ssh`, also spelled `--usb-debugging`, allows that from this computer,
+   with its adb key (`~/.android/adbkey`, made if adb hasn't yet).
 6. **Writing.** The system is written and finished on the device, which then
-   starts it.
+   starts it. A system that brings its own kernel (`base = "none"`) is
+   installed and not started: the device restarts, and `orchard launch`
+   starts the system. It can't be installed into a disk file (`--disk`).
 
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.

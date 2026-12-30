@@ -11,7 +11,7 @@ use orchard_flow::recovery::{self, Phase, Run};
 use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMode};
 use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
-use orchard_runtime::release::{Platform, Receipt};
+use orchard_runtime::release::{Access, Platform, Receipt};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -77,8 +77,9 @@ pub struct InstallArgs {
     /// Enter: the buttons are held by a person
     #[arg(long)]
     pub yes: bool,
-    /// Allow SSH from this computer (import its keys)
-    #[arg(long)]
+    /// Allow SSH from this computer (import its keys); for a system whose
+    /// way in is USB debugging (Android), that, with this computer's adb key
+    #[arg(long, visible_alias = "usb-debugging")]
     pub ssh: bool,
     /// Don't allow SSH and don't ask
     #[arg(long, conflicts_with = "ssh")]
@@ -2984,6 +2985,13 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     out.term.live(None);
     out.event(json!({"event": "release", "name": name, "version": release.version}));
     out.term.line(vec![s("Orchard Installer", TITLE), s(" · ", MUTED), s(format!("{name} {}", release.version), BLUE)]);
+    // A disk file's system is started from the file by the install's own
+    // kernel; a system that brings its kernel can't be.
+    if release.finishes_itself() && args.disk.is_some() {
+        let why = format!("{name} brings its own kernel, which a disk file on this computer can't start. Install it on the device.");
+        out.fail(&why);
+        return finish(&mut out, Exit::Failed, "disk-unsupported", &why);
+    }
     if let (Some(layer), Some(tree)) = (&kernel, &args.kernel) {
         out.muted(format!("With kernel {} from {}, for {}", layer.kernel_release, tree.display(), layer.platform));
     }
@@ -3778,7 +3786,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         }
                     };
                     let following = out.term.tty;
-                    let asked = make_account(&mut out, &user, password.clone(), pin.clone().filter(|_| wants_pin), wants_pin, ssh_name.as_deref(), args, following.then_some(&mut follow as &mut dyn FnMut(&mut Out) -> Follow));
+                    let asked = make_account(&mut out, &user, password.clone(), pin.clone().filter(|_| wants_pin), wants_pin, ssh_name.as_deref(), args, (release.no_account, release.access), following.then_some(&mut follow as &mut dyn FnMut(&mut Out) -> Follow));
                     let account = match asked {
                         Ok(account) => account,
                         Err(Stop::NeedsInput) => {
@@ -3953,7 +3961,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.term.line(write_line(100, "Written and checked", None, false, room));
                 }
                 out.term.blank();
-                out.term.line(vec![s("✓ ", GREEN), s(format!("{name} is starting"), TITLE)]);
+                // A system with its own kernel is not started by the install: the device restarts.
+                let own_kernel = installed.finishes_itself();
+                out.term.line(vec![s("✓ ", GREEN), s(format!("{name} is {}", if own_kernel { "installed" } else { "starting" }), TITLE)]);
                 if let Some(t) = took {
                     let mut l = vec![s("  ", FG)];
                     l.extend(gradient(&format!("Installed in {t:.1}s")));
@@ -3970,11 +3980,15 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.sub(line);
                     return finish(&mut out, Exit::Done, "done", "");
                 }
-                out.heading("Starting it again later", None);
+                out.heading(if own_kernel { "Starting it" } else { "Starting it again later" }, None);
                 if let Some(line) = orchard_flow::starts_by_itself(device.model, &name) {
                     out.sub(line);
                 } else {
                     starting_again(&mut out, &name, flow.whole_ipad);
+                }
+                // Nothing of it runs yet: no sign-in to name, no accessory to allow, nothing to wait for.
+                if own_kernel {
+                    return finish(&mut out, Exit::Done, "done", "");
                 }
                 if ssh_chosen {
                     out.term.blank();
@@ -4111,7 +4125,17 @@ fn ask(out: &mut Out, prompt: Vec<Span>, secret: bool, follow: &mut Option<&mut 
 /// the PIN only where the release asks for one (WANTS_PIN). FOLLOW keeps up
 /// with the flow while a question is open.
 #[allow(clippy::too_many_arguments)]
-fn make_account(out: &mut Out, user: &str, password: Option<String>, pin: Option<String>, wants_pin: bool, ssh_name: Option<&str>, args: &InstallArgs, mut follow: Option<&mut dyn FnMut(&mut Out) -> Follow>) -> Result<orchard_flow::Account, Stop> {
+fn make_account(out: &mut Out, user: &str, password: Option<String>, pin: Option<String>, wants_pin: bool, ssh_name: Option<&str>, args: &InstallArgs, (no_account, access): (bool, Access), mut follow: Option<&mut dyn FnMut(&mut Out) -> Follow>) -> Result<orchard_flow::Account, Stop> {
+    // A system without an account here (it asks its owner itself): no
+    // questions but the one for this computer's way in, where it has one.
+    if no_account {
+        if cfg!(target_os = "macos") {
+            out.term.blank();
+            out.warn(orchard_flow::ALLOW_ACCESSORY);
+        }
+        let ssh = access == Access::Adb && this_computer_in(out, args, access, user, ssh_name, &mut follow)?;
+        return Ok(orchard_flow::Account { ssh, none: true, ..Default::default() });
+    }
     out.term.blank();
     out.heading("Create your account", Some(orchard_flow::for_device("Your iPad is getting ready in the meantime.").into()));
     if cfg!(target_os = "macos") {
@@ -4125,20 +4149,31 @@ fn make_account(out: &mut Out, user: &str, password: Option<String>, pin: Option
     } else {
         String::new()
     };
-    let ssh = if args.ssh {
-        true
-    } else if args.no_ssh || !out.term.tty {
-        false
-    } else {
-        out.term.blank();
-        let answer = ask(out, vec![s("  Allow SSH from this computer? ", FG), s("[y/N] ", MUTED)], false, &mut follow)?;
-        let yes = matches!(answer.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
-        if yes {
-            out.muted(format!("Adds this computer's keys: {} over the USB cable, no password.", orchard_flow::ssh_command(user, ssh_name)));
-        }
-        yes
-    };
-    Ok(orchard_flow::Account { username: user.to_owned(), password: password.clone(), password_again: password, pin: pin.clone(), pin_again: pin, ssh, pin_asked: wants_pin })
+    let ssh = this_computer_in(out, args, access, user, ssh_name, &mut follow)?;
+    Ok(orchard_flow::Account { username: user.to_owned(), password: password.clone(), password_again: password, pin: pin.clone(), pin_again: pin, ssh, pin_asked: wants_pin, none: false })
+}
+
+/// "Allow this computer in?": SSH with its keys, or for a system whose way
+/// in that is (`access = "adb"`), USB debugging with its adb key. From
+/// --ssh and --no-ssh, else asked on a terminal.
+fn this_computer_in(out: &mut Out, args: &InstallArgs, access: Access, user: &str, ssh_name: Option<&str>, follow: &mut Option<&mut dyn FnMut(&mut Out) -> Follow>) -> Result<bool, Stop> {
+    if args.ssh {
+        return Ok(true);
+    }
+    if args.no_ssh || !out.term.tty {
+        return Ok(false);
+    }
+    out.term.blank();
+    let what = if access == Access::Adb { "USB debugging" } else { "SSH" };
+    let answer = ask(out, vec![s(format!("  Allow {what} from this computer? "), FG), s("[y/N] ", MUTED)], false, follow)?;
+    let yes = matches!(answer.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
+    if yes {
+        out.muted(match access {
+            Access::Adb => "Adds this computer's adb key: adb reaches the device over the USB cable, without a question on its screen.".to_owned(),
+            Access::Ssh => format!("Adds this computer's keys: {} over the USB cable, no password.", orchard_flow::ssh_command(user, ssh_name)),
+        });
+    }
+    Ok(yes)
 }
 
 /// A password or PIN from its flag, or asked twice until both match and CHECK passes.

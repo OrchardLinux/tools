@@ -466,6 +466,14 @@ pub enum DemoInstall {
     Phone32,
     /// A Fire TV Stick: all of its storage
     Firetv,
+    /// The system sets no account: nothing is asked
+    NoAccount,
+    /// The system lets this computer in by USB debugging
+    UsbDebugging,
+    /// The system brings its own kernel: installed, not started
+    OwnKernel,
+    /// All three, as an Android image has them
+    Android,
 }
 
 #[derive(Subcommand)]
