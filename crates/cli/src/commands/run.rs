@@ -560,7 +560,10 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     // Optionally append board firmware as a second initramfs archive.
     if wanted.as_ref().is_some_and(|w| w.firmware) {
-        append_firmware(&store, &board, &mut initramfs, &say)?;
+        match board.mediatek().ok().and_then(|m| m.firmware) {
+            Some(update) => append_mediatek_firmware(&store, &update, &mut initramfs, &say)?,
+            None => append_firmware(&store, &board, &mut initramfs, &say)?,
+        }
     }
 
     // What m1n1 is to boot goes behind it where the route's upload takes
@@ -769,6 +772,23 @@ pub(crate) fn guide_first(global: &Global, wait: u64, kloader: bool) -> Result<(
 /// iOS, recovery mode, or a system of ours.
 fn elsewhere(devices: &[Device]) -> bool {
     devices.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some()))
+}
+
+/// Append the board's peripheral firmware from its maker's update
+/// (`mediatek.toml`) to INITRAMFS as a second cpio archive.
+fn append_mediatek_firmware(
+    store: &Store,
+    update: &orchard_boards::catalog::UpdateFirmware,
+    initramfs: &mut Vec<u8>,
+    say: &dyn Fn(&str),
+) -> Result<()> {
+    say("Preparing the board's peripheral firmware");
+    let mut said = |line: &str| say(line);
+    let files = orchard_runtime::mediatek::firmware(store, update, &mut said)?;
+    let files: Vec<_> = files.iter().map(|(path, data)| cpio::File { path, data }).collect();
+    initramfs.resize(initramfs.len().next_multiple_of(4), 0);
+    initramfs.extend_from_slice(&cpio::write(&files)?);
+    Ok(())
 }
 
 /// Append the board's peripheral firmware (its firmware recipe: from
@@ -984,19 +1004,18 @@ fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route:
     // The board's firmware as a second initramfs archive, as for Apple's
     // boards: from its maker's update on a MediaTek board, else by its
     // firmware recipe (a Galaxy's, from Samsung's firmware server).
-    if wanted.firmware && route == "mediatek-brom" {
-        let update = board.mediatek()?.firmware.ok_or_else(|| invalid("--firmware: the board's data names no firmware in its maker's update"))?;
-        say("Preparing the board's peripheral firmware");
-        let mut said = |line: &str| say(line);
-        let files = orchard_runtime::mediatek::firmware(store, &update, &mut said)?;
-        let files: Vec<_> = files.iter().map(|(path, data)| cpio::File { path, data }).collect();
-        initramfs.resize(initramfs.len().next_multiple_of(4), 0);
-        initramfs.extend_from_slice(&cpio::write(&files)?);
-    } else if wanted.firmware && !args.firmware && !board.has_peripheral_recipe() {
-        // The project wants what there is; only --firmware insists.
-        say(&format!("{} has no firmware recipe; starting without its firmware", board.display_name));
-    } else if wanted.firmware {
-        append_firmware(store, &board, &mut initramfs, say)?;
+    if wanted.firmware {
+        match board.mediatek().ok().and_then(|m| m.firmware) {
+            Some(update) => append_mediatek_firmware(store, &update, &mut initramfs, say)?,
+            None if route == "mediatek-brom" => {
+                return Err(invalid("--firmware: the board's data names no firmware in its maker's update"));
+            }
+            None if !args.firmware && !board.has_peripheral_recipe() => {
+                // The project wants what there is; only --firmware insists.
+                say(&format!("{} has no firmware recipe; starting without its firmware", board.display_name));
+            }
+            None => append_firmware(store, &board, &mut initramfs, say)?,
+        }
     }
 
     let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode), ..Default::default() };

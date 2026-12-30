@@ -104,7 +104,7 @@ impl<S: Source> Archive<S> {
 
     /// Streams a member into `out`, checking its size and CRC-32. Returns the
     /// number of bytes written.
-    pub fn copy(&mut self, name: &str, out: &mut impl Write) -> Result<u64> {
+    pub fn copy(&mut self, name: &str, out: &mut dyn Write) -> Result<u64> {
         let (entry, start) = self.locate(name)?;
         self.copy_from(&entry, start, out).context(name)
     }
@@ -216,7 +216,7 @@ impl<S: Source> Archive<S> {
         Ok(index)
     }
 
-    fn copy_from(&mut self, entry: &Entry, start: u64, out: &mut impl Write) -> Result<u64> {
+    fn copy_from(&mut self, entry: &Entry, start: u64, out: &mut dyn Write) -> Result<u64> {
         copy_from(&mut self.source, entry, start, out)
     }
 
@@ -297,7 +297,7 @@ fn copy_from<S: Source>(
     source: &mut S,
     entry: &Entry,
     start: u64,
-    out: &mut impl Write,
+    out: &mut dyn Write,
 ) -> Result<u64> {
     let mut chunks = Chunks {
         source,
@@ -362,7 +362,7 @@ impl Drop for Temp {
     }
 }
 
-fn copy_checked(from: &mut impl Read, out: &mut impl Write, size: u64) -> Result<(u64, u32)> {
+fn copy_checked(from: &mut impl Read, out: &mut (impl Write + ?Sized), size: u64) -> Result<(u64, u32)> {
     let mut buffer = vec![0; 64 << 10];
     let mut crc = crc32fast::Hasher::new();
     let mut written = 0u64;

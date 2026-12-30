@@ -94,7 +94,7 @@ pub fn entry(brom: &Brom, preloader: u32) -> Vec<u8> {
 /// boundary below the preloader's load address, then the preloader as the
 /// ROM would place it, patched. Returns its address and the bytes.
 pub fn blob(brom: &Brom, data: &Mediatek, member: &[u8]) -> Result<(u32, Vec<u8>)> {
-    let p = &data.preloader;
+    let p = data.preloader.as_ref().ok_or_else(|| Error::new(Code::Format, "mediatek.toml names no preloader").context("mediatek.toml"))?;
     let at = |what: &str| Error::new(Code::Format, what.to_owned()).context("mediatek.toml");
     let start = p.offset as usize;
     let image = member.get(start..start + p.length as usize).ok_or_else(|| at("the preloader is shorter than offset and length say"))?;
@@ -153,7 +153,13 @@ pub fn firmware(store: &Store, update: &UpdateFirmware, say: &mut dyn FnMut(&str
     if !missing.is_empty() {
         say("Getting the board's peripheral firmware from its maker's update");
         let mut pick = Pick::new(missing.iter().map(|&i| (update.files[i].offset, update.files[i].bytes)));
-        let read = Http::new(&update.url, update.size, Duration::from_secs(60)).and_then(Archive::open).and_then(|mut archive| archive.copy(&update.member, &mut pick));
+        let compression = update.compression.as_deref();
+        if let Some(other) = compression.filter(|c| *c != "brotli") {
+            return Err(Error::new(Code::Format, format!("firmware compression {other} is not one orchard reads")).context("mediatek.toml"));
+        }
+        let read = Http::new(&update.url, update.size, Duration::from_secs(60))
+            .and_then(Archive::open)
+            .and_then(|mut archive| copy_member(compression, |out| archive.copy(&update.member, out), &mut pick));
         // Stopped by `pick` once it has every file: the rest of the
         // member is neither fetched nor checked; the files' hashes are.
         let picked = pick.done().ok_or_else(|| match read {
@@ -170,6 +176,36 @@ pub fn firmware(store: &Store, update: &UpdateFirmware, say: &mut dyn FnMut(&str
         }
     }
     Ok(update.files.iter().zip(found).map(|(file, bytes)| (file.destination.clone(), bytes.expect("every file found"))).collect())
+}
+
+/// Streams a member through `member` into `pick`, inflating it first where
+/// the update says it is compressed.
+fn copy_member(
+    compression: Option<&str>,
+    member: impl FnOnce(&mut dyn std::io::Write) -> Result<u64>,
+    pick: &mut Pick,
+) -> Result<u64> {
+    match compression {
+        None => member(pick),
+        Some("brotli") => {
+            let mut writer = brotli_decompressor::DecompressorWriter::new(&mut *pick, 64 << 10);
+            let result = member(&mut writer);
+            // Flush the last buffered bytes; once every range is picked, the
+            // writer's refusal is what stopped the decompression early.
+            let flushed = std::io::Write::flush(&mut writer);
+            match result {
+                Ok(bytes) => {
+                    flushed?;
+                    Ok(bytes)
+                }
+                Err(error) => {
+                    let _ = flushed;
+                    Err(error)
+                }
+            }
+        }
+        Some(other) => Err(Error::new(Code::Format, format!("firmware compression {other} is not one orchard reads")).context("mediatek.toml")),
+    }
 }
 
 /// A writer that keeps byte ranges of what is written through it, and
@@ -345,8 +381,9 @@ pub fn boot(catalog: &orchard_boards::catalog::Catalog, store: &Store, board: &s
     let brom = chip.brom.as_ref().ok_or_else(|| Error::new(Code::Unsupported, format!("{} is no MediaTek board the mediatek-brom route knows", board.name)))?;
     let package = package(linux.kernel, linux.tree, linux.initramfs, linux.bootargs)?;
     let data = board.mediatek()?;
+    let preloader_data = data.preloader.as_ref().ok_or_else(|| Error::new(Code::Format, "mediatek.toml names no preloader").context("mediatek.toml"))?;
     say("Getting the board's preloader from its maker's update");
-    let member = preloader(store, &data.preloader)?;
+    let member = preloader(store, preloader_data)?;
     let (base, blob) = blob(brom, &data, &member)?;
     start(session, board.chip, brom, (base, &blob), &package, say)
 }
@@ -443,7 +480,7 @@ mod tests {
 
     fn data(patches: Vec<Patch>) -> Mediatek {
         let preloader = Preloader { url: String::new(), size: 0, member: String::new(), sha256: String::new(), offset: 0x10, length: 0x400, load: 0x200d00, entry: 0x201000 };
-        Mediatek { schema: 1, preloader, patches, firmware: None }
+        Mediatek { schema: 1, preloader: Some(preloader), patches, firmware: None }
     }
 
     #[test]
@@ -524,4 +561,22 @@ mod tests {
         short.write_all(b"0123").unwrap();
         assert!(short.done().is_none());
     }
+    #[test]
+    fn brotli_compressed_members_are_inflated_before_picking() {
+        // python3 -c 'import brotli; print(brotli.compress(b"hello, onyx firmware\n").hex())'
+        let hex = "0b0a8068656c6c6f2c206f6e7978206669726d776172650a03";
+        let compressed: Vec<u8> = (0..hex.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut pick = Pick::new([(0u64, 5u64), (7, 4)].into_iter());
+        copy_member(Some("brotli"), |out| {
+            out.write_all(&compressed)?;
+            Ok(compressed.len() as u64)
+        }, &mut pick).unwrap();
+        assert_eq!(pick.done().unwrap(), vec![b"hello".to_vec(), b"onyx".to_vec()]);
+        let mut pick = Pick::new([(0u64, 1u64)].into_iter());
+        let error = copy_member(Some("zstd"), |out| Ok(out.write(b"x")? as u64), &mut pick).unwrap_err();
+        assert_eq!(error.code, Code::Format);
+    }
+
 }
