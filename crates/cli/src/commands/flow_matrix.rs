@@ -247,3 +247,28 @@ fn a_marked_size_with_the_snapshot_and_a_linux_after_it_starts() {
     assert_eq!((after.key.as_str(), &after.ask), ("snapshot", &Ask::Nothing));
     assert!(after.live.is_some());
 }
+
+/// A disk file of the name is there: replacing it erases a system, so it
+/// takes the typed word; without it the system goes beside it.
+#[test]
+fn replacing_a_disk_file_takes_the_word() {
+    use orchard_runtime::disk_file::Clash;
+    let program = Program { app: App::Installer, answers: Answers { disk: true, ..Default::default() }, ends: EndsAt::Started, demo: false, ready: 0 };
+    let mut flow = flow_of(State::Connect, None, None);
+    flow.disk_exists = Some("/tmp/omarchy-a.img".into());
+    let local = Local::default();
+    let asked = view(&flow, &program, &local);
+    assert!(matches!(&asked.ask, Ask::Select { title, .. } if title == "This disk file is there already"), "{asked:?}");
+    // "Another file beside it" needs nothing more.
+    assert_eq!(act(&flow, &program, &local, &asked, Answer::Row(0)).clash, Some(Clash::Another));
+    // "Replace it": nothing is answered yet.
+    let replace = act(&flow, &program, &local, &asked, Answer::Row(1));
+    assert_eq!(replace.clash, None);
+    let local = replace.local.unwrap();
+    let word = view(&flow, &program, &local);
+    assert_eq!(word.ask, Ask::Erase { things: vec!["the system in this disk file".into()], notes: Vec::new(), above: None });
+    let typed = act(&flow, &program, &local, &word, Answer::Word);
+    assert_eq!((typed.clash, typed.end.is_none()), (Some(Clash::Replace), true));
+    let left = act(&flow, &program, &local, &word, Answer::Left);
+    assert_eq!((left.clash, left.end.is_none()), (Some(Clash::Another), true));
+}

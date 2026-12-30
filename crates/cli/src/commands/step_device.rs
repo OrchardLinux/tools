@@ -206,10 +206,17 @@ pub fn around(cx: &Cx, step: &mut Step) {
         let mut said = std::mem::take(&mut step.said);
         said.push(Said { key: format!("disk {path}"), what: What::Tell(path.clone()) });
         let rows = vec![("Another file beside it".to_owned(), String::new()), ("Replace it".to_owned(), "erases what is in it".to_owned())];
-        *step = Step::new(StepId::DiskExists, "disk exists").ask(Ask::Select { title: "This disk file is there already".into(), rows, on: 0 });
+        *step = match cx.local.disk_replace {
+            // Replacing it erases a system: the word, as for any other.
+            true => Step::new(StepId::DiskExists, "disk replace").ask(Ask::Erase { things: vec![REPLACED.to_owned()], notes: Vec::new(), above: None }),
+            false => Step::new(StepId::DiskExists, "disk exists").ask(Ask::Select { title: "This disk file is there already".into(), rows, on: 0 }),
+        };
         (step.notices, step.said) = (notices, said);
     }
 }
+
+/// What replacing a disk file erases.
+pub const REPLACED: &str = "the system in this disk file";
 
 pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
     let flow = cx.flow;
@@ -224,9 +231,11 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
         }
         // Left alone, it is the person's to start.
         (StepId::Usbmuxd, Answer::Left) => Act::local(super::flow_view::Local { usbmuxd_asked: true, ..cx.local.clone() }),
-        (StepId::DiskExists, Answer::Row(i)) => {
-            let mut act = Act::local(super::flow_view::Local { disk_asked: true, ..cx.local.clone() });
-            act.clash = Some(if i == 1 { Clash::Replace } else { Clash::Another });
+        (StepId::DiskExists, Answer::Row(1)) => Act::local(super::flow_view::Local { disk_replace: true, ..cx.local.clone() }),
+        // Without the word nothing is replaced: the system goes beside it.
+        (StepId::DiskExists, answer @ (Answer::Row(_) | Answer::Word | Answer::Left)) if answer != Answer::Left || cx.local.disk_replace => {
+            let mut act = Act::local(super::flow_view::Local { disk_asked: true, disk_replace: false, ..cx.local.clone() });
+            act.clash = Some(if answer == Answer::Word { Clash::Replace } else { Clash::Another });
             act
         }
         (_, Answer::Left) => leave(cx),

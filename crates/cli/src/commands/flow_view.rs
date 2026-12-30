@@ -107,6 +107,8 @@ pub struct Local {
     pub usbmuxd_asked: bool,
     /// The disk file's question was answered.
     pub disk_asked: bool,
+    /// "Replace it" was chosen: the word for what that erases is open.
+    pub disk_replace: bool,
     /// The launcher: a system is installed in this run.
     pub installs: bool,
     /// Where the system goes was said before the device left its system.
