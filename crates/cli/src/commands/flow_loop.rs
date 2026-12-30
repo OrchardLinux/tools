@@ -28,6 +28,9 @@ static PRESSES: AtomicUsize = AtomicUsize::new(0);
 /// The drivers this process started (a run has one).
 pub static STARTS: AtomicUsize = AtomicUsize::new(0);
 const STOPPED: &str = "Stopped by Ctrl-C.";
+/// How long a script's run looks at USB before it says nothing is there:
+/// a device that was just connected takes a moment to say who it is.
+const LOOKED: Duration = Duration::from_secs(4);
 /// How long nothing may show before a run says what it waits for.
 const LATE: Duration = Duration::from_millis(500);
 /// How long the flow gets to leave the device as it should before a run
@@ -652,6 +655,11 @@ impl<'a> Loop<'a> {
 
     /// Whether the device was waited for longer than --wait gives it.
     fn waited(&self) -> Option<Error> {
+        // A script that gives no time to wait is told at once, as soon as
+        // USB was looked at for long enough to know.
+        if self.wait.is_none() && self.program.answers.script && self.since.0 == "connect" && self.since.1.elapsed() > LOOKED {
+            return Some(Error::new(Code::NoDevice, "no iPhone or iPad is connected").hint("connect it by USB and run this again"));
+        }
         let limit = self.wait.filter(|limit| self.waits.is_some_and(|since| since.elapsed() > *limit))?;
         Some(Error::new(Code::NoDevice, format!("the device wasn't there within {}", spoken(limit))).hint("Give --wait more seconds, or leave it out to wait without a limit."))
     }
@@ -793,6 +801,11 @@ impl<'a> Loop<'a> {
             }
             // Nobody is there to ask: what the flags leave open ends the run.
             if self.program.answers.script && step.ask != Ask::Nothing {
+                // Several devices are no question for a script: it names one.
+                if let State::Several { devices } = &self.flow.state {
+                    let error = Error::new(Code::Ambiguous, format!("{} iPhones or iPads are connected", devices.len())).hint(orchard_device::select::NAME_ONE);
+                    return self.end(End::Failed(error));
+                }
                 let what = match &step.ask {
                     Ask::Storage { .. } => format!("give the GB to free after {} with --size: nothing was changed", flow_view::Cx { flow: &self.flow, program: self.program, local: &self.local }.os()),
                     Ask::Erase { things, .. } => format!("{} would be erased: nothing was changed", things.join(", ")),

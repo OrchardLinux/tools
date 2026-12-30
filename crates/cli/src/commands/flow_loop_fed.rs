@@ -189,3 +189,26 @@ fn esc_leaves_a_step_that_waits_for_something_else_than_a_device() {
     assert!(matches!(ended, Ended::Left) && took < Duration::from_secs(5), "{took:?}");
     assert_eq!(sent, vec![Event::Quit]);
 }
+
+/// A script (`orchard resize --ramdisk --size N </dev/null`, or --json)
+/// with no device connected and no --wait: told so once USB was looked
+/// at, in place of waiting for good.
+#[test]
+fn a_script_with_no_device_is_told_so() {
+    let mut script = program(flow_view::EndsAt::Room);
+    script.answers.script = true;
+    let mut connect = Flow::new();
+    connect.options = orchard_flow::Options { wait_for_start: true, only_room: true, ..Default::default() };
+    let (ended, _, took) = run_with(&script, Fed { flows: vec![(0., connect.clone())], ..Default::default() });
+    let Ended::Failed(e) = ended else { panic!("ended otherwise") };
+    assert_eq!((e.code, e.message.as_str()), (Code::NoDevice, "no iPhone or iPad is connected"));
+    assert!(took > Duration::from_secs(3) && took < Duration::from_secs(8), "{took:?}");
+    // One that comes within that moment is taken.
+    let device = orchard_runtime::demo::device();
+    let mut several = connect.clone();
+    several.state = State::Several { devices: vec![orchard_flow::Seen { device: device.clone(), mode: UsbMode::Normal }, orchard_flow::Seen { device: orchard_flow::Device { id: orchard_flow::DeviceId("beef".into()), ..device }, mode: UsbMode::Normal }] };
+    // Several: a script names one.
+    let (ended, ..) = run_with(&script, Fed { flows: vec![(0., connect), (1., several)], ..Default::default() });
+    let Ended::Failed(e) = ended else { panic!("ended otherwise") };
+    assert_eq!((e.code, e.message.as_str(), e.hint.as_deref()), (Code::Ambiguous, "2 iPhones or iPads are connected", Some(orchard_device::select::NAME_ONE)));
+}
