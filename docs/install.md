@@ -133,8 +133,10 @@ orchard --json install NAME --yes --no-ssh \
 - **In another loader** (Pongo): the run says how to restart it normally
   and goes on once it runs iPadOS.
 - **A device that needs a board of its own to start** (iPhone XR and the
-  other A12 devices): the run says so, and later waits for the
-  device in pwned DFU mode, which you bring it into with that board.
+  other A12 and A13 devices): the run says so, and later waits for the
+  device in pwned DFU mode, which you bring it into with that board. While
+  it waits, `orchard dfu enter` in another terminal can bring the device
+  into DFU mode for the board.
 - **More than one iPhone or iPad is connected**: nothing goes on until only
   one is. `--ecid` or `--location` names the one a run is for, and
   `--device BOARD` the attached device of that board (`orchard install

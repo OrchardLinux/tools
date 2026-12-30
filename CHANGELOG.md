@@ -254,6 +254,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   product, and leaves out the CPID, BDID and ECID columns where no listed
   device has them. Ctrl-C at one of `orchard install`'s questions says
   "Stopped by Ctrl-C." instead of ending without a word.
+- While `orchard install`, `orchard launch` or Orchard's window waits for a
+  device in pwned DFU mode (A12 and A13, with the usbliter8 board),
+  `orchard dfu enter` in another terminal can bring that device into DFU
+  mode for the board. Before, it was refused: "in use by another orchard".
 
 ### Installer and launcher
 

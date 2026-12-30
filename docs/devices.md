@@ -128,9 +128,12 @@ orchard session -- sh -c '
 - `install`, `launch`, the installer and the launcher take the same lock
   for a device once it is in DFU mode, which is where their work on it
   starts, and keep it until they are done with it, through every mode it
-  goes through. A window that is only open holds nothing. A device in DFU
-  mode that other work holds is left to it: they say "This device is in
-  use", name the program that works on it, and go on when it is free.
+  goes through. A window that is only open holds nothing. A device they
+  wait for in pwned DFU mode (A12 and A13, with the user's usbliter8 board)
+  is free until it is in DFU mode, so that `orchard dfu enter` in another
+  terminal can bring it there. A device in DFU mode that other work holds
+  is left to it: they say "This device is in use", name the program that
+  works on it, and go on when it is free.
   They wait where the boot commands fail, because a person is watching.
 
 What a session also keeps, the device's identity and a state USB cannot

@@ -458,11 +458,12 @@ impl<O: Observer> Driver<O> {
 
     /// Takes the device `flow` works on, where it is known on USB, and
     /// gives what the flow is to say of the lock: the refusal while another
-    /// orchard holds that device, None once this run holds it, and what it
-    /// said before while it works on none.
+    /// orchard holds that device, None once this run holds it or leaves it
+    /// free ([`Flow::holds`]), and what it said before while it works on
+    /// none.
     fn hold(&mut self, flow: &Flow) -> Option<String> {
-        let Some(device) = flow.state.working() else {
-            return flow.lock_refused.clone();
+        let Some(device) = flow.holds() else {
+            return flow.lock_refused.clone().filter(|_| flow.state.working().is_none());
         };
         // Not seen on USB: nothing to hold it by.
         let port = self.ports.get(&device.id).cloned()?;
@@ -510,7 +511,7 @@ impl<O: Observer> Driver<O> {
         // orchard holds is left to it: nothing is sent to it, and the
         // refusal goes to the screen.
         let said = self.hold(&next);
-        let refused = said.is_some() && next.state.working().is_some();
+        let refused = said.is_some() && next.holds().is_some();
         if said != next.lock_refused {
             next = step(self.app, next, Event::LockRefused(said)).0;
         }
@@ -1093,7 +1094,7 @@ impl<O: Observer> Driver<O> {
                         // The guided run from recovery mode sends the device
                         // commands there: it is taken from then on too.
                         let run_at = flow.state.recovery().filter(|r| r.phase.running()).and_then(|r| watcher.location(&r.device.id)).map(str::to_owned);
-                        let working_at = flow.state.working().and_then(|d| watcher.location(&d.id)).map(str::to_owned).or(run_at.clone());
+                        let working_at = flow.holds().and_then(|d| watcher.location(&d.id)).map(str::to_owned).or(run_at.clone());
                         let mut in_dfu: Vec<&str> = named.iter().filter(|d| d.mode == orchard_usb::Mode::Dfu).map(|d| d.location.as_str()).collect();
                         in_dfu.extend(run_at.as_deref().filter(|port| named.iter().any(|d| d.location == *port)));
                         // A device the flow took up that another orchard
@@ -1377,6 +1378,112 @@ mod settled_tests {
         assert_eq!(second, ports(&["0x1"]));
         let gone = still_settled(Some(second), ports(&[]));
         assert!(still_settled(Some(gone), ports(&["0x1"])).is_empty());
+    }
+}
+
+/// The lock of the device the flow holds, as the driver takes it.
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use crate::held::tests::{free, freed};
+    use orchard_cache::lock::Lock;
+    use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Sequence, Start, State, Support};
+    use std::sync::{Arc, Mutex};
+
+    /// Keeps the effects that went out.
+    #[derive(Clone, Default)]
+    struct Went(Arc<Mutex<Vec<Effect>>>);
+    impl Observer for Went {
+        fn changed(&mut self, _flow: &Flow) {}
+        fn effect(&mut self, effect: &Effect) {
+            self.0.lock().unwrap().push(effect.clone());
+        }
+        fn problem(&mut self, _message: &str) {}
+        fn quit(&mut self) {}
+    }
+
+    /// The launcher's driver for a device at port 3-3, its locks in `dir`.
+    /// It acts on nothing (not live).
+    fn driver(dir: &std::path::Path, device: &Device, went: Went) -> Driver<Went> {
+        let options = Options { cache: dir.to_owned(), ..Options::new(App::Launcher) };
+        let (events, jobs, launcher_jobs, companion_jobs) = (mpsc::channel().0, mpsc::channel().0, mpsc::channel().0, mpsc::channel().0);
+        Driver {
+            app: options.app,
+            one_app: false,
+            orchard_pinned: false,
+            only_system: None,
+            channel: None,
+            distributions: Default::default(),
+            fetch: false,
+            live: false,
+            only: None,
+            executor: options.executor(events.clone()).unwrap(),
+            events,
+            jobs,
+            launcher_jobs,
+            companion_jobs,
+            udids: Default::default(),
+            told: Default::default(),
+            ramdisks: Default::default(),
+            ramdisk_files: None,
+            linux_at: Default::default(),
+            cache: options.cache,
+            app_options: options.flow_options,
+            whole_disk: false,
+            login: Default::default(),
+            checkra1n: Default::default(),
+            held: crate::held::Held::in_dir(dir),
+            ports: [(device.id.clone(), "3-3".to_owned())].into(),
+            observer: went,
+        }
+    }
+
+    /// Found by the launcher, a device only the user's usbliter8 board
+    /// brings into pwned DFU mode.
+    fn found(mode: UsbMode) -> (Device, Flow) {
+        let routes = Routes { access: vec![], boot: vec![Start::Ibss], kdfu: false };
+        let device = Device { id: DeviceId("0x7A8B".into()), board: "d79".into(), name: "iPhone SE (2020)".into(), model: Model::IphoneHome, sequence: Sequence::VolumeSequence, support: Support::Supported, os: OsVersion::Unknown, routes, arm: false, a11: false, passcode: None, whole_device: false };
+        let mut flow = Flow { state: State::Found { device: device.clone(), mode, confirm_skip: false, restart: false }, at: Some((device.id.clone(), mode)), ..Flow::new() };
+        flow.options.restart_linux = true;
+        (device, flow)
+    }
+
+    #[test]
+    fn a_device_the_users_board_is_to_take_is_left_to_other_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, flow) = found(UsbMode::Normal);
+        let mut driver = driver(dir.path(), &device, Went::default());
+        assert!(driver.hold(&flow).is_none() && !free(dir.path(), "3-3"), "found: held");
+        let flow = driver.feed(flow, Event::Continue);
+        assert!(matches!(flow.state, State::WaitPwned { .. }), "{:?}", flow.state);
+        // The next look at USB lets go of it, and it isn't taken again.
+        driver.held.look(&[], flow.holds().map(|_| "3-3"));
+        assert!(freed(dir.path(), "3-3") && driver.hold(&flow).is_none() && free(dir.path(), "3-3"));
+        // `orchard dfu enter` has it: no refusal, nothing is asked of it here.
+        let _other = Lock::acquire_in(dir.path(), "3-3").unwrap();
+        assert_eq!(driver.hold(&flow), None);
+    }
+
+    #[test]
+    fn a_restart_for_the_users_board_goes_out_only_with_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, flow) = found(UsbMode::Installed);
+        let restart = Effect::RestartLinuxIntoRecovery(device.id.clone());
+        let went = Went::default();
+        let mut driver = driver(dir.path(), &device, went.clone());
+        let other = Lock::acquire_in(dir.path(), "3-3").unwrap();
+        let waiting = driver.feed(flow.clone(), Event::Continue);
+        assert!(matches!(waiting.state, State::WaitPwned { .. }) && waiting.lock_refused.is_some(), "{:?}", waiting.state);
+        assert!(!went.0.lock().unwrap().contains(&restart), "left to the other work");
+        // Once it has left, nothing is asked of it any more.
+        let waiting = driver.feed(waiting, Event::Detached { id: device.id.clone() });
+        assert_eq!(waiting.lock_refused, None);
+        // Free when it is asked: held, and restarted.
+        drop(other);
+        assert!(freed(dir.path(), "3-3"));
+        let waiting = driver.feed(flow, Event::Continue);
+        assert!(waiting.lock_refused.is_none() && !free(dir.path(), "3-3"));
+        assert!(went.0.lock().unwrap().contains(&restart));
     }
 }
 

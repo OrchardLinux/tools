@@ -1905,6 +1905,58 @@ fn a_device_whose_work_is_over_is_free_for_other_work() {
 }
 
 #[test]
+fn a_device_on_its_way_to_the_users_board_is_free_for_other_work() {
+    // `orchard dfu enter` in another terminal may bring it into DFU mode.
+    let phone = on(xr(), "18.3.2");
+    let gone = || Event::Detached { id: xr().id };
+    for app in [App::Installer, App::Launcher] {
+        // The board takes it as it is: Skip in the installer, Continue in
+        // the launcher.
+        let (flow, _) = steps(app, vec![Event::Started, seen(phone.clone(), UsbMode::Normal)]);
+        assert!(flow.holds().is_some(), "{:?}", flow.state);
+        let presses = if app == App::Installer { vec![Event::Skip, Event::ConfirmSkip] } else { vec![Event::Continue] };
+        let (mut flow, e) = steps_in(app, flow, presses);
+        assert!(matches!(flow.state, State::WaitPwned { .. }) && flow.state.working().is_some(), "{:?}", flow.state);
+        assert!(flow.holds().is_none() && e.is_empty(), "nothing is done to it: {e:?}");
+        // Through every mode on the way there, and back in iOS.
+        for event in [gone(), recovery(xr()), gone(), dfu(xr()), gone(), seen(phone.clone(), UsbMode::Normal), gone()] {
+            flow = step(app, flow, event).0;
+            assert!(matches!(flow.state, State::WaitPwned { .. }) && flow.holds().is_none(), "{:?}", flow.state);
+        }
+        // Pwned DFU mode: this run's work again.
+        let (flow, e) = step(app, flow, seen(xr(), UsbMode::PwnedDfu));
+        assert!(flow.holds().is_some() && !e.is_empty(), "{:?} {e:?}", flow.state);
+    }
+}
+
+/// What this run does to a device on the way to the board, it does with the
+/// device held, so that one other work holds is left alone.
+#[test]
+fn a_restart_for_the_users_board_keeps_the_device_until_it_has_left() {
+    let gone = || Event::Detached { id: xr().id };
+    // Out of the helper's iOS, after the split.
+    let app = App::Installer;
+    let phone = on(xr(), "18.3.2");
+    let split = Flow { state: State::SplitDone { device: phone.clone(), omarchy_gb: 32 }, at: Some((phone.id.clone(), UsbMode::Normal)), ..Flow::new() };
+    let (flow, e) = step(app, split, Event::Continue);
+    assert!(e.contains(&Effect::RestartIpad) && matches!(flow.state, State::WaitPwned { .. }), "{:?} {e:?}", flow.state);
+    assert!(flow.holds().is_some(), "{:?}", flow.state);
+    let (flow, _) = steps_in(app, flow, vec![gone()]);
+    assert!(matches!(flow.state, State::WaitPwned { .. }) && flow.holds().is_none(), "{:?}", flow.state);
+    let (flow, _) = step(app, flow, seen(phone, UsbMode::Normal));
+    assert!(matches!(flow.state, State::WaitPwned { .. }) && flow.holds().is_none(), "{:?}", flow.state);
+    // Out of an installed system, into recovery mode.
+    let app = App::Launcher;
+    let mut flow = Flow::new();
+    flow.options = Options { restart_linux: true, ..Options::default() };
+    let (flow, e) = steps_in(app, flow, vec![seen(xr(), UsbMode::Installed), Event::Continue]);
+    assert!(e.contains(&Effect::RestartLinuxIntoRecovery(xr().id)) && matches!(flow.state, State::WaitPwned { .. }), "{:?} {e:?}", flow.state);
+    assert!(flow.holds().is_some(), "{:?}", flow.state);
+    let (flow, _) = steps_in(app, flow, vec![gone(), recovery(xr())]);
+    assert!(matches!(flow.state, State::WaitPwned { .. }) && flow.holds().is_none(), "{:?}", flow.state);
+}
+
+#[test]
 fn a_device_other_work_holds_is_waited_for_not_unplugged() {
     let held = |by: &str| Other { name: "iPad".into(), mode: "dfu".into(), held_by: Some(by.into()) };
     let with = |others: Vec<Other>| step(App::Launcher, Flow::new(), Event::Others(others)).0;
