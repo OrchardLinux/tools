@@ -34,6 +34,31 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   question the device has made pointless goes away by itself. What you need
   to know meanwhile (Allow, the cable, another program on the device) stands
   above the open question, which stays.
+- The storage question of `orchard install` has the same four rows on every
+  device and in every mode it is found in: Split the storage, Erase iPadOS,
+  A disk file on this computer (what `--disk` does, now also an answer at
+  the question) and Skip this step. A row that can't be taken on the device
+  is greyed, and the first that can is lit. A 32-bit iPhone, which was never
+  asked, is asked too. An iPad whose iPadOS the resize app doesn't cover can
+  choose Erase iPadOS from its iPadOS as well, where the run used to wait
+  for a restart.
+- Where the install system can't read the device's storage (an iPhone 4s),
+  the run no longer ends with "Something went wrong while writing it": the
+  storage question comes back with only the disk file to take, and the
+  install goes on into it in the same run, with the account you typed and
+  what was downloaded. A run that can't ask ends with "Nothing was written
+  to the iPhone."
+- `orchard install --disk` on a device whose install system is running
+  already no longer hangs on "Starting your iPhone": the device is taken
+  through DFU mode once more for an install system that takes the file, and
+  a failure of the install system while the system is chosen is shown
+  instead of lost.
+- "Google Chrome is using your iPhone." is said once per program in a run,
+  not each time the device comes back on USB.
+- A download that was cut off by Ctrl-C, a failure or a kill goes on from
+  where it was the next time, instead of from the start: how far the file
+  is complete is recorded beside it as it goes, and checked against the
+  file before any of it is kept.
 - `orchard launch`, `orchard dfu enter` and `orchard resize` run the same
   way for a person at the terminal, step by step in the look of `orchard
   install`. Launch asks which system to start only where several are

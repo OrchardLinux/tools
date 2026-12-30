@@ -136,7 +136,9 @@ pub fn around(cx: &Cx, step: &mut Step) {
         step.said.push(Said { key: "replug".into(), what: What::Warn(says(REPLUG)) });
     }
     if let Some((_, name)) = &flow.used_by {
-        step.notices.push(Said { key: format!("used by {name}"), what: What::Warn(says(&format!("{name} is using your iPad."))) });
+        // Once a program and run: the flow forgets the program whenever the
+        // device leaves USB for a moment, on every change of its mode.
+        step.said.push(Said { key: format!("used by {name}"), what: What::Warn(says(&format!("{name} is using your iPad."))) });
     }
     if let Some(note) = &flow.start_note {
         step.notices.push(Said { key: format!("note {note}"), what: What::Warn(note.clone()) });

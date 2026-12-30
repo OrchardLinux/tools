@@ -103,6 +103,9 @@ fn meanwhile(cx: &Cx) -> Option<String> {
 pub fn step(cx: &Cx) -> Step {
     let flow = cx.flow;
     let starting = cx.says("Starting your iPad");
+    if let Some(step) = unreadable(cx) {
+        return step;
+    }
     let mut step = match &flow.state {
         // Erased from the install system, which reads the storage again.
         State::CreateAccount { env: None, .. } if flow.whole_ipad && cx.at() == Some(orchard_flow::UsbMode::Install) => Step::waiting("storage erased", "Reading the storage"),
@@ -132,6 +135,21 @@ pub fn step(cx: &Cx) -> Step {
     step
 }
 
+/// The install system couldn't read the device's storage: the Storage
+/// question again, with the rows the flow still offers and what the
+/// install system said. Nobody to ask: the run ends with that, and nothing
+/// was written.
+fn unreadable(cx: &Cx) -> Option<Step> {
+    let flow = cx.flow;
+    let rows = flow.storage_choices(cx.program.app).filter(|_| !matches!(flow.state, State::Found { .. }))?;
+    let why = flow.install_problem.clone().unwrap_or_default();
+    if cx.yes() || cx.program.answers.script || cx.program.answers.no_split || cx.program.answers.split.is_some() {
+        let failed = Error::new(Code::Io, format!("{} couldn't be installed: {why}", cx.system()));
+        return Some(Step::fails(failed.hint(format!("Nothing was written to the {}.", cx.word()))));
+    }
+    Some(super::step_found::storage(cx, &rows, "storage unreadable".into(), false).notice("storage unreadable", why))
+}
+
 /// Where the system goes on the storage the install system read, and the
 /// approval of what that erases.
 fn storage(cx: &Cx, device: &Device, layout: &Layout) -> Step {
@@ -146,7 +164,7 @@ fn storage(cx: &Cx, device: &Device, layout: &Layout) -> Step {
     };
     // A disk file, or an empty one: the plan is on the device from an
     // earlier run.
-    if answers.disk || layout.total_gb == 0 {
+    if answers.disk || flow.disk_install || layout.total_gb == 0 {
         return go();
     }
     // What a device gives up whole is asked for by the flow, with the word.
@@ -197,7 +215,7 @@ fn confirm(cx: &Cx, device: &Device, layout: &Layout) -> Step {
         (false, false) => (layout.outside.iter().map(|p| format!("{} ({} GB)", p.name, p.gb)).collect(), vec![orchard_flow::erases_text().to_owned()]),
     };
     let goes = [Event::Approve(true), Event::Continue];
-    if cx.yes() || cx.program.answers.disk || things.is_empty() {
+    if cx.yes() || cx.program.answers.disk || cx.flow.disk_install || things.is_empty() {
         let step = Step::waiting("confirm erase", cx.says("Starting your iPad")).sends(goes);
         return if cx.yes() && !apple { step.answered("erases", "Erases", things.join(", ")) } else { step };
     }

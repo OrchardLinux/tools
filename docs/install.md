@@ -15,21 +15,38 @@ the install. An option answers its question before it is asked. The sections
 below say what each step does. A run without a terminal asks nothing, and
 `--json` keeps its own text and events.
 
-On a 64-bit iPad or iPhone the storage comes before DFU
-mode, so making room takes two rounds into DFU mode (the resize, then the
-install) and erasing iPadOS one. Elsewhere it is asked once the install
-system has read it. The ways:
+The storage comes before DFU mode, so making room takes two rounds into DFU
+mode (the resize, then the install) and erasing iPadOS one. The question has
+the same four rows on every device and in every mode it is found in; a row
+that can't be taken on this device is greyed, and the first that can is lit:
 
 - **Split the storage**, the first install's way: iPadOS gives up space, with the code of [`orchard resize`](resize.md)
   from the ramdisk, or with an app where the ramdisk doesn't start
   ([The helper that resizes](#the-helper-that-resizes)). The run goes on with
-  the install by itself.
+  the install by itself. Greyed where no helper fits the device or its iOS
+  (the 32-bit boards, an A12 or A13 outside iOS or with an iOS the app
+  doesn't cover).
 - **Erase iPadOS**: the system gets the whole storage
-  ([Erasing iPadOS](#erasing-ipados)).
+  ([Erasing iPadOS](#erasing-ipados)). Greyed on the 32-bit boards. On a
+  Fire TV Stick or a Galaxy it is the one way onto the device, approved
+  with the typed word once the install system has read the storage.
+- **A disk file on this computer**: what `--disk` does
+  ([Into a disk file](#into-a-disk-file)); the device's own system stays as
+  it is. A file of that name that is there already is asked about. Greyed
+  for a system that brings its own kernel.
 - **Skip this step**, only for a device that has been set up before: into the
   space that was split off then. It is asked once more, as nothing tells
   before DFU mode whether there is any. Nothing is erased without another
   question.
+
+Where the install system can't read the device's storage (an iPhone 4s,
+whose flash its kernel doesn't show), nothing was written and the same
+question comes back, with every row that needs that storage greyed: the disk
+file can be taken in the same run, with what was typed and downloaded. The
+install system that runs was started for the device's own storage, so the
+device goes into DFU mode once more for the one that takes the file. With
+`--yes`, `--split`, `--no-split` or without a terminal the run ends there
+instead, and says that nothing was written.
 
 A device that runs an Orchard system lists its partitions over SSH, and the
 step shows the whole disk at once: iPadOS, the boot partition, the new system
@@ -46,7 +63,9 @@ and touches nothing on USB: `--demo=fresh` (the default), `--demo=existing`
 stays), `--demo=shrink` (no room), `--demo=erase` (no room, iPadOS is erased),
 `--demo=retry` (the first start fails), `--demo=lost` (it doesn't come back on
 USB until its plug is put in again), `--demo=phone32` (an iPhone 5, from
-its own iOS), `--demo=firetv` (a Fire TV Stick), or a system that sets no
+its own iOS: the rows it can't take are greyed), `--demo=unreadable` (an
+iPhone 4s whose storage can't be read, and a disk file instead),
+`--demo=firetv` (a Fire TV Stick), or a system that sets no
 account (`--demo=no-account`), lets this computer in by USB debugging
 (`--demo=usb-debugging`), brings its own kernel (`--demo=own-kernel`) or all
 three, as an Android image does (`--demo=android`).
@@ -169,7 +188,9 @@ into iPadOS.
   install on the device; its boot partition says which device and system
   it was made for (`orchard/disk.json`).
 
-`--disk` takes the place of `--split` and `--no-split`.
+`--disk` takes the place of `--split` and `--no-split`. At a terminal the
+storage question offers the same as "A disk file on this computer", with
+Orchard's own name for the file.
 
 ## Without a terminal
 

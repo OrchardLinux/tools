@@ -752,7 +752,8 @@ impl<'a> Loop<'a> {
     fn serve(&self, path: &str) -> Ended {
         let name = flow_view::Cx { flow: &self.flow, program: self.program, local: &self.local }.system();
         self.ui.answered("Disk file", path);
-        let _awake = orchard_runtime::disk_file::Awake::hold("Serving a running system's disk (orchard install --disk)");
+        // (Only while a file is served: a demo serves none.)
+        let _awake = orchard_runtime::disk_file::serving().then(|| orchard_runtime::disk_file::Awake::hold("Serving a running system's disk (orchard install --disk)"));
         self.ui.now(&format!("{name} runs from this computer, keep this open until it shuts down"));
         PRESSES.store(0, Ordering::SeqCst);
         let mut warned = false;
@@ -1031,14 +1032,19 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
         Err(why) => return fails(Code::InvalidInput, why),
     };
     let (clash, answers) = std::sync::mpsc::channel();
+    let answers = Arc::new(Mutex::new(answers));
     let disk = args.disk.as_ref().map(|file| orchard_runtime::disk_file::DiskFile {
         file: file.clone(),
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
-        answers: Some(Arc::new(Mutex::new(answers))),
+        answers: Some(answers.clone()),
     });
+    // The Storage question's disk file: Orchard's own name for it, and a
+    // name that is taken is asked about, as with --disk.
+    let offer = orchard_runtime::disk_file::DiskFile { file: None, clash: Clash::Ask, answers: Some(answers) };
     let channel = args.channel.as_deref().and_then(orchard_flow::Channel::parse);
     let system = given.named.clone().map(|id| (id, channel));
     let mut driver = install::driver_options(App::Installer, global, Some(given.index.clone()), system, args.boot_route(), args.busy_cpu, args.m1n1.as_deref(), given.platform.clone(), given.tools.clone(), disk, options);
+    driver.disk_offer = Some(offer);
     // The system is asked in the flow; one that was named, only its version.
     driver.asks_system = given.asks_system || given.named.is_some();
     if driver.channel.is_none() {
@@ -1390,7 +1396,73 @@ mod tests {
     }
 
     pub(super) const DOWN: &str = "\x1b[B";
-    const TO_DFU: [(&str, &str); 7] = [("◆  System", "\r"), ("◆  Version", "\r"), ("● Split the storage", DOWN), ("● Erase iPadOS", DOWN), ("● Skip this step", "\r"), ("Skip this step?", DOWN), ("● Skip", "\r")];
+    const TO_DFU: [(&str, &str); 8] = [("◆  System", "\r"), ("◆  Version", "\r"), ("● Split the storage", DOWN), ("● Erase iPadOS", DOWN), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r"), ("Skip this step?", DOWN), ("● Skip", "\r")];
+
+    const ACCOUNT: [(&str, &str); 5] = [("◆  Password for the tablet user", "correct horse\r"), ("│  Repeat", "correct horse\r"), ("◆  Lock screen PIN", "123456\r"), ("│  Repeat", "123456\r"), ("◆  SSH", "\r")];
+
+    /// `--demo=phone32`: the iPhone 5 in its own iOS is asked about the
+    /// storage like every device, with the rows it can't take greyed and
+    /// the first it can lit.
+    #[test]
+    fn the_32_bit_phone_is_asked_about_the_storage_with_its_rows_greyed() {
+        let script = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
+        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r")].into_iter().chain(ACCOUNT).chain([("Enter install", "\r"), ("◆  Install Omarchy A?", "\r"), ("effect:StartInstall", "")]).collect();
+        let played = plays_as(terminal(), &script, &steps);
+        eprintln!("{}", played.shown.join("\n"));
+        // Taken as it is: into kDFU from its iOS, and the install on the
+        // storage as the install system read it.
+        let kdfu = at(&played.effects, |e| matches!(e, Effect::EnterKdfu { .. }));
+        assert!(at(&played.effects, |e| matches!(e, Effect::BootInstallEnv(_))) > kdfu);
+        assert!(!played.effects.contains(&Effect::UseDiskFile), "{:#?}", played.effects);
+        assert!(played.shown.iter().any(|row| row == "│  Skip this step"), "{:#?}", played.shown);
+    }
+
+    /// The question as the iPhone 5 has it: four rows, two greyed (on the
+    /// test's terminal of 60 columns, which cuts the long hints).
+    #[test]
+    fn the_32_bit_phones_question_shows_every_row() {
+        let script = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
+        let played = plays_as(terminal(), &script, &[("◆  System", "\r"), ("◆  Version", "\r"), ("● A disk file on this computer", "")]);
+        eprintln!("{}", played.shown.join("\n"));
+        let from = played.shown.iter().position(|row| row == "◆  Storage").expect("the question");
+        let rows: Vec<&str> = played.shown[from + 1..from + 5].iter().map(String::as_str).collect();
+        assert_eq!(
+            rows,
+            [
+                "│  · Split the storage              iOS gives up space for…",
+                "│  · Erase iOS                      everything on it goes",
+                "│  ● A disk file on this computer   iOS stays as it is",
+                "│  ○ Skip this step                 only if this iPhone ha…",
+            ]
+        );
+    }
+
+    /// `--demo=unreadable`: the iPhone 4s whose install system can't read
+    /// its storage. The same question comes back with only the disk file,
+    /// the account isn't asked again, and the install goes into the file
+    /// after one more start.
+    #[test]
+    fn a_storage_that_cant_be_read_leads_to_the_disk_file_in_the_same_run() {
+        let script = [("ORCHARD_DEMO_DEVICE", "n94"), ("ORCHARD_DEMO_KDFU", "1"), ("ORCHARD_DEMO_MODE", "pwned"), ("ORCHARD_DEMO_STORAGE", "unreadable")];
+        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r")]
+            .into_iter()
+            .chain(ACCOUNT)
+            .chain([("▲  Storage did not come up within 30 s", ""), ("· Skip this step", "\r"), ("end:Installed Omarchy A", "")])
+            .collect();
+        let played = plays_as(terminal(), &script, &steps);
+        eprintln!("{}", played.shown.join("\n"));
+        let effects = &played.effects;
+        let disk = at(effects, |e| *e == Effect::UseDiskFile);
+        assert!(matches!(effects[disk + 1], Effect::OpenInstall(_)), "{effects:#?}");
+        // One start for the device's storage, one for the file; one driver.
+        assert_eq!(effects.iter().filter(|e| matches!(e, Effect::BootInstallEnv(_))).count(), 2, "{effects:#?}");
+        assert!(at(effects, |e| matches!(e, Effect::StartInstall(_))) > disk);
+        assert_eq!(played.starts, 1);
+        // The account was asked once, and nothing claims a write that failed.
+        assert_eq!(played.shown.iter().filter(|row| row.contains("Password for the tablet user") || row.starts_with("◇  Account")).count(), 1, "{:#?}", played.shown);
+        assert!(!played.shown.iter().any(|row| row.contains("went wrong") || row.contains("couldn't be installed")), "{:#?}", played.shown);
+        assert!(played.done);
+    }
 
     /// What a start needs is on its way before the person is asked for the
     /// buttons, and a system's root from the moment its row is lit.
