@@ -38,6 +38,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   into a temporary system or into recovery mode is restarted into its own,
   and ends with "Stopped by Ctrl-C." and status 130 at every question; at
   some it used to end as "Nothing was changed" with status 8.
+- Leaving `orchard dfu enter` at a question ends with status 8, as leaving
+  `orchard install` does (it was 14). Leaving its steps before they start
+  restarts only the device the run is for; it used to take whatever device
+  was the only one on USB, also in a `--demo`.
 - A password that wasn't taken starts empty: the account's, when it was too
   short, and a running system's or iOS's, when it was wrong. More typed behind
   the dots that stood there was wrong again. The Delete key works in what is

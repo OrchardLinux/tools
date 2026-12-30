@@ -525,7 +525,9 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()>
 /// its system is restarted only after the question. `demo`: with the scripted
 /// stand-in for a device.
 fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
-    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, ..Default::default() };
+    // Left with the device in recovery mode, the flow restarts it into its
+    // own system (Quit): nothing here reaches for a device itself.
+    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, leaves_recovery: true, ..Default::default() };
     let (handle, flows) = install::start(App::Launcher, global, None, None, None, false, None, None, None, None, demo, options).map_err(|e| Error::new(Code::Io, format!("couldn't look for the device: {e}")))?;
     // Ends with this step: what comes next has the device to itself.
     let handle = orchard_runtime::driver::Running(handle);
@@ -565,7 +567,9 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                 Key::Enter if matches!(run.phase, Phase::Ready { .. }) => send(Event::Continue),
                 Key::Leave if matches!(run.phase, Phase::Ready { .. }) => {
                     ui.step_over(TITLE_TEXT, None);
-                    install::back_to_ios(global, &run.device.id.0);
+                    send(Event::Quit);
+                    // The restart is out once the flow answered.
+                    let _ = flows.recv_timeout(Duration::from_secs(2));
                     return Err(left());
                 }
                 Key::Leave if run.stoppable() => send(Event::Cancel),
