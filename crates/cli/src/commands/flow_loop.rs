@@ -1101,6 +1101,10 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         let options = orchard_flow::Options {
             // A file nothing waits for is fetched again without a word.
             quiet_fetches: true,
+            // A device left in m1n1's proxy is restarted into its own
+            // system when the run ends there, and one found there is
+            // started from it.
+            leaves_proxy: true,
             wait_for_start: true,
             restart_linux: install::restarts_linux(args),
             asks_linux_password: true,
