@@ -1544,7 +1544,10 @@ impl<O: Observer> Driver<O> {
                             // at the split, or in the one that runs. Without it
                             // (another computer started it) nothing there can be
                             // changed: it is sent back into iOS once no split runs.
-                            if let (true, true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk, &event) {
+                            // (The run's device only: another unit's ramdisk is
+                            // neither connected to nor sent anywhere.)
+                            let run_s = |id: &orchard_flow::DeviceId| flow.state.device().is_none_or(|d| d.id == *id || d.id.0.is_empty() || d.id.0.starts_with("udid-"));
+                            if let (true, true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk && matches!(&event, Event::Attached { device, .. } if run_s(&device.id)), &event) {
                                 let udid = self.ramdisks.get(&device.id).cloned().unwrap_or_default();
                                 match crate::ramdisk_access::saved_token(&self.cache, &device.id.0) {
                                     Some(token) => drop(self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT })),
@@ -1592,7 +1595,11 @@ impl<O: Observer> Driver<O> {
                                     // Nothing to ask it with: nothing is known, and Continue goes on.
                                     let _ = self.events.send(Event::SplitChecked(orchard_flow::SplitCheck::Unknown { helper: false }));
                                 }
-                                if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
+                                // Only the helper of the device the flow is about
+                                // (or will be: it has none yet) is connected
+                                // to. Another unit's is not this run's.
+                                let ours = flow.state.device().is_none_or(|d| d.id == device.id || d.id.0.is_empty() || d.id.0.starts_with("udid-"));
+                                if let Some((udid, token)) = udid.filter(|_| ours).and_then(|udid| token(&udid).map(|token| (udid, token))) {
                                     let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: companion::PORT });
                                 }
                             }

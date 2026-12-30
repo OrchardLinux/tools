@@ -1336,6 +1336,12 @@ pub enum Event {
     /// [`Event::IpadosReady`], taken only if it is the device the flow is
     /// about. What the companion's worker sends.
     IpadosRead { device: DeviceId, layout: Layout },
+    /// Something the helper on this device said (how far its split is,
+    /// that it ended, that its connection is back): the event, taken only
+    /// if that is the device the flow is about, or it is about none yet.
+    /// What the companion's worker sends: it can be connected to another
+    /// unit than the run's.
+    Of(DeviceId, Box<Event>),
     /// The resize that was asked to stop ([`Event::CancelSplit`]) gave the
     /// shrink up: iPadOS is as it was and the device restarts. It ends
     /// only the resize it was asked for.
@@ -2863,6 +2869,14 @@ pub fn for_device(text: &str) -> &'static str {
 }
 
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
+    // What a device's helper said counts for that device alone.
+    let event = match event {
+        Event::Of(device, said) => match flow.state.device() {
+            Some(known) if known.id != device => return (flow, Vec::new()),
+            _ => *said,
+        },
+        event => event,
+    };
     let screen = flow.screen(app);
     let on_form = matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. });
     let options_done = matches!(event, Event::OptionsDone);

@@ -7065,3 +7065,34 @@ fn the_flow_knows_whether_touch_ids_calibration_goes_with_the_own_system() {
     assert!(matches!(flow.state, State::CreateAccount { .. }) && flow.touch_id_calibrated());
     assert!(!Flow { touch_id_boards: told, ..Flow::new() }.touch_id_calibrated());
 }
+
+// ---- What a helper says is its device's ----
+
+#[test]
+fn what_another_units_helper_says_counts_for_nothing() {
+    let app = App::Installer;
+    let of = |device: &Device, event: Event| Event::Of(device.id.clone(), Box::new(event));
+    let progress = SplitProgress { before_bytes: 128 * GB, target_bytes: 64 * GB, measured_bytes: 100 * GB, step_target_bytes: None, confirmed_at: None, started_at: None };
+    let splitting = steps_in(app, split_flow(fresh()), vec![Event::SetIpadosBytes(64 * GB), Event::Approve(true), Event::Continue]).0;
+    // A second unit's helper, still answering: its split's end, its
+    // progress, its refusals and its connection are not this split's.
+    for said in [Event::SplitFinished { ok: true }, Event::SplitFinished { ok: false }, Event::SplitProgress(progress), Event::SplitRefused("no".into()), Event::SplitUnchanged, Event::CompanionLost, Event::SplitCancelled, Event::IpadosReady { layout: split_before() }] {
+        let (flow, e) = step(app, splitting.clone(), of(&ipad7(), said.clone()));
+        assert!(e.is_empty() && flow == splitting, "{said:?}");
+    }
+    let lost = step(app, split_flow(fresh()), Event::CompanionLost).0;
+    let (flow, _) = step(app, lost.clone(), of(&ipad7(), Event::CompanionBack));
+    assert!(!flow.companion, "the split screen stays closed to Continue");
+    let (flow, _) = step(app, lost, of(&ipad6(), Event::CompanionBack));
+    assert!(flow.companion);
+    // Its own helper's count as ever, each as the event itself does.
+    for said in [Event::SplitFinished { ok: true }, Event::SplitProgress(progress), Event::SplitRefused("no".into()), Event::SplitUnchanged] {
+        let named = step(app, splitting.clone(), of(&ipad6(), said.clone()));
+        assert!(named == step(app, splitting.clone(), said.clone()), "{said:?}");
+    }
+    assert!(matches!(step(app, splitting, of(&ipad6(), Event::SplitFinished { ok: true })).0.state, State::SplitDone { .. }));
+    // Before any device is known, what a helper says is taken (a split
+    // found running names its device itself).
+    let (flow, _) = steps_in(app, Flow::new(), vec![Event::Started, of(&ipad6(), Event::SplitRunning { device: ipad6(), omarchy_gb: 32 })]);
+    assert!(matches!(flow.state, State::Splitting { reopened: true, .. }));
+}
