@@ -780,6 +780,36 @@ impl Space {
     }
 }
 
+/// What the screens say of the chosen system's release, once it is read
+/// ([`Event::Release`]): no frontend reads the release itself. What else a
+/// release states for the screens (that it has no account to set, what
+/// "allow this computer in" means for it, that it finishes its own install)
+/// belongs here too, each with the rule that reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub name: String,
+    pub version: String,
+    /// The account user the release creates; the account step asks for its
+    /// password. None: the release names none.
+    pub account_user: Option<String>,
+    /// Whether the release asks for a lock screen PIN.
+    pub account_pin: bool,
+    /// The started system says when it is ready (the release's ready file):
+    /// the end waits for [`Event::SystemReady`].
+    pub ready: bool,
+    /// The boards the root is for, where it isn't for every board of its
+    /// architecture (an image with one device's own kernel). Empty: every
+    /// board.
+    pub boards: Vec<String>,
+}
+
+impl ReleaseInfo {
+    /// Whether the root is for `board`, as far as `boards` says.
+    pub fn has_board(&self, board: &str) -> bool {
+        self.boards.is_empty() || self.boards.iter().any(|b| b == board)
+    }
+}
+
 /// The split chosen against the space the system needs: what a screen
 /// shows when it asks before a split below the recommendation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1077,6 +1107,8 @@ pub enum Event {
     Systems(Vec<System>),
     /// The chosen system's release, read: the space it needs.
     Space(Space),
+    /// The chosen system's release, read: what the screens say of it.
+    Release(ReleaseInfo),
     /// orchard's list couldn't be read (the runtime tries again).
     SystemsFailed(String),
     /// "Choose a system": the system at this place of the list.
@@ -1499,6 +1531,9 @@ pub struct Flow {
     /// The space the chosen system needs, from its release
     /// ([`Event::Space`]); 10 GB until it is read.
     pub space: Space,
+    /// The chosen system's release, once read ([`Event::Release`]); None
+    /// again from another choice until that one's is read.
+    pub release: Option<ReleaseInfo>,
     /// The device left USB from a Found screen whose Continue would have
     /// restarted it into recovery mode: put into DFU mode by hand from
     /// there, it goes on as Continue would have, from DFU mode.
@@ -2010,7 +2045,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2498,6 +2533,15 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::Space(space) => {
             flow.space = space;
+            return (flow, out);
+        }
+        Event::Release(release) => {
+            flow.release = Some(release);
+            // Not for the device that is there: it stops as for a system
+            // the list rules out, unless the install is past its start.
+            if app == App::Installer && !matches!(flow.state, State::ChooseSystem { .. } | State::Installing { .. } | State::InstallFailed { .. } | State::Starting { .. }) {
+                not_for_device(&mut flow);
+            }
             return (flow, out);
         }
         Event::Systems(list) => {
@@ -3209,14 +3253,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     // The system to install isn't available for the device found (a link's,
     // or the terminal's): it stops there with the list's reason, before
     // anything of it is downloaded.
-    if app == App::Installer && !matches!(flow.state, State::Unsupported { .. } | State::ChooseSystem { .. }) {
-        let not_for = flow.state.device().and_then(|d| {
-            let system = flow.system_to_install()?;
-            Some(NotFor { system: system.name.clone(), why: system.unavailable_on(d)?.to_owned() })
-        });
-        if let (Some(not_for), Some(device)) = (not_for, flow.state.device().cloned()) {
-            flow.state = State::Unsupported { device, not_for: Some(not_for) };
-        }
+    if app == App::Installer && !matches!(flow.state, State::ChooseSystem { .. }) {
+        not_for_device(&mut flow);
     }
     // The board is known from Found on: start its assets once.
     // (The launcher installs nothing: its Chain started at the start.)
@@ -3236,6 +3274,24 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     route(&mut flow, effects, &mut out);
     (flow, out)
+}
+
+/// Stops on a device the system to install isn't available for
+/// ([`State::Unsupported`] with its reason): the list rules out its
+/// architecture, or the release read is for other boards.
+fn not_for_device(flow: &mut Flow) {
+    if matches!(flow.state, State::Unsupported { .. }) {
+        return;
+    }
+    let Some(device) = flow.state.device().cloned() else { return };
+    let by_list = flow.system_to_install().and_then(|system| Some(NotFor { system: system.name.clone(), why: system.unavailable_on(&device)?.to_owned() }));
+    let by_release = || {
+        let release = flow.release.as_ref().filter(|r| !r.has_board(&device.board))?;
+        Some(NotFor { system: release.name.clone(), why: format!("{} {} is for these boards: {}.", release.name, release.version, release.boards.join(", ")) })
+    };
+    if let Some(not_for) = by_list.or_else(by_release) {
+        flow.state = State::Unsupported { device, not_for: Some(not_for) };
+    }
 }
 
 /// What the iPad's copy of the split's record says (installer-app.pen note
@@ -4114,6 +4170,10 @@ fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
     };
     for &asset in again {
         flow.assets.set(asset, AssetState::NotStarted);
+    }
+    // Its release is read anew: nothing of the one before is said of it.
+    if flow.system.as_ref() != Some(&chosen) {
+        flow.release = None;
     }
     flow.system = Some(chosen.clone());
     flow.assets.held = false;

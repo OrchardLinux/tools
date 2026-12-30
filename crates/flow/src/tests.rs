@@ -4343,3 +4343,58 @@ fn secrets_never_show_in_a_formatted_effect_state_or_event() {
     assert_eq!(said[0], "SignIn { apple_id: (hidden), password: (hidden) }");
     assert!(said[3].contains("username: \"me\""), "{}", said[3]);
 }
+
+// ---- The release, as the flow knows it ----
+
+fn release_of(name: &str) -> ReleaseInfo {
+    ReleaseInfo { name: name.into(), version: "3.2".into(), account_user: Some("tablet".into()), account_pin: true, ready: true, boards: Vec::new() }
+}
+
+/// The screens read the release from the flow: the chosen system's, and
+/// nothing of the one before once another is chosen.
+#[test]
+fn the_release_read_is_the_chosen_systems() {
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
+    assert_eq!(flow.release, None);
+    let (flow, e) = step(App::Installer, flow, Event::Release(release_of("Omarchy A")));
+    assert!(e.is_empty());
+    assert_eq!(flow.release, Some(release_of("Omarchy A")));
+    // Another channel, another system: None until its own arrives.
+    let (other_channel, _) = step(App::Installer, flow.clone(), Event::SetChannel(Channel::Dev));
+    assert_eq!(other_channel.release, None);
+    let (flow, _) = step(App::Installer, flow, Event::SelectSystem(1));
+    assert_eq!(flow.release, None);
+    let (flow, _) = step(App::Installer, flow, Event::Release(release_of("Minimal Alpine")));
+    // Continue with what was fetched ahead keeps it.
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::Found { .. }));
+    assert_eq!(flow.release.map(|r| r.name), Some("Minimal Alpine".into()));
+    // The terminal's one system: read as its root is fetched.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, Event::Release(release_of("Omarchy A")), seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+    assert_eq!(flow.release, Some(release_of("Omarchy A")));
+    assert!(matches!(flow.state, State::Found { .. }));
+}
+
+/// A release for some boards only stops on another board as a system the
+/// list rules out does, whichever comes first, the device or the release;
+/// one for every board (as all are today) stops nowhere.
+#[test]
+fn a_release_for_other_boards_stops_at_the_device() {
+    let only = |boards: &[&str]| ReleaseInfo { boards: boards.iter().map(|b| (*b).to_owned()).collect(), ..release_of("Android") };
+    let stopped = |flow: &Flow| matches!(&flow.state, State::Unsupported { not_for: Some(not_for), .. } if not_for.system == "Android" && not_for.why == "Android 3.2 is for these boards: n41, n42.");
+    let device = seen(on(ipad6(), "16.5"), UsbMode::Normal);
+    let (flow, _) = steps(App::Installer, vec![Event::Started, device.clone(), Event::Release(only(&["n41", "n42"]))]);
+    assert!(stopped(&flow), "{:?}", flow.state);
+    let (flow, _) = steps(App::Installer, vec![Event::Started, Event::Release(only(&["n41", "n42"])), device.clone()]);
+    assert!(stopped(&flow), "{:?}", flow.state);
+    // Found again in another mode: still not for it.
+    let (flow, _) = step(App::Installer, flow, dfu(ipad6()));
+    assert!(stopped(&flow), "{:?}", flow.state);
+    for release in [only(&["j71b"]), only(&[])] {
+        let (flow, _) = steps(App::Installer, vec![Event::Started, device.clone(), Event::Release(release)]);
+        assert!(matches!(flow.state, State::Found { .. }), "{:?}", flow.state);
+    }
+    // The launcher installs nothing: a release is none of its business.
+    let (flow, _) = steps(App::Launcher, vec![Event::Started, device, Event::Release(only(&["n41"]))]);
+    assert!(matches!(flow.state, State::Found { .. }));
+}

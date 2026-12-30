@@ -296,6 +296,18 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
     list
 }
 
+/// The release of the system in effect, as the demo has it: the system's
+/// name from its list, the account the terminal's demo has asked for so far
+/// (the user `tablet`, a lock screen PIN), and no version, which only a
+/// published release has. Nothing in the demo says "ready".
+fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution]) -> Option<orchard_flow::ReleaseInfo> {
+    let system = match &flow.system {
+        Some(chosen) => systems.iter().map(|d| &d.system).find(|s| s.id == chosen.id),
+        None => flow.systems.first(),
+    }?;
+    Some(orchard_flow::ReleaseInfo { name: system.name.clone(), account_user: Some("tablet".into()), account_pin: true, ..Default::default() })
+}
+
 /// Runs the flow against the script until the receiver closes.
 /// `given`: the run's options; wait_for_start (the command line's) asks for Enter before each
 /// restart into recovery mode, as its real runs do.
@@ -548,6 +560,13 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                 // m1n1 took the start command: it carries on by itself.
                 Effect::BootEntry(_) => due.push((at(1.5), Event::EntryStarted)),
                 Effect::Quit => observer.quit(),
+                // The root's fetch reads the release first, as the executor does.
+                Effect::Fetch(asset @ orchard_flow::Asset::RootImage) => {
+                    if let Some(release) = release_of(&next, &systems) {
+                        due.push((at(0.3), Event::Release(release)));
+                    }
+                    due.push((at(0.5), Event::AssetReady(asset)));
+                }
                 Effect::Fetch(asset) => due.push((at(0.5), Event::AssetReady(asset))),
                 Effect::FetchSystems => {
                     // A link's system: its name and wordmark as the list comes in.

@@ -129,6 +129,20 @@ fn needed() -> bool {
     !STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale()))
 }
 
+/// What the flow's screens say of a release ([`Event::Release`]).
+fn release_info(rel: &Release) -> orchard_flow::ReleaseInfo {
+    orchard_flow::ReleaseInfo {
+        name: rel.name.clone(),
+        version: rel.version.clone(),
+        account_user: rel.account_user.clone(),
+        account_pin: rel.account_pin,
+        ready: rel.ready.is_some(),
+        // A release names no boards yet: every one is for every board of
+        // its architecture.
+        boards: Vec::new(),
+    }
+}
+
 thread_local! {
     /// On a fetch's thread: whether a newer choice no longer needs it.
     static STALE: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
@@ -365,7 +379,12 @@ impl Executor {
                 };
                 // The space the system needs, for the split, as soon as its
                 // release is read and before its root is downloaded.
-                let _ = self.events.send(Event::Space(orchard_flow::Space::of(rel.minimum_bytes, rel.recommended_bytes)));
+                // What the screens say of it (its name, version and account)
+                // with it. Not of a release another choice replaced since.
+                if needed() {
+                    let _ = self.events.send(Event::Space(orchard_flow::Space::of(rel.minimum_bytes, rel.recommended_bytes)));
+                    let _ = self.events.send(Event::Release(release_info(&rel)));
+                }
                 self.download(&rel.root_map)?;
                 self.download(&rel.root).map(drop)
             }
@@ -1419,6 +1438,10 @@ mod tests {
         let ready = loop {
             match heard.recv_timeout(std::time::Duration::from_secs(20)) {
                 Ok(Event::Space(_)) => continue,
+                Ok(Event::Release(release)) => {
+                    assert_eq!((release.name.as_str(), release.version.as_str()), ("Distro", "armv7"), "the device's release, not the guess's");
+                    continue;
+                }
                 other => break other,
             }
         };
