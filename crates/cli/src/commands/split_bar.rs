@@ -315,7 +315,7 @@ pub fn of(key: Key) -> Press {
     match key {
         Key::Enter => Press::Enter,
         Key::Leave | Key::Char('q' | 'Q') => Press::Leave,
-        Key::Back => Press::Backspace,
+        Key::Back | Key::Delete => Press::Backspace,
         Key::Left | Key::Char('h') => Press::Left,
         Key::Right | Key::Char('l') => Press::Right,
         // Up is more for iPadOS, as right is; down more for the system.

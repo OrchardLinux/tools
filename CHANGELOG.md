@@ -38,8 +38,14 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   into a temporary system or into recovery mode is restarted into its own,
   and ends with "Stopped by Ctrl-C." and status 130 at every question; at
   some it used to end as "Nothing was changed" with status 8.
+- A password that wasn't taken starts empty: the account's, when it was too
+  short, and a running system's or iOS's, when it was wrong. More typed behind
+  the dots that stood there was wrong again. The Delete key works in what is
+  typed.
 - A system named on the command line has its step at once, above the question
   for its version.
+- The log's path under a failure stays inside the frame where it is longer
+  than the row.
 - A system names its channels as it likes: the installers show its own names
   and descriptions, and `--channel` takes them. A name the system doesn't have
   is refused with the ones it has.

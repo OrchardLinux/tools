@@ -134,7 +134,10 @@ impl Form {
                 self.note = self.wrong();
                 if self.note.is_some() {
                     // Which of the two was mistyped nobody sees: both anew.
-                    if row == 1 {
+                    // So is a password that wasn't taken: its dots say
+                    // nothing of what stands there, and more typed behind
+                    // them is wrong again. A PIN that is too short is typed on.
+                    if row == 1 || self.here() == Some(Question::Password) {
                         self.clear();
                     }
                 } else if !ssh && row == 0 {
@@ -153,7 +156,7 @@ impl Form {
                     typed[1].clear();
                 }
             }
-            Key::Back => {
+            Key::Back | Key::Delete => {
                 if let Some(typed) = self.typed() {
                     typed[row].pop();
                 }
@@ -336,8 +339,10 @@ mod tests {
     fn a_wrong_answer_is_said_and_two_that_differ_are_typed_anew() {
         let mut f = form(false);
         write(&mut f, "short\n");
-        assert_eq!(plain(&f, 60).last().unwrap(), "└  The password needs 8 or more characters");
-        write(&mut f, "er one\nshorter two\n");
+        assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password", "└  The password needs 8 or more characters"]);
+        // It starts empty: what is typed next is the whole of it.
+        assert_eq!(f.password[0], "");
+        write(&mut f, "shorter one\nshorter two\n");
         assert_eq!((f.repeating, f.password[0].as_str(), f.password[1].as_str()), (false, "", ""));
         assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password", "└  The passwords don't match, type it again"]);
         write(&mut f, "shorter one\nshorter");

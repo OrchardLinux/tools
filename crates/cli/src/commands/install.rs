@@ -73,7 +73,8 @@ pub struct InstallArgs {
     #[arg(long, requires = "disk")]
     pub another: bool,
     /// Answer yes to every question: erasing the partitions after iPadOS,
-    /// removing a system snapshot
+    /// removing a system snapshot. The steps into DFU mode still wait for
+    /// Enter: the buttons are held by a person
     #[arg(long)]
     pub yes: bool,
     /// Allow SSH from this computer (import its keys)

@@ -171,6 +171,31 @@ fn rich(text: &str, rgb: u32, room: usize) -> Vec<String> {
     rows
 }
 
+/// A path after its label, in rows of at most ROOM columns: broken after
+/// a `/` where it is longer, so that every row stays in the frame.
+fn path_rows(label: &str, path: &str, room: usize) -> Vec<String> {
+    let mut rows = vec![label.to_owned()];
+    let mut piece = String::new();
+    for ch in path.chars() {
+        piece.push(ch);
+        if ch == '/' || term::text_width(&piece) >= room {
+            let row = rows.last_mut().expect("one row");
+            if term::text_width(row) + term::text_width(&piece) > room && !row.is_empty() && row.as_str() != label {
+                rows.push(String::new());
+            }
+            rows.last_mut().expect("one row").push_str(&piece);
+            piece.clear();
+        }
+    }
+    let row = rows.last_mut().expect("one row");
+    if term::text_width(row) + term::text_width(&piece) > room && row.as_str() != label {
+        rows.push(piece);
+    } else {
+        row.push_str(&piece);
+    }
+    rows
+}
+
 /// Steps for the person, with their numbers; `**words**` are bold.
 pub fn numbered(steps: &[String], room: usize) -> Vec<String> {
     let mut rows = Vec::new();
@@ -205,6 +230,9 @@ pub enum Key {
     /// A character typed, and one taken back.
     Char(char),
     Back,
+    /// The Delete key: the character after the mark, or as Backspace
+    /// where the mark stands at the end.
+    Delete,
     Tab,
     /// Shift with left and right.
     ShiftLeft,
@@ -247,6 +275,7 @@ pub fn key_of(first: u8, next: &mut dyn FnMut() -> Option<u8>) -> Key {
                 [b'[', b'1', b';', _, b'C'] => Key::ShiftRight,
                 [b'[' | b'O', b'H'] | [b'[', b'1', b'~'] => Key::Home,
                 [b'[' | b'O', b'F'] | [b'[', b'4', b'~'] => Key::End,
+                [b'[', b'3', b'~'] => Key::Delete,
                 _ => Key::Other,
             }
         }
@@ -553,6 +582,7 @@ impl Widget for Line<'_> {
         match key {
             Key::Char(c) => self.typed.insert(c),
             Key::Back => self.typed.delete_left(),
+            Key::Delete => self.typed.delete_right(),
             Key::Left => self.typed.move_left(),
             Key::Right => self.typed.move_right(),
             Key::Home => self.typed.move_home(),
@@ -565,6 +595,10 @@ impl Widget for Line<'_> {
                 }
                 match if typed.is_empty() { Err("Input required".to_owned()) } else { (self.check)(&typed) } {
                     Ok(()) => return Some(Some(typed)),
+                    // A secret that wasn't taken is typed anew: what stood
+                    // there can't be seen, and more typed behind it is wrong
+                    // again.
+                    Err(why) if self.secret => self.refused(&why),
                     Err(why) => self.wrong = Some(why),
                 }
             }
@@ -702,7 +736,7 @@ impl Widget for Erase {
 
     fn press(&mut self, key: Key) -> Option<bool> {
         match key {
-            Key::Back => {
+            Key::Back | Key::Delete => {
                 self.text.pop();
             }
             Key::Char(c @ ' '..='~') if self.text.len() < 12 => self.text.push(c),
@@ -1552,7 +1586,7 @@ impl Ui {
             rows.extend(hint.lines().flat_map(|line| rich(line, SUB, room)));
         }
         if let Some(log) = orchard_cache::runlog::path() {
-            rows.push(ink(MUTED, &format!("Log: {}", log.display())));
+            rows.extend(path_rows("Log: ", &log.display().to_string(), room).iter().map(|row| ink(MUTED, row)));
         }
         let title = rows.remove(0);
         screen.settle(&open("▲", RED, &title, rows.into_iter().map(|row| format!("  {row}"))));
@@ -1949,6 +1983,10 @@ pub(crate) mod tests {
         // A sequence ends with its letter: what follows is the next key.
         let mut rest = b"[Bx".iter().copied();
         assert_eq!((key_of(0x1b, &mut || rest.next()), rest.next()), (Key::Down, Some(b'x')));
+        // Two arrow keys that arrive together are two keys.
+        let mut both = b"[B\x1b[B".iter().copied();
+        assert_eq!((key_of(0x1b, &mut || both.next()), both.next().map(|first| key_of(first, &mut || both.next()))), (Key::Down, Some(Key::Down)));
+        assert_eq!(key(b"\x1b[3~"), Key::Delete);
     }
 
     #[test]
@@ -2268,8 +2306,9 @@ pub(crate) mod tests {
         };
         let mut line = Line::secret("Root password of iOS", check);
         assert_eq!(types(&ui, &input, &mut line, &["hunter2-secret", "\r"]), None);
-        assert_eq!(line.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["▲  Root password of iOS", "│  ••••••••••••••", "└  That password is wrong"]);
-        assert_eq!(types(&ui, &input, &mut line, &["!", "\r"]), Some(Some("hunter2-secret!".into())));
+        // Not taken: it starts empty, and what is typed next is the whole of it.
+        assert_eq!(line.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["▲  Root password of iOS", "│", "└  That password is wrong"]);
+        assert_eq!(types(&ui, &input, &mut line, &["hunter2-secret!", "\r"]), Some(Some("hunter2-secret!".into())));
         let shown = written.shows();
         assert_eq!(shown[shown.len() - 4..], ["◇  Root password of iOS", "│  •••••••••••••••", "│", ""]);
         let log = std::fs::read_to_string(&path).unwrap();
