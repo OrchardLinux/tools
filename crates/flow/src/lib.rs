@@ -1418,6 +1418,11 @@ pub enum Event {
     /// The running Linux wants its user's password before it restarts
     /// into recovery mode (`user`; None: it doesn't say whose).
     LinuxNeedsPassword { user: Option<String> },
+    /// The restart into recovery mode was sent to the running Linux, and
+    /// it took the command: from here it has [`LINUX_RESTART`] to leave
+    /// USB (reaching it and asking for its password came before, and
+    /// don't count).
+    LinuxRestartSent,
     /// The person typed it.
     EditLinuxPassword(Secret),
     /// It is not the password.
@@ -1730,6 +1735,10 @@ pub struct Flow {
     /// (its `by_hand`), and the program says that it didn't restart. Over
     /// when the round is, or the device leaves Linux.
     pub linux_stayed: bool,
+    /// The restart was sent to the running Linux of this round
+    /// ([`Event::LinuxRestartSent`]); over with the round, or when the
+    /// device leaves Linux.
+    pub linux_restart_sent: bool,
     /// The files that failed while no step waited for them
     /// ([`Options::quiet_fetches`]; the ramdisk route's in every program):
     /// nothing is said of them, and each is fetched again once a step
@@ -2642,7 +2651,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, linux_restart_sent: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2791,13 +2800,14 @@ impl Flow {
 
     /// The running Linux was told to restart into recovery mode and is
     /// still on USB: it leaves within [`LINUX_RESTART`], or it didn't take
-    /// the restart (`Flow::linux_stayed`). Not while it asks for its
-    /// user's password (from when that is sent again), or has refused.
+    /// the restart (`Flow::linux_stayed`). From the moment the restart
+    /// was sent ([`Event::LinuxRestartSent`]): not while it is reached
+    /// or asks for its user's password, and never after a refusal.
     /// For a program that waits for Start (the command line): the
     /// window's round has no such timer, and stays as it was.
     fn linux_restarting(&self) -> bool {
         self.options.wait_for_start
-            && self.linux_password.as_ref().is_none_or(|asked| asked.busy)
+            && self.linux_restart_sent
             && self.linux_refusal.is_none()
             && self.at.as_ref().is_some_and(|(_, mode)| *mode == UsbMode::Installed)
             && matches!(self.state, State::DfuAgain { seen: Some(UsbMode::Installed), recovery: None, by_hand: false, started: true, .. })
@@ -3187,6 +3197,10 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Installed), .. }) {
         flow.linux_password = None;
         flow.linux_refusal = None;
+    }
+    // A restart that was sent is this round's while it waits for Linux to go.
+    if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Installed), by_hand: false, started: true, .. }) {
+        flow.linux_restart_sent = false;
     }
     if matches!(flow.state, State::Connect | State::Several { .. }) || flow.ctx().at.is_some_and(|mode| mode != UsbMode::Installed) {
         flow.runs = None;
@@ -5064,11 +5078,16 @@ fn waits_that_end(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (
         // The restart went out and Linux is still on USB: it didn't take
         // it after all. The round is the buttons' from here, as where the
         // restart is refused, and the program says that it didn't restart.
+        Event::LinuxRestartSent => {
+            flow.linux_restart_sent = matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), recovery: None, by_hand: false, started: true, .. });
+            Ok((flow, Vec::new()))
+        }
         Event::Timeout if flow.linux_restarting() => {
             if let State::DfuAgain { awaits_start, by_hand, started, .. } = &mut flow.state {
                 (*awaits_start, *by_hand, *started) = (false, true, false);
             }
             flow.linux_stayed = true;
+            flow.linux_restart_sent = false;
             Ok((flow, Vec::new()))
         }
         // Held back for as long as the timer said: the replug first,

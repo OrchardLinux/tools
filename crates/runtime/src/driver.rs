@@ -487,7 +487,10 @@ fn restart_linux(cache: std::path::PathBuf, location: Option<String>, asks: bool
         let said = |what: &str, e: &orchard_cache::Error| orchard_cache::note!("{} linux: {what}: {e}", crate::install::stamp());
         if !asks {
             match orchard_remote::recovery::restart_into_recovery(&cache, &device) {
-                Ok(()) => orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
+                Ok(()) => {
+                    orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp());
+                    let _ = events.send(Event::LinuxRestartSent);
+                }
                 Err(e) => {
                     said("restart into recovery mode", &e);
                     let _ = events.send(Event::RecoveryFailed(e.to_string()));
@@ -529,7 +532,11 @@ fn restart_linux(cache: std::path::PathBuf, location: Option<String>, asks: bool
             },
         }
         match restart.go() {
-            Ok(()) => orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
+            // Sent and taken: from here it has its time to leave USB.
+            Ok(()) => {
+                orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp());
+                let _ = events.send(Event::LinuxRestartSent);
+            }
             Err(e) => refused(LinuxRefusal::Restart, "restart into recovery mode", e),
         }
     });

@@ -203,6 +203,12 @@ fn a_linux_that_stays_up_after_its_restart_ends_in_the_buttons_run() {
         assert!(flow.timer().is_none(), "nothing runs before Start");
         let (flow, effects) = step(app, flow, Event::Continue);
         assert!(effects.iter().any(|e| matches!(e, Effect::RestartLinuxIntoRecovery(_))), "{effects:?}");
+        // Reaching it and asking what it wants takes its own time: the
+        // clock starts when the restart was sent.
+        assert_eq!(flow.timer(), None);
+        let (same, _) = step(app, flow.clone(), Event::Timeout);
+        assert!(same.state == flow.state && !same.linux_stayed);
+        let (flow, _) = step(app, flow, Event::LinuxRestartSent);
         assert_eq!(flow.timer(), Some(("linux-restart", LINUX_RESTART)));
         assert!(!flow.linux_stayed && !flow.hand_waits());
         let (flow, effects) = step(app, flow, Event::Timeout);
@@ -228,6 +234,7 @@ fn a_linux_that_stays_up_after_its_restart_ends_in_the_buttons_run() {
 fn the_wait_for_a_linux_restart_is_only_for_a_restart_that_is_out() {
     let app = App::Launcher;
     let (flow, _) = step(app, linux_round(), Event::Continue);
+    assert!(flow.timer().is_none(), "sent to the runtime, not yet to Linux");
     let (asked, _) = step(app, flow.clone(), Event::LinuxNeedsPassword { user: Some("tablet".into()) });
     assert!(asked.timer().is_none());
     // A Timeout that was on its way changes nothing there.
@@ -235,9 +242,17 @@ fn the_wait_for_a_linux_restart_is_only_for_a_restart_that_is_out() {
     assert!(same.state == asked.state && !same.linux_stayed);
     let (sent, effects) = run(app, asked, vec![Event::EditLinuxPassword(Secret::new("pw")), Event::Continue]);
     assert!(matches!(acts(&effects)[..], [Effect::RestartLinuxWithPassword { .. }]), "{effects:?}");
+    assert!(sent.timer().is_none(), "the password is being tried");
+    let (wrong, _) = step(app, sent.clone(), Event::LinuxPasswordRefused);
+    assert!(wrong.timer().is_none());
+    let (sent, _) = step(app, sent, Event::LinuxRestartSent);
     assert_eq!(sent.timer(), Some(("linux-restart", LINUX_RESTART)));
+    let (flow, _) = step(app, flow, Event::LinuxRestartSent);
     let (refused, _) = step(app, flow.clone(), Event::LinuxRefused(LinuxRefusal::NotAllowed, "no".into()));
-    assert!(refused.timer().is_none() && !refused.linux_stayed);
+    assert!(refused.timer().is_none() && !refused.linux_stayed && !refused.linux_restart_sent);
+    // Said on another screen, it is nothing's.
+    let (elsewhere, _) = step(app, at(State::Found { device: ipad6(), mode: UsbMode::Installed, confirm_skip: false, restart: false }, Some(UsbMode::Installed)), Event::LinuxRestartSent);
+    assert!(!elsewhere.linux_restart_sent && elsewhere.timer().is_none());
     let (gone, _) = step(app, flow, Event::Detached { id: ipad6().id });
     assert!(gone.timer().is_none());
     let (still, _) = step(app, gone.clone(), Event::Timeout);
@@ -686,6 +701,7 @@ fn states() -> Vec<(&'static str, State, Option<UsbMode>)> {
         ("Round/Retry/off-usb", round(Again::Retry, None, false, false, false), None),
         ("Round/Install/linux/awaits", round(Again::Install, Some(Installed), true, false, false), Some(Installed)),
         ("Round/Install/linux/started", round(Again::Install, Some(Installed), false, false, true), Some(Installed)),
+        ("Round/Install/linux/reaching", round(Again::Install, Some(Installed), false, false, true), Some(Installed)),
         ("CreateAccount/starting", State::CreateAccount { device: d(), account: account(), env: None, erase_approved: false, slow: false }, Some(Dfu)),
         ("CreateAccount/env", State::CreateAccount { device: d(), account: account(), env: Some(layout()), erase_approved: false, slow: false }, Some(Install)),
         ("NotPrepared", State::NotPrepared { device: d(), env: Some(Layout { ipados_gb: 128, ..layout() }) }, Some(Install)),
@@ -777,6 +793,10 @@ fn at_work(flow: &Flow, started: &[Effect]) -> bool {
         // within seconds, or lockdown's refusal comes back (RecoveryFailed).
         // (A running Linux has its timer, LINUX_RESTART.)
         State::DfuAgain { seen: Some(UsbMode::Normal), started: true, recovery: None, .. } => true,
+        // Linux is being reached for its restart: the runtime says that
+        // it was sent (the timer runs from there), that a password is
+        // wanted, or why it can't be done.
+        State::DfuAgain { seen: Some(UsbMode::Installed), started: true, recovery: None, by_hand: false, .. } if !flow.linux_restart_sent => true,
         // A restart, a start or a question that this step sent to the
         // device: each reports (RecoveryFailed, ChainFailed, the Linux
         // events) or shows as a change on USB.
@@ -865,6 +885,8 @@ fn every_state_leads_on_after_every_usb_event() {
                     let mut flow = at(state.clone(), mode);
                     flow.options.helper = helper;
                     flow.companion = true;
+                    // (The round that told Linux to restart: it was sent.)
+                    flow.linux_restart_sent = name == "Round/Install/linux/started";
                     let (flow, effects) = run(app, flow, events);
                     if effects.contains(&Effect::Quit) {
                         continue;
@@ -985,6 +1007,7 @@ fn the_window_keeps_its_round_in_pwned_dfu_mode_and_its_wait_for_linux() {
         let mut flow = Flow::new();
         flow.at = Some((ipad6().id, UsbMode::Installed));
         flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false, started: true };
+        let (flow, _) = step(app, flow, Event::LinuxRestartSent);
         assert_eq!(flow.timer(), None);
         let (next, effects) = step(app, flow.clone(), Event::Timeout);
         assert!(next.state == flow.state && !next.linux_stayed && acts(&effects).is_empty());
