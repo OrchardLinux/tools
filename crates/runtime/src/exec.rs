@@ -120,8 +120,9 @@ pub(crate) const MONITOR_STUB: &str = "monitor-stub.macho";
 /// the logo of the release: for the iBSS route m1n1's Mach-O build (not for
 /// a 32-bit board, whose m1n1 is its release's), the stub where the chip
 /// is two-stage, and Apple's boot files; for palera1n and checkra1n, Pongo
-/// and the plain m1n1. None: for no start in particular (the launcher's,
-/// before a device is known), Pongo and the plain m1n1 as ever.
+/// and the plain m1n1. None: for no start in particular (no device is
+/// known), Pongo and the plain m1n1 as ever. A launch reads the same files
+/// as an install's start (`chain::send_m1n1`): no Pongo for an iBSS device.
 pub(crate) fn chain_needs(start: Option<orchard_flow::Start>, img3: bool, two_stage: bool) -> Vec<Need> {
     match start {
         Some(orchard_flow::Start::Ibss) if img3 => vec![Need::Iboot, Need::Img3DeviceTree],
@@ -1787,6 +1788,9 @@ mod tests {
                 "executor.download(&executor.orchard_tools()?.m1n1)".into(),
                 "executor.pongo_image()".into(),
                 "rel.logo.as_ref().map(|l| executor.download(l)".into(),
+                // The launcher's start: by the same route, the same files.
+                "let ibss = !pongo && executor.boot_route(&device.board)?.name == \"ibss\";".into(),
+                "crate::ibss::start(executor, session, &device.board, None, |m1n1| image(given.unwrap_or_else(|| m1n1.to_vec())))?;".into(),
                 "executor.download(rel.install_tools()?)".into(),
                 "executor.download(receipt)".into(),
             ],

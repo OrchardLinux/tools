@@ -6221,3 +6221,42 @@ fn the_ramdisk_route_takes_any_device_only_where_it_starts_through_pongo() {
     let palera1n = Flow { options: Options { helper: Some(Helper::Palera1n), ..recommending() }, ..round(Some(Vec::new())) };
     assert!(palera1n.takes_any_device() && palera1n.refusing());
 }
+
+// ---- The launcher's files ----
+
+/// `orchard launch`: nothing before the board is known (no Pongo for a
+/// device iBSS starts), then what its start sends and runs, at once.
+#[test]
+fn the_launcher_fetches_what_its_start_sends_once_the_board_is_known() {
+    use assets::Tool;
+    let app = App::Launcher;
+    let (flow, e) = steps(app, vec![Event::Started]);
+    assert!(e.is_empty() && flow.assets.chain == AssetState::NotStarted, "{e:?}");
+    // Known, in any mode: the boot files of its start and the start's tool.
+    for mode in [UsbMode::Normal, UsbMode::Recovery, UsbMode::Dfu] {
+        let (flow, e) = step(app, flow.clone(), seen(ipad6(), mode));
+        assert_eq!(fetches(&e), [Asset::Chain, Asset::Palera1n], "{mode:?}");
+        assert_eq!((flow.assets.chain_for, flow.tools(app)), (Some(Some(Start::Ibss)), vec![Tool::Gaster]));
+        // Nothing of an install.
+        assert_eq!(flow.assets.platform_layer, AssetState::NotStarted);
+        // The start waits for exactly these.
+        let (flow, _) = steps_in(app, flow, vec![Event::Continue, dfu(ipad6())]);
+        if matches!(flow.state, State::Launching { .. }) {
+            assert_eq!(flow.start_waits_for(), Some(Asset::Palera1n));
+        }
+    }
+    // Another start chosen and Done: Pongo's files in place of iBSS's.
+    let (flow, _) = step(app, flow, seen(ipad6(), UsbMode::Dfu));
+    let (flow, e) = steps_in(app, flow, vec![Event::SetOptions(Options { start: Some(Start::Palera1n), ..Options::default() }), Event::OptionsDone]);
+    assert_eq!(fetches(&e), [Asset::Palera1n, Asset::Chain]);
+    assert_eq!((flow.assets.chain_for, flow.tools(app)), (Some(Some(Start::Palera1n)), vec![Tool::Palera1n { two: false }]));
+    // The same unit turns out to be another board: that board's files.
+    let (flow, _) = steps(app, vec![Event::Started, seen(ipad6(), UsbMode::Normal)]);
+    let (_, e) = step(app, flow, seen(Device { board: "j72b".into(), ..ipad6() }, UsbMode::Dfu));
+    assert_eq!(fetches(&e), [Asset::Chain]);
+    // The window, started on a device in DFU mode (the launcher's flow
+    // until Install is chosen), fetches the same boot files once.
+    let (flow, e) = one_app(vec![dfu(ipad6())]);
+    assert_eq!(fetches(&e).iter().filter(|a| **a == Asset::Chain).count(), 1);
+    assert_eq!(flow.assets.chain_for, Some(Some(Start::Ibss)));
+}

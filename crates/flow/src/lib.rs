@@ -3031,9 +3031,10 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 flow.assets.held = flow.system.is_none();
                 out.push(Effect::FetchSystems);
             }
-            // The launcher installs nothing: only what starts the device.
+            // The launcher installs nothing: only what starts the device,
+            // which is the board's and its start's (fetched once it is known).
             let first: &[Asset] = match app {
-                App::Launcher => &[Asset::Chain],
+                App::Launcher => &[],
                 // Only making room: no system, nothing of one.
                 _ if flow.options.only_room => &[],
                 _ if flow.root_waits() => &[],
@@ -3878,7 +3879,7 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         not_for_device(&mut flow);
     }
     // The board is known from Found on: start its assets once.
-    // (The launcher installs nothing: its Chain started at the start.)
+    // (The launcher installs nothing: only its start's boot files.)
     if flow.state.device().is_some() && !matches!(flow.state, State::Unsupported { .. }) {
         // (Not for a run that only makes room: it installs nothing.)
         if app == App::Installer && !flow.options.only_room {
@@ -3890,6 +3891,14 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             if flow.system_to_install().is_some_and(|s| !s.unavailable.none()) {
                 out.extend(fetch(flow.assets.start(&assets::AT_START)));
             }
+        }
+        // The launcher: what the start in effect sends the board.
+        if app == App::Launcher {
+            // (Another board for the same unit: its own, again.)
+            if let Some(board) = flow.state.device().map(|d| d.board.clone()) {
+                flow.assets.for_board(&board);
+            }
+            out.extend(fetch(flow.assets.start(&[Asset::Chain])));
         }
         // The tools of the helper and the start in effect for this device.
         out.extend(fetch(flow.assets.start(&[Asset::Palera1n])));
@@ -3997,7 +4006,7 @@ fn first_route_files(app: App, flow: &mut Flow, out: &mut Vec<Effect>) {
         return;
     }
     flow.assets.tools_for = Some(flow.tools(app));
-    if app == App::Installer && !flow.options.only_room {
+    if app == App::Launcher || !flow.options.only_room {
         flow.assets.chain_for = Some(flow.chain());
     }
     if app == App::Installer && flow.helper() == Some(Helper::Ramdisk) {
@@ -4012,8 +4021,8 @@ fn first_route_files(app: App, flow: &mut Flow, out: &mut Vec<Effect>) {
 /// question sends it with its answer): what was fetched or under way for
 /// the choice before is no longer this choice's. The tools start over (as
 /// they always did there), the start's boot files where the start is
-/// another ([`Flow::chain`]: an install's; the launcher's are fetched at
-/// its start, for every route), and the ramdisk route's files start where
+/// another ([`Flow::chain`], in either program), and the ramdisk route's
+/// files start where
 /// it is the helper now and are dropped where it no longer is. The runtime
 /// stops the fetch each replaces; what came of it stays in the cache for
 /// the choice coming back. A choice in the Options alone fetches nothing:
@@ -4031,7 +4040,7 @@ fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, options_don
     if options_done {
         // (Fetched again by Done itself, whatever they are.)
         flow.assets.tools_for = Some(flow.tools(program));
-        if program == App::Installer && !flow.options.only_room {
+        if program == App::Launcher || !flow.options.only_room {
             let chain = flow.chain();
             if flow.assets.chain_for != Some(chain) {
                 flow.assets.chain_for = Some(chain);

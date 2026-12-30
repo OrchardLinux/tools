@@ -1023,9 +1023,9 @@ impl<O: Observer> Driver<O> {
                         self.executor.want(crate::exec::tools_of(next.app_for(self.app), &next));
                     }
                     // Which boot files: those of the start in effect, for an
-                    // install; the launcher's are for every route.
+                    // install and for a launch alike.
                     if effect == Effect::Fetch(orchard_flow::Asset::Chain) {
-                        self.executor.want_chain(next.chain().filter(|_| next.app_for(self.app) == App::Installer));
+                        self.executor.want_chain(next.chain());
                     }
                     self.executor.run(&effect, next.state.device())
                 }

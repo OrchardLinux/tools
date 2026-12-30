@@ -6,7 +6,8 @@
 //! - app start: the root image (one per root architecture; every current
 //!   target is arm64);
 //! - board known (Found): the platform layer, the peripheral firmware and
-//!   the kernel package; and by the route in effect (`crate::step`): the
+//!   the kernel package (an install's); and by the route in effect, for
+//!   an install and a launch alike (`crate::step`): the
 //!   tools of the helper and the start, the start's boot files (`Chain`),
 //!   and the ramdisk route's files where it is the helper;
 //! - a round into DFU mode for the split: the overlay for the iPadOS branch.
