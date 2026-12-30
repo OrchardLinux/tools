@@ -266,7 +266,10 @@ impl<D: Discovery> Session<D> {
             return Ok(());
         }
         let mode = self.device.mode;
-        eprintln!("Click Allow on this Mac's prompt for the device: it holds it back until then.");
+        // A command with a run log says it in its own words.
+        if orchard_cache::runlog::path().is_none() {
+            eprintln!("Click Allow on this Mac's prompt for the device: it holds it back until then.");
+        }
         orchard_cache::runlog::line("orchard", &format!("this Mac holds the device back ({}) until Allow is clicked", mode.as_str()));
         let deadline = Deadline::after(self.timeout(APPROVAL_WAIT)?);
         while self.arrive(mode, &deadline)?.approval_pending {
@@ -629,10 +632,10 @@ mod tests {
     /// macOS lists a device it holds back; the wait goes on through a replug.
     #[test]
     fn a_device_held_back_is_waited_for() {
-        let held = Device { approval_pending: true, ..device("0x100000", Mode::Pongo, "CPID:8960 BDID:10 ECID:0000000000000077") };
+        let held = Device { approval_pending: true, ..device("held-back-test", Mode::Pongo, "CPID:8960 BDID:10 ECID:0000000000000077") };
         let free = Device { approval_pending: false, ..held.clone() };
         let listed = [vec![held.clone()], vec![held.clone()], vec![], vec![held], vec![free]];
-        let selector = Selector { location: Some("0x100000".into()), ..Default::default() };
+        let selector = Selector { location: Some("held-back-test".into()), ..Default::default() };
         let mut session = Session::start(Fake(listed.into()), &selector, None).unwrap();
         assert!(session.device().approval_pending);
         session.let_through().unwrap();

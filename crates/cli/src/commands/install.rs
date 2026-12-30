@@ -1658,22 +1658,22 @@ impl Observer for Relay {
         let _ = self.0.send(flow.clone());
     }
     fn problem(&mut self, message: &str) {
-        // stderr is the log now (Term::new).
-        let _ = writeln!(std::io::stderr(), "problem: {message}");
+        orchard_cache::note!("problem: {message}");
     }
     fn quit(&mut self) {}
     // What the driver does and sees on USB, in the run log as the window
-    // app's has it: a start of the install system shows there.
+    // app's has it: a start of the install system shows there. Straight into
+    // the log: while a question is open, stderr is the terminal.
     fn effect(&mut self, effect: &orchard_flow::Effect) {
         let said = match effect {
             // Not the account (it holds the password).
             orchard_flow::Effect::StartInstall(_) => "StartInstall".to_owned(),
             effect => format!("{effect:?}"),
         };
-        let _ = writeln!(std::io::stderr(), "{} effect: {said}", orchard_runtime::install::stamp());
+        orchard_cache::note!("{} effect: {said}", orchard_runtime::install::stamp());
     }
     fn usb(&mut self, event: &Event) {
-        let _ = writeln!(std::io::stderr(), "{} usb: {event:?}", orchard_runtime::install::stamp());
+        orchard_cache::note!("{} usb: {event:?}", orchard_runtime::install::stamp());
     }
 }
 

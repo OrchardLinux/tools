@@ -52,6 +52,10 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
         match flow.helper() {
             Some(Helper::Palera1n) => add(Tool::Palera1n { two }),
             Some(Helper::Checkra1n) => add(Tool::Checkra1n),
+            // An app is put on a running iOS alone. A device on its way from
+            // DFU mode has no use for it, and it holds the start's own
+            // files up (Amethyst: 116 MB).
+            Some(Helper::Dopamine | Helper::Amethyst) if flow.at.as_ref().is_some_and(|(_, mode)| *mode != orchard_flow::UsbMode::Normal) => {}
             Some(Helper::Dopamine) => add(Tool::Host(crate::access_dopamine::Host::Dopamine)),
             Some(Helper::Amethyst) => add(Tool::Host(crate::access_dopamine::Host::Amethyst)),
             // Its start goes by the chip: through Pongo, or by the patched iBSS.

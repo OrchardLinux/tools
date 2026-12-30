@@ -198,7 +198,9 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
     }
     // What is large comes in while the person takes the device to DFU mode;
     // the install goes on from there.
-    let ahead = Ahead::start(args.demo.is_none().then(|| (executor.clone(), release.root.clone())));
+    // The kernel first: the start itself waits for it.
+    let layer = unit.device.as_ref().filter(|_| args.demo.is_none()).and_then(|device| Some(executor.release_for(&device.board).ok()?.platform_for(&device.board)?.layer.clone()));
+    let ahead = Ahead::start(args.demo.is_none().then(|| (executor.clone(), layer.into_iter().chain([release.root.clone()]).collect())));
 
     let space = Space::of(release.minimum_bytes, release.recommended_bytes);
     let known = || Known {
@@ -268,6 +270,9 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
                 if let Some(why) = why {
                     ui.say(&why);
                 }
+                // Plugged in again meanwhile, it would start behind the
+                // question.
+                drop(round);
                 let hint = if unit.enters { "" } else { "DFU mode once more" };
                 let ways = [("Try again".to_owned(), hint.to_owned()), ("Leave".to_owned(), String::new())];
                 if ui.choose(&unit.says("Starting your iPad didn't work"), &ways) != Some(0) {
@@ -725,14 +730,16 @@ struct Ahead {
 }
 
 impl Ahead {
-    fn start(what: Option<(orchard_runtime::exec::Executor, Receipt)>) -> Ahead {
+    fn start(what: Option<(orchard_runtime::exec::Executor, Vec<Receipt>)>) -> Ahead {
         let stop = Arc::new(AtomicBool::new(false));
         let over = stop.clone();
-        let thread = what.map(|(executor, receipt)| {
+        let thread = what.map(|(executor, receipts)| {
             std::thread::spawn(move || {
-                if let Err(e) = executor.download_ahead(&receipt, &|| !over.load(Ordering::SeqCst)) {
-                    // The install fetches it itself, and says what is wrong then.
-                    orchard_cache::note!("the download ahead of the install: {e}");
+                for receipt in receipts {
+                    if let Err(e) = executor.download_ahead(&receipt, &|| !over.load(Ordering::SeqCst)) {
+                        // The install fetches it itself, and says what is wrong then.
+                        orchard_cache::note!("the download ahead of the install: {e}");
+                    }
                 }
             })
         });

@@ -55,6 +55,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   so when the device doesn't come back by itself.
 - `orchard resize` and `install` say so when the device restarts into iOS
   instead of the ramdisk; they waited for it until the time limit.
+- `orchard install` fetches the kernel while you take the device to DFU mode and
+  says when the start still waits for it; it no longer downloads an app that
+  only a running iOS needs. A device that stays off USB after the first
+  bootloader is asked for a replug, where the start used to give up.
 - After a failed try into DFU mode nothing restarts into recovery mode before
   you press Enter.
 - A boot partition that lost its name shows by its partition's name, not as "NO NAME".

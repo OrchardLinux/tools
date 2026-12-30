@@ -11,6 +11,7 @@ use super::split_bar::{in_gb, GB};
 use super::storage::{Adds, Marked};
 use super::{resize, term};
 use orchard_cache::{Code, Error, Result};
+use orchard_flow::assets::{Asset, AssetState};
 use orchard_flow::recovery::{self, Part};
 use orchard_flow::rules::{self, Next};
 use orchard_flow::{for_device, Account, Event, Flow, Helper, Layout, Link, OsVersion, SnapshotOffer, Space, SplitCheck, State, Usbmuxd, UsbMode};
@@ -545,7 +546,7 @@ impl Round {
 
     /// Until the start got somewhere.
     pub fn wait(&mut self, ui: &Ui) -> Result<Turn> {
-        let mut told = false;
+        let (mut told, mut fetching) = (false, false);
         // What came while the account was typed.
         self.told.state = None;
         self.attend(ui)?;
@@ -555,6 +556,14 @@ impl Round {
                 turn => return Ok(turn),
             }
             self.step(Some(ui), Duration::from_millis(100))?;
+            // The start waits for its own files first: said, with how far.
+            let fetches = self.flow.as_ref().is_some_and(|flow| matches!(flow.state, State::CreateAccount { env: None, .. }) && !flow.boot_stalled && *flow.assets.get(Asset::PlatformLayer) == AssetState::Fetching);
+            if fetches && self.told.stuck.is_none() {
+                ui.percent(&Asset::PlatformLayer.downloading(), orchard_runtime::exec::fetch_percent(Asset::PlatformLayer).into());
+            } else if fetching {
+                ui.now(for_device("Starting your iPad"));
+            }
+            fetching = fetches;
             // macOS holds a new accessory back without a word here.
             if cfg!(target_os = "macos") && !told && self.since.elapsed() > Duration::from_secs(45) && self.flow.as_ref().is_some_and(|flow| matches!(flow.state, State::CreateAccount { .. })) {
                 told = true;
