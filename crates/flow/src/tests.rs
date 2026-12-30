@@ -7096,3 +7096,63 @@ fn what_another_units_helper_says_counts_for_nothing() {
     let (flow, _) = steps_in(app, Flow::new(), vec![Event::Started, of(&ipad6(), Event::SplitRunning { device: ipad6(), omarchy_gb: 32 })]);
     assert!(matches!(flow.state, State::Splitting { reopened: true, .. }));
 }
+
+// ---- A layout read again after a reconnect ----
+
+#[test]
+fn a_layout_refreshed_on_the_split_screen_keeps_what_was_chosen_where_it_still_fits() {
+    use agreed::SplitApproval;
+    let app = App::Installer;
+    let refreshed = |layout: Layout| Event::LayoutRefreshed { device: ipad6().id, layout };
+    let chosen = |layout: Layout| steps_in(app, split_flow(layout), vec![Event::SetIpadosBytes(60 * GB), Event::Approve(true)]).0;
+    // The connection came back, and iPadOS uses a little more than before:
+    // the screen has the new figures, the size chosen and its approval stay.
+    let more = Layout { ipados_used_gb: 43, ..fresh() };
+    let (flow, e) = step(app, chosen(fresh()), refreshed(more.clone()));
+    assert!(e.is_empty());
+    assert!(matches!(&flow.state, State::ChooseSplit { layout, omarchy_gb: 68, approved: true, .. } if *layout == more), "{:?}", flow.state);
+    assert_eq!(flow.split_bytes, Some(60 * GB));
+    // Confirming goes through, for the layout as it is now.
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 60 * GB }]);
+    assert_eq!(flow.split_approval.as_deref(), Some(&SplitApproval { device: ipad6().id, layout: Some(more.clone()) }));
+    // The slider's whole GB likewise.
+    let slider = steps_in(app, split_flow(fresh()), vec![Event::SetOmarchySize(40), Event::Approve(true)]).0;
+    let (flow, e) = steps_in(app, slider, vec![refreshed(more.clone()), Event::Continue]);
+    assert_eq!(e, vec![Effect::StartSplit { omarchy_gb: 40 }]);
+    assert_eq!(flow.split_approval.as_deref().and_then(|a| a.layout.clone()), Some(more.clone()));
+    // With partitions that go, the same ones: the confirmation stands for them.
+    let confirming = steps_in(app, split_flow(split_before()), vec![Event::SetIpadosBytes(60 * GB), Event::Approve(true), Event::Continue]).0;
+    assert!(confirming.confirming_split);
+    let (flow, e) = steps_in(app, confirming, vec![refreshed(Layout { ipados_used_gb: 43, ..split_before() }), Event::Continue]);
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 60 * GB }], "{:?}", flow.state);
+    // The size no longer fits (iPadOS grew past it): chosen anew.
+    let (flow, e) = step(app, chosen(fresh()), refreshed(Layout { ipados_used_gb: 70, ..fresh() }));
+    assert!(e.is_empty() && flow.split_bytes.is_none());
+    assert!(matches!(flow.state, State::ChooseSplit { approved: false, .. }));
+    // Other partitions, another size of iPadOS, a snapshot that came or
+    // went: another storage, chosen and confirmed anew.
+    let others = [
+        Layout { ipados_gb: 96, outside: vec![part("Debian", 32)], ..fresh() },
+        Layout { total_gb: 64, ipados_gb: 64, ..fresh() },
+        Layout { snapshot: held_layout().snapshot, ..fresh() },
+        Layout { exact: Some(Exact { total: 128 * GB, ipados: 100 * GB, used: 41 * GB, floor: 41 * GB }), ..fresh() },
+    ];
+    for other in others {
+        let (flow, e) = step(app, chosen(fresh()), refreshed(other.clone()));
+        assert!(e.is_empty() && flow.split_bytes.is_none() && flow.split_approval.is_none(), "{other:?}");
+        assert!(matches!(&flow.state, State::ChooseSplit { layout, approved: false, .. } if *layout == other), "{:?}", flow.state);
+    }
+    let named = steps_in(app, split_flow(split_before()), vec![Event::SetIpadosBytes(60 * GB), Event::Approve(true), Event::Continue]).0;
+    let (flow, e) = steps_in(app, named, vec![refreshed(Layout { outside: vec![part("BOOT", 1), part("Fedora", 63)], ..split_before() }), Event::Continue]);
+    assert!(!e.iter().any(|e| matches!(e, Effect::Resize { .. } | Effect::StartSplit { .. })), "another partition than was confirmed: {e:?}");
+    assert!(flow.confirming_split || matches!(flow.state, State::ChooseSplit { approved: false, .. }));
+    // Another unit's, and one that comes while the snapshot goes or off
+    // the split screen, change nothing of the choice.
+    let before = chosen(fresh());
+    let (flow, _) = step(app, before.clone(), Event::LayoutRefreshed { device: ipad7().id, layout: more.clone() });
+    assert!(flow == before);
+    let (found, _) = steps(app, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+    let (flow, e) = step(app, found.clone(), refreshed(more));
+    assert!(e.is_empty() && flow == found);
+}

@@ -1342,6 +1342,12 @@ pub enum Event {
     /// What the companion's worker sends: it can be connected to another
     /// unit than the run's.
     Of(DeviceId, Box<Event>),
+    /// The helper on this device read its storage again after its
+    /// connection came back, with nobody asking. On the split screen, a
+    /// storage that is the same but for what iPadOS uses keeps the size
+    /// chosen and its approval where that size still fits; any other is as
+    /// [`Event::IpadosRead`], chosen anew.
+    LayoutRefreshed { device: DeviceId, layout: Layout },
     /// The resize that was asked to stop ([`Event::CancelSplit`]) gave the
     /// shrink up: iPadOS is as it was and the device restarts. It ends
     /// only the resize it was asked for.
@@ -4459,6 +4465,27 @@ fn split_marks(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (Flo
                 Some(known) if known.id == device => Err((flow, Event::IpadosReady { layout })),
                 _ => Ok((flow, out)),
             };
+        }
+        // Read again by itself (its connection came back). The same storage
+        // but for what iPadOS uses, and the size chosen still fits: the
+        // screen takes the new figures and keeps the choice and its
+        // approval, so that confirming it goes through, for the layout as
+        // it is now. Anything else is a new layout, chosen anew.
+        Event::LayoutRefreshed { device, layout } => {
+            let State::ChooseSplit { device: known, layout: shown, omarchy_gb, approved } = &flow.state else { return Ok((flow, out)) };
+            if known.id != device {
+                return Ok((flow, out));
+            }
+            let (a, b) = (shown.bytes(), layout.bytes());
+            let same = shown.outside == layout.outside && shown.total_gb == layout.total_gb && shown.ipados_gb == layout.ipados_gb && (a.total, a.ipados) == (b.total, b.ipados) && shown.snapshot == layout.snapshot && shown.stays == layout.stays;
+            let fits = match flow.split_bytes {
+                Some(bytes) => split_fits(&layout, bytes, flow.snapshot_marked && layout.offers_snapshot_removal(), &flow.options, &flow.space),
+                None => *omarchy_gb <= layout.max_omarchy_gb(),
+            };
+            if !same || !fits || flow.snapshot_busy() {
+                return Err((flow, Event::IpadosReady { layout }));
+            }
+            flow.state = State::ChooseSplit { device: known.clone(), layout, omarchy_gb: *omarchy_gb, approved: *approved };
         }
         // Nothing starts while the snapshot is on its way out.
         Event::Continue if matches!(flow.state, State::ChooseSplit { .. }) && flow.snapshot_busy() => {}

@@ -873,6 +873,12 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             let _ = events.send(named(&target, Event::CompanionBack));
                             if std::mem::take(&mut layout_pending) {
                                 let _ = events.send(named(&target, read_by(&target, snapshot.layout.flow_layout())));
+                            } else if !splitting {
+                                // The layout held here from now on is this
+                                // reading: the flow has to have it too, or
+                                // what it confirms is another layout than
+                                // the one a job is checked against.
+                                let _ = events.send(named(&target, Event::LayoutRefreshed { device: t.device.id.clone(), layout: snapshot.layout.flow_layout() }));
                             }
                         } else if let Some(op) = running {
                             // A split this run didn't start is running (the
