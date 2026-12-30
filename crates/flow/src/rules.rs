@@ -478,7 +478,13 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
     // system can go for the new one where the board starts without it.
     let settles = app == App::Installer && options.settles_storage && !options.stop_in_dfu;
     let erase = settles && !options.only_room && whole_ipad(device) && !device.whole_device;
+    // A run that only makes room installs nothing: where Continue would
+    // install (pwned DFU mode, m1n1's proxy, kDFU from iOS), the device is
+    // restarted into its own system for the helper instead.
+    let room_only = app == App::Installer && options.only_room;
     match mode {
+        UsbMode::PwnedDfu | UsbMode::M1n1 if room_only => FoundView { can_make_room: mode == UsbMode::PwnedDfu || (options.from_proxy && !device.arm), ..waiting(Next::RestartNormally) },
+        UsbMode::Normal if room_only && kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => waiting(Next::VersionUnsupported),
         // A running Linux of ours, for a program that settles the storage
         // there and restarts it: make room (Continue), install on the
         // storage as it lists it (Skip), or erase the device's own system.

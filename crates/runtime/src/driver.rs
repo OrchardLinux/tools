@@ -373,7 +373,7 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         linux_at: Default::default(),
         cache: options.cache.clone(),
         app_options: flow_options,
-        whole_disk: false,
+        approval: None,
         orchard_pinned: options.orchard_pinned,
         login: Default::default(),
         checkra1n: Default::default(),
@@ -555,8 +555,8 @@ struct Driver<O: Observer> {
     /// The Options as they start; the environment's switches count until
     /// the user changes one.
     app_options: orchard_flow::Options,
-    /// What the install worker was last told about erasing iPadOS.
-    whole_disk: bool,
+    /// What the install worker was last handed (`Flow::approval`).
+    approval: Option<orchard_flow::agreed::Approval>,
     /// An Apple sign-in that waits for its code.
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
@@ -643,11 +643,15 @@ impl<O: Observer> Driver<O> {
         }
         let starting = flow.start_under_way();
         let (mut next, effects) = step(self.app, flow, event);
-        // Erasing iPadOS reaches the install worker before its install
-        // system shows up, so its first look at the disk is the whole of it.
-        if next.whole_ipad != self.whole_disk {
-            self.whole_disk = next.whole_ipad;
-            let _ = self.jobs.send(Job::WholeDisk(next.whole_ipad));
+        // What the install may do to the storage reaches its worker as the
+        // flow has it, before this step's effects: the approval itself
+        // (the device, what goes, the layout written on), never a switch.
+        // An approved whole disk is there before the install system shows
+        // up, so the worker's first look is held against it.
+        let approval = next.approval.as_deref().cloned();
+        if approval != self.approval {
+            self.approval = approval.clone();
+            let _ = self.jobs.send(Job::Approval(approval));
         }
         // The Options' "Orchard version": what is fetched from here on is that Orchard's.
         self.executor.set_orchard(&next.options.orchard);
@@ -808,7 +812,7 @@ impl<O: Observer> Driver<O> {
                         if let Err(e) = &read {
                             orchard_cache::note!("{} the storage as it runs: {e}", crate::install::stamp());
                         }
-                        let _ = events.send(Event::StorageRead(read.ok()));
+                        let _ = events.send(Event::StorageOf { device: id, layout: read.ok() });
                     });
                 }
                 // The owner answered for the A11's passcode history: the
@@ -828,7 +832,7 @@ impl<O: Observer> Driver<O> {
                         };
                         orchard_cache::note!("{} cancel the resize: {cancelled:?}", crate::install::stamp());
                         let _ = events.send(match cancelled {
-                            Ok(true) => Event::SplitRefused(orchard_flow::SPLIT_CANCELLED.into()),
+                            Ok(true) => Event::SplitCancelled,
                             Ok(false) => Event::SplitCancelFailed(orchard_flow::SPLIT_CANCEL_LOST.into()),
                             Err(e) => Event::SplitCancelFailed(e.to_string()),
                         });
@@ -1198,13 +1202,22 @@ impl<O: Observer> Driver<O> {
                         if flow.chosen != chosen {
                             chosen = flow.chosen.clone();
                             if let Some(id) = &chosen {
-                                let mut only = self.only.take().unwrap_or_default();
+                                let mut only = self.only.clone().unwrap_or_default();
                                 match id.0.contains('-') {
                                     false => only.ecid = Some(id.0.clone()),
                                     true => only.location = watcher.location(id).map(str::to_owned),
                                 }
-                                named_at = watcher.location(id).map(str::to_owned);
-                                self.only = Some(only);
+                                // One that tells no ECID and whose port isn't
+                                // known can't be told from the others: the
+                                // run is not narrowed to "any device" for it,
+                                // and the flow keeps hearing of them all.
+                                match only.ecid.is_some() || only.location.is_some() {
+                                    true => {
+                                        named_at = watcher.location(id).map(str::to_owned);
+                                        self.only = Some(only);
+                                    }
+                                    false => orchard_cache::note!("{} chosen: {} is not on a known port; the run stays for every device", crate::install::stamp(), id.0),
+                                }
                             }
                         }
                         // A fixed port is known before lockdown supplies an ECID.
@@ -1571,8 +1584,14 @@ impl<O: Observer> Driver<O> {
                                     let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: companion::PORT });
                                 }
                             }
+                            // Only the install system of the device the flow
+                            // is about (or will be: it has none yet) is opened.
+                            // Another unit's is not this run's to read or write.
+                            let ours = |id: &orchard_flow::DeviceId| flow.state.device().is_none_or(|d| d.id == *id || d.id.0.is_empty() || d.id.0.starts_with("udid-"));
                             if let (true, Event::Attached { device, mode: UsbMode::Install }) = (installer, &event) {
-                                if let Some(usb) = watcher.install_system(&device.id) {
+                                if !ours(&device.id) {
+                                    orchard_cache::note!("{} install: the install system of {} is not the run's device: left alone", crate::install::stamp(), device.id.0);
+                                } else if let Some(usb) = watcher.install_system(&device.id) {
                                     let _ = self.jobs.send(Job::Open { usb: Box::new(usb.clone()), device: device.clone() });
                                 }
                             }

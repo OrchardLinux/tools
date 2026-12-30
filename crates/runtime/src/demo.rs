@@ -540,7 +540,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     due.retain(|(_, event)| !matches!(event, Event::SplitProgress(_) | Event::SplitFinished { .. } | Event::SplitUnchanged));
                     SPLIT.store(false, std::sync::atomic::Ordering::Relaxed);
                     RESIZED.store(0, std::sync::atomic::Ordering::Relaxed);
-                    due.push((at(1.5), Event::SplitRefused(orchard_flow::SPLIT_CANCELLED.into())));
+                    due.push((at(1.5), Event::SplitCancelled));
                     due.push((at(2.), Event::Detached { id: ipad().id }));
                     due.push((at(6.), attached(UsbMode::Normal)));
                 }
@@ -779,7 +779,7 @@ mod terminal_tests {
         let mut effects: Vec<Effect> = Vec::new();
         // Waits for a flow `there` holds for; at Ready of a guided run it
         // presses Start, as the person does.
-        let mut until = |what: &str, most: u64, effects: &mut Vec<Effect>, there: &dyn Fn(&Flow) -> bool| -> Flow {
+        let until = |what: &str, most: u64, effects: &mut Vec<Effect>, there: &dyn Fn(&Flow) -> bool| -> Flow {
             let deadline = Instant::now() + Duration::from_secs(most);
             let mut pressed = false;
             loop {

@@ -47,6 +47,37 @@ pub struct Agreement {
     pub agreed: Agreed,
 }
 
+/// What the install may do to one device's storage: the one value the
+/// install's worker is handed. It is bound to the device, to what goes
+/// with the device's own system where that was approved, and to the
+/// layout the writes are for, exactly as it was read. The worker holds its
+/// own reading against it before it plans an erase and before it writes,
+/// and refuses on its own where they differ; a flag never stands in for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub device: DeviceId,
+    /// The device's own system goes, with exactly this: the worker reads
+    /// the disk as all room only where its table is what was named.
+    pub whole: Option<Whole>,
+    /// The layout the install is prepared and written on, as the install
+    /// system read it; None: nothing may be written yet.
+    pub place: Option<Layout>,
+}
+
+impl Whole {
+    /// As named on a split screen: that reading is the helper's, which
+    /// names partitions its own way, so they are named by size alone.
+    pub fn by_size(layout: &Layout) -> Whole {
+        Whole { ipados_gb: Some(layout.ipados_gb), outside: layout.outside.iter().map(|p| (String::new(), p.gb)).collect() }
+    }
+
+    /// Whether `layout` (a reading with the own system still there) is
+    /// what was named: [`Agreed::holds`].
+    pub fn holds(&self, layout: &Layout) -> bool {
+        Agreed::Whole(self.clone()).holds(layout)
+    }
+}
+
 impl Agreed {
     /// The place `layout` shows for the system, to agree on; None where it
     /// names none.
@@ -63,6 +94,14 @@ impl Agreed {
             ipados_gb: layout.map(|l| l.ipados_gb),
             outside: layout.map(|l| l.outside.iter().map(|p| (p.name.clone(), p.gb)).collect()).unwrap_or_default(),
         })
+    }
+
+    /// What an agreement to erase the own system names; None for any other.
+    pub fn into_whole(self) -> Option<Whole> {
+        match self {
+            Agreed::Whole(named) => Some(named),
+            _ => None,
+        }
     }
 
     /// Whether `layout`, as the install system read it, is what was agreed
@@ -87,9 +126,10 @@ impl Agreed {
 }
 
 /// Whether `now` is what was named: the same things in the same order,
-/// each within a GB of its size.
+/// each within a GB of its size. (One named without a name, by another
+/// reader of the disk, is named by its place and size.)
 fn same(named: &[(String, u32)], now: &[(String, u32)]) -> bool {
-    named.len() == now.len() && named.iter().zip(now).all(|(a, b)| a.0 == b.0 && a.1.abs_diff(b.1) <= 1)
+    named.len() == now.len() && named.iter().zip(now).all(|(a, b)| (a.0.is_empty() || a.0 == b.0) && a.1.abs_diff(b.1) <= 1)
 }
 
 #[cfg(test)]
