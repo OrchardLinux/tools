@@ -697,7 +697,16 @@ impl<'a> Loop<'a> {
         }
         // What was asked of the device ends the run as the flow says it
         // went, however long that takes: the step shows it meanwhile.
-        let fails = guard.fails.clone()?;
+        let Some(fails) = guard.fails.clone() else {
+            // The line that was just put stands until the flow has it too.
+            let (key, since) = (step.key.clone(), Instant::now());
+            while since.elapsed() < Duration::from_secs(2) && flow_view::view(&self.flow, self.program, &self.local).key == key {
+                if !self.take() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            return None;
+        };
         self.leave_flow();
         Some(Ended::Failed(fails))
     }
@@ -873,9 +882,15 @@ impl<'a> Loop<'a> {
                             return Pump::Moot;
                         }
                     }
-                    // The steps with the buttons stand while the device is
-                    // taken somewhere: there Ctrl-C stops what runs.
-                    if PRESSES.load(Ordering::SeqCst) > 0 && matches!(step.ask, Ask::Steps { .. }) {
+                    // Where something runs behind the question, Ctrl-C
+                    // stops it, as in the approved build: the steps with
+                    // the buttons (the device is taken somewhere), the
+                    // account (the device starts meanwhile), and the
+                    // install's own questions of system and storage, behind
+                    // which its downloads run.
+                    use flow_view::StepId::{Account, EraseOwn, Place, SkipConfirm, System, Wish};
+                    let runs = matches!(step.ask, Ask::Steps { .. }) || matches!(step.id, System | Wish | EraseOwn | SkipConfirm | Place | Account);
+                    if PRESSES.load(Ordering::SeqCst) > 0 && runs {
                         (open.kept, stopped) = (true, true);
                         return Pump::Moot;
                     }
@@ -1534,9 +1549,7 @@ mod launch_tests {
         let played = plays_as(program_of(App::Launcher), &[("ORCHARD_DEMO_ENTRIES", "0")], &steps);
         assert_eq!(played.starts, 1);
         let shown = played.shown.join("\n");
-        // (The list of systems was there: the last step waited for it.
-        // Ctrl-C, which ends the play, leaves that question.)
-        assert!(shown.contains("◇  Nothing is installed on your iPad\n│  Install a system") && shown.contains("■  System"), "{shown}");
+        assert!(shown.contains("◇  Nothing is installed on your iPad\n│  Install a system") && shown.contains("● Omarchy A"), "{shown}");
         // What is installed was asked for once, and nothing was started.
         let listed = played.effects.iter().filter(|e| matches!(e, Effect::ListEntries(_))).count();
         assert!(listed == 1 && !played.effects.iter().any(|e| matches!(e, Effect::BootEntry(_))), "{:#?}", played.effects);
