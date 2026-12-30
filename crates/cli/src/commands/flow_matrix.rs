@@ -325,11 +325,12 @@ fn where_nothing_would_start_the_buttons_steps_are_drawn() {
         }
         assert!(matches!(flow.state, State::DfuAgain { why: Again::RetryPrepare, seen: Some(UsbMode::PwnedDfu), .. }) && !flow.tries_again(app), "{}", kind(&flow.state));
         let local = Local { account: AccountAt::Done, ..Local::default() };
-        let asked = view(&flow, &program, &local);
-        assert_eq!(asked.id, StepId::StartFailed, "{asked:?}");
-        let local = act(&flow, &program, &local, &asked, Answer::Row(0)).local.unwrap();
+        // The round is the buttons' run there (the flow's `by_hand`): their
+        // counted steps are the step, with no "Try again" in between that
+        // would start nothing.
+        assert!(matches!(flow.state, State::DfuAgain { by_hand: true, .. }) && flow.hand_waits(), "{}", kind(&flow.state));
         let tried = view(&flow, &program, &local);
-        assert!(!tried.send.contains(&Event::Continue), "{:?}", tried.send);
+        assert_eq!(tried.id, StepId::DfuList, "{tried:?}");
         let Ask::Steps { rows, .. } = &tried.ask else { panic!("{tried:?}") };
         assert!(rows.len() > 1 && tried.waits, "{tried:?}");
         // Esc leaves it.
