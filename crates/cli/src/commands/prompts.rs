@@ -387,14 +387,22 @@ impl Screen {
         self.pick_told(above, title, &[], names)
     }
 
-    /// As [`Screen::pick`], with paragraphs under the question.
+    /// As [`Screen::pick`]; with paragraphs under the question it is a
+    /// warning, and the last of them is what matters.
     fn pick_told(&mut self, above: &[String], title: &str, told: &[String], names: &[&str]) -> Option<usize> {
         let mut on = 0;
         loop {
             let room = self.room().saturating_sub(4);
-            let told = told.iter().flat_map(|text| rich(text, FG, room).into_iter().map(|row| format!("  {row}")).chain([String::new()]));
             let rows = names.iter().enumerate().map(|(i, name)| format!("  {} {}", Look.radio_symbol(&ThemeState::Active, i == on), ink(if i == on { TITLE } else { SUB }, name)));
-            self.block(&[above, &open("◆", BLUE, &strong(TITLE, title), told.chain(rows))].concat());
+            let block = match told.split_last() {
+                None => open("◆", BLUE, &strong(TITLE, title), rows),
+                Some((last, before)) => {
+                    let before = before.iter().map(|text| rich(text, FG, room));
+                    let told = before.chain([rich(&format!("**{last}**"), YELLOW, room)]).flat_map(|text| text.into_iter().map(|row| format!("  {row}")).chain([String::new()]));
+                    open("▲", YELLOW, &strong(YELLOW, title), told.chain(rows))
+                }
+            };
+            self.block(&[above, &block].concat());
             let first = match self.term.typed(Duration::from_millis(500)) {
                 Typed::Byte(byte) => byte,
                 Typed::Nothing => continue,
