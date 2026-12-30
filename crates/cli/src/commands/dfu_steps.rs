@@ -472,13 +472,18 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()>
     ui.say_restore();
     let steps = by_hand(sequence);
     let watch = if demo { Watch { there: Default::default(), over: Default::default() } } else { Watch::start(global) };
-    let mut note = None;
+    // A try failed: the next one waits in a step of its own.
+    let mut failed = false;
+    let why = for_device("Your iPad isn't in DFU mode.");
     term::forget_typed();
     // The power cord's steps have nothing to start.
     let waits = sequence == Sequence::Cable;
     let began = Instant::now();
     loop {
-        ui.step(TITLE_TEXT, |room| list(&steps, (!waits).then_some(0), 0., note, room));
+        match failed {
+            true => ui.didnt_work(why, false),
+            false => ui.step(TITLE_TEXT, |room| list(&steps, (!waits).then_some(0), 0., None, room)),
+        }
         while !watch.there() {
             if let Err(e) = ui.waited(began) {
                 ui.step_over(TITLE_TEXT, None);
@@ -492,6 +497,9 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()>
                 }
                 _ => {}
             }
+        }
+        if failed {
+            ui.didnt_work(why, true);
         }
         for (i, row) in steps.iter().enumerate().skip(1) {
             let since = Instant::now();
@@ -514,7 +522,9 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()>
             ui.step_over(TITLE_TEXT, Some(if waits { "Ready" } else { REACHED }));
             return Ok(());
         }
-        note = Some("That didn't work. Press Enter to try again.");
+        // Pressed on the way: no answer to what comes now.
+        term::forget_typed();
+        failed = true;
     }
 }
 
@@ -540,6 +550,7 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     // and whether that is at the round's start.
     let mut go = true;
     let mut back: Option<bool> = None;
+    let mut why = String::new();
     // The state answered last: each is answered once, or a second Continue
     // would start the countdown.
     let mut last = None;
@@ -570,10 +581,14 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
             match ui.key(Duration::ZERO) {
                 Key::Enter => {
                     (go, back, started) = (true, None, at_start);
+                    ui.didnt_work(&why, true);
                     ui.now(RESTARTING);
                     send(Event::Continue);
                 }
-                Key::Leave => return Err(left()),
+                Key::Leave => {
+                    ui.didnt_work(&why, true);
+                    return Err(left());
+                }
                 _ => {}
             }
         } else if away.is_some_and(|since| since.elapsed() > GONE) {
@@ -649,14 +664,15 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
         };
         if waits.is_some() {
             if back.is_none() {
-                ui.warn(for_device(if seen == Some(UsbMode::Normal) { "That didn't work: your iPad started iPadOS again." } else { "That didn't work: your iPad started again." }));
+                why = for_device(if seen == Some(UsbMode::Normal) { "Your iPad started iPadOS again." } else { "Your iPad started again." }).to_owned();
                 term::forget_typed();
-                ui.now("Press Enter to try again");
+                ui.didnt_work(&why, false);
             }
             back = waits;
             continue;
         }
         if back.take().is_some() {
+            ui.didnt_work(&why, true);
             ui.now(for_device("Waiting for your iPad"));
         }
         let state = Some((std::mem::discriminant(&flow.state), seen));

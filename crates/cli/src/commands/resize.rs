@@ -150,7 +150,12 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
                 }
                 Ok(Step::Done(Started { board, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: matches!(ended, Ended::Split(false)), said: ui.asks() }.into()))
             }
-            route => Ok(Step::App(route.to_owned(), only)),
+            route => {
+                if matches!(route, "palera1n" | "checkra1n") {
+                    super::device_step::only_one(&ui, global, &catalog, &found.usb, &found.name())?;
+                }
+                Ok(Step::App(route.to_owned(), only))
+            }
         }
     };
     let step = guided().inspect_err(|e| ui.failed(e))?;
@@ -664,6 +669,9 @@ fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, fo
                     access::confirm_a11();
                     a11_asked = true;
                 }
+                if access::through_pongo(&soc(device)) {
+                    super::device_step::only_one(ui, global, catalog, &found.usb, &device.name)?;
+                }
                 // Downloaded before DFU mode, which some devices leave again
                 // by themselves.
                 fetch(global, catalog, device, ui)?;
@@ -691,6 +699,10 @@ fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, fo
             orchard_cache::runlog::device(&device.board, &format!("{}, {:?} at {}", device.board, dfu.mode, dfu.location));
             if found.device.is_none() {
                 fetch(global, catalog, &device, ui)?;
+            }
+            // Connected since, or the device is known only now.
+            if access::through_pongo(&soc(&device)) {
+                super::device_step::only_one(ui, global, catalog, &dfu, &device.name)?;
             }
             ui.now("Starting the ramdisk");
             let ramdisk = access::start(&executor, &device, files, Duration::from_secs(wanted.timeout), &say)?;

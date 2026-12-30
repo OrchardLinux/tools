@@ -112,6 +112,19 @@ pub fn footed(title: &str, rows: Vec<String>, end: Option<&str>) -> Vec<String> 
     block
 }
 
+/// A try that failed, as a step of its own: why, and Enter for the next one.
+/// `over`: as it stays, once that is pressed.
+pub fn failed_rows(why: &str, over: bool, room: usize) -> Vec<String> {
+    let title = strong(YELLOW, "That didn't work");
+    let why = rich(why, FG, room.saturating_sub(3)).into_iter().map(|row| format!("  {row}"));
+    if over {
+        let rows = why.map(|row| format!("{}{row}", side(TRACK)));
+        return [format!("{}  {title}", ink(YELLOW, "▲"))].into_iter().chain(rows).chain([side(TRACK)]).collect();
+    }
+    let keys = ink(MUTED, &term::cut_end("Enter try again · Esc cancel", room.saturating_sub(3)));
+    open("▲", YELLOW, &title, why.chain([String::new(), format!("  {keys}")]))
+}
+
 /// A row of a list, as the lists draw theirs; the hint only where it fits.
 pub fn choice_row(on: bool, name: &str, hint: &str, room: usize) -> String {
     let hint = if term::text_width(name) + term::text_width(hint) + 8 <= room { hint } else { "" };
@@ -1094,6 +1107,14 @@ impl Ui {
         }
     }
 
+    /// A try that failed ([`failed_rows`]).
+    pub fn didnt_work(&self, why: &str, over: bool) {
+        if !over {
+            shown(&format!("That didn't work: {why}"));
+        }
+        self.questions(|room| failed_rows(why, over, room), over);
+    }
+
     /// The next key at a step, waited for at most this long.
     pub fn key(&self, wait: Duration) -> Key {
         self.screen().map_or(Key::Nothing, |mut screen| screen.key(wait))
@@ -1188,6 +1209,14 @@ mod tests {
             ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, LEFT));
         }
         ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, "the split stopped").hint("your iPhone restarts into iOS"));
+    }
+
+    #[test]
+    fn a_failed_try_is_a_step_of_its_own() {
+        let plain = |over, room| failed_rows("Your iPad started iPadOS again.", over, room).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>();
+        assert_eq!(plain(false, 60), ["▲  That didn't work", "│  Your iPad started iPadOS again.", "│", "│  Enter try again · Esc cancel", "└"]);
+        assert_eq!(plain(true, 60), ["▲  That didn't work", "│  Your iPad started iPadOS again.", "│"]);
+        assert!(plain(false, 24).iter().all(|row| term::text_width(row) <= 24));
     }
 
     #[test]

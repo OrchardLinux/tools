@@ -128,13 +128,8 @@ pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: D
     say("Starting Apple's restore ramdisk");
     // For a test: ORCHARD_RAMDISK_THROUGH=pongo starts any chip's ramdisk
     // through Pongo (as the A10's), =ibss through the patched iBSS.
-    let through_pongo = match std::env::var("ORCHARD_RAMDISK_THROUGH").as_deref() {
-        Ok("pongo") => true,
-        // Never the A11: started that way, an iPhone 8's iOS was lost (fits()).
-        Ok("ibss") if chip.soc != A11 => false,
-        _ => THROUGH_PONGO.contains(&chip.soc.as_str()),
     // A device that already runs Pongo starts from there, whatever the chip.
-    } || chain::in_pongo(&mut session);
+    let through_pongo = through_pongo(&chip.soc) || chain::in_pongo(&mut session);
     if through_pongo {
         let kpf = match files.map(|dir| dir.join("kpf.bin")).filter(|path| path.exists()) {
             Some(path) => std::fs::read(&path).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", path.display())))?,
@@ -189,6 +184,17 @@ pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: D
             Ok(Started { udid, token, hint })
         }
         Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
+    }
+}
+
+/// Whether the ramdisk starts through Pongo on this chip. What brings a
+/// device there takes the first one it finds: no other may be connected.
+pub fn through_pongo(soc: &str) -> bool {
+    match std::env::var("ORCHARD_RAMDISK_THROUGH").as_deref() {
+        Ok("pongo") => true,
+        // Never the A11: started that way, an iPhone 8's iOS was lost (fits()).
+        Ok("ibss") if soc != A11 => false,
+        _ => THROUGH_PONGO.contains(&soc),
     }
 }
 

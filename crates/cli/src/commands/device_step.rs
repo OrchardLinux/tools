@@ -97,6 +97,50 @@ fn devices(global: &Global, catalog: &Catalog) -> Vec<Found> {
         .collect()
 }
 
+/// Some ways into a device take the first one they find: every other iPhone or
+/// iPad has to go first. Asked before the DFU steps, not after them, and it
+/// goes on by itself once they are unplugged. A script is refused by the
+/// start itself.
+pub fn only_one(ui: &Ui, global: &Global, catalog: &Catalog, usb: &orchard_usb::Device, name: &str) -> Result<()> {
+    if !ui.asks() {
+        return Ok(());
+    }
+    let target = orchard_usb::Target { ecid: usb.identity.ecid.as_deref(), location: Some(&usb.location) };
+    let others = || -> Vec<String> { orchard_usb::others(&orchard_usb::list().unwrap_or_default(), Some(target)).into_iter().map(|d| d.location.clone()).collect() };
+    let mut there = others();
+    if there.is_empty() {
+        return Ok(());
+    }
+    let title = |there: &[String]| {
+        let mut every = global.clone();
+        every.device = crate::args::DeviceArgs { location: there.first().cloned(), ..Default::default() };
+        match (there.len(), devices(&every, catalog).first()) {
+            (1, Some(other)) => format!("Unplug your {}", brief(&other.name())),
+            (1, None) => "Unplug the other device".to_owned(),
+            _ => "Unplug the other devices".to_owned(),
+        }
+    };
+    let mut said = title(&there);
+    let why = format!("Only the {} can be connected for this.", brief(name));
+    super::term::forget_typed();
+    loop {
+        ui.step(&said, |room| vec![super::prompts::ink(super::term::FG, &super::term::cut_end(&why, room))]);
+        if ui.key(Duration::from_millis(300)) == Key::Leave {
+            ui.step_over(&said, None);
+            return Err(Error::new(Code::Refused, LEFT));
+        }
+        let now = others();
+        if now.is_empty() {
+            ui.step_over(&said, Some("Unplugged"));
+            return Ok(());
+        }
+        if now != there {
+            said = title(&now);
+            there = now;
+        }
+    }
+}
+
 /// The one device `global` names, where it says which it is and Linux
 /// supports it.
 pub fn known(global: &Global, catalog: &Catalog) -> Option<orchard_flow::Device> {
@@ -325,6 +369,20 @@ pub fn brief(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The step on the devices connected now, one of them in DFU mode; only
+    /// reads: `cargo test -p orchard-cli --lib asks_for_the_others -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs two devices"]
+    fn asks_for_the_others_to_be_unplugged() {
+        use clap::Parser;
+        let global = crate::args::Cli::try_parse_from(["orchard", "resize"]).ok().unwrap().global;
+        let catalog = Catalog::open(&global.data_dir().unwrap()).unwrap();
+        let usb = orchard_usb::list().unwrap().into_iter().find(|d| d.mode == Mode::Dfu).expect("one in DFU mode");
+        let name = orchard_runtime::identify(&catalog, &usb).unwrap().device.name;
+        let ended = only_one(&Ui::start("orchard resize", false), &global, &catalog, &usb, &name);
+        eprintln!("{:?}", ended.map_err(|e| e.message));
+    }
 
     #[test]
     fn another_device_opens_the_choice_again_and_one_that_left_does_not() {

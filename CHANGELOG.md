@@ -40,6 +40,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   or iPad and go on once it is, instead of waiting without a word. After some
   minutes locked, a Mac stops talking to the device: orchard then reconnects
   it by itself, and asks you to replug the cable only where that fails.
+- `orchard resize` and `install` say before the DFU steps when another iPhone or
+  iPad has to be unplugged, where the way in takes the first device it finds,
+  and go on once it is. They stopped after the DFU steps.
+- After a failed try into DFU mode nothing restarts into recovery mode before
+  you press Enter.
 - A boot partition that lost its name shows by its partition's name, not as "NO NAME".
 - When an iPhone or iPad doesn't come back on USB after `orchard install`
   started it, the install says so and asks you to unplug the cable at the
