@@ -7,6 +7,7 @@
 //!
 //! Plain functions of the storage and a width; the terminal's side is
 //! [`super::prompts::Ui::storage`].
+use super::prompts::Key;
 use super::split_bar::{self, bar_width, handle_at, handle_row, in_gb, Chosen, Ends, Line, Pen, Range, Rgb, EMPTY, FG, FROM, GB, HANDLE, INDENT, MUTED, NEAR, SPARE, TO, YELLOW};
 
 /// Other partitions, the snapshot, what is taken away, and Apple's own.
@@ -298,9 +299,15 @@ fn width(d: &Storage, room: usize) -> usize {
 
 /// What a key makes of what is marked. `first` is its first byte, `next`
 /// gives the rest of an arrow key's sequence.
+#[cfg(test)]
 pub fn press(d: &Storage, at: &Marked, first: u8, next: &mut dyn FnMut() -> Option<u8>) -> (Marked, Option<Ends>) {
-    match first {
-        b's' | b'S' if d.snapshot && d.removable => {
+    pressed(d, at, super::prompts::key_of(first, next))
+}
+
+/// What a key makes of what is marked.
+pub fn pressed(d: &Storage, at: &Marked, key: Key) -> (Marked, Option<Ends>) {
+    match key {
+        Key::Char('s' | 'S') if d.snapshot && d.removable => {
             let removing = !at.removing;
             // Kept again: the size goes back up to what the snapshot needs.
             let bytes = at.size.bytes.max(d.least(removing));
@@ -309,10 +316,9 @@ pub fn press(d: &Storage, at: &Marked, first: u8, next: &mut dyn FnMut() -> Opti
             }
             (Marked { size: Chosen { bytes, ..Default::default() }, removing }, None)
         }
-        b'm' | b'M' => (Marked { size: Chosen { bytes: d.least(at.removing), ..Default::default() }, ..at.clone() }, None),
+        Key::Char('m' | 'M') => (Marked { size: Chosen { bytes: d.least(at.removing), ..Default::default() }, ..at.clone() }, None),
         _ => {
-            let key = split_bar::press(first, next);
-            let (size, ends) = split_bar::turn(&d.range(at.removing), &at.size, key);
+            let (size, ends) = split_bar::turn(&d.range(at.removing), &at.size, split_bar::of(key));
             (Marked { size, removing: at.removing }, ends)
         }
     }

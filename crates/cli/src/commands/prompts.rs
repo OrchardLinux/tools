@@ -3,12 +3,15 @@
 //! that leaves nothing behind, and every line stands in the frame on the
 //! left. The commands take these pieces and draw nothing of their own.
 //!
+//! The look is drawn here, by cliclack's theme; no prompt of the library
+//! itself runs: one would hold the terminal until its answer.
+//!
 //! A person at the terminal gets this look, and every detail goes into the
 //! run log only. A script gets one plain line per step and is asked nothing.
 use super::split_bar::{self, Chosen, Ends, Press};
 use super::storage::{self, Marked, Place, Storage};
-use super::term::{self, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, VIOLET, YELLOW};
-use cliclack::{Theme, ThemeState};
+use super::term::{self, Input, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, VIOLET, YELLOW};
+use cliclack::{StringCursor, Theme, ThemeState};
 use console::Style;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -189,11 +192,11 @@ pub fn spoken(time: Duration) -> String {
     }
 }
 
-/// A key at a step that is no list.
+/// A key at a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Enter,
-    /// Esc, or the terminal is gone.
+    /// Esc or Ctrl-D, or the terminal is gone.
     Leave,
     Up,
     Down,
@@ -202,16 +205,806 @@ pub enum Key {
     /// A character typed, and one taken back.
     Char(char),
     Back,
+    Tab,
+    /// Shift with left and right.
+    ShiftLeft,
+    ShiftRight,
+    Home,
+    End,
     Other,
     /// None within the wait.
     Nothing,
 }
 
-/// How the storage screen was left: with a key, or with its terminal.
+/// The key of bytes from the terminal: `first`, and what `next` gives of an
+/// arrow key's sequence or of a character's bytes (None once nothing follows
+/// at once).
+pub fn key_of(first: u8, next: &mut dyn FnMut() -> Option<u8>) -> Key {
+    match first {
+        b'\r' | b'\n' => Key::Enter,
+        3 | 4 => Key::Leave,
+        0x1b => {
+            let mut seq = Vec::new();
+            while seq.len() < 8 {
+                match next() {
+                    Some(b) => {
+                        seq.push(b);
+                        if seq.len() > 1 && (b.is_ascii_alphabetic() || b == b'~') {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            match seq.as_slice() {
+                // Esc itself.
+                [] => Key::Leave,
+                [b'[' | b'O', b'A'] => Key::Up,
+                [b'[' | b'O', b'B'] => Key::Down,
+                [b'[' | b'O', b'C'] => Key::Right,
+                [b'[' | b'O', b'D'] => Key::Left,
+                [b'[', b'1', b';', _, b'D'] => Key::ShiftLeft,
+                [b'[', b'1', b';', _, b'C'] => Key::ShiftRight,
+                [b'[' | b'O', b'H'] | [b'[', b'1', b'~'] => Key::Home,
+                [b'[' | b'O', b'F'] | [b'[', b'4', b'~'] => Key::End,
+                _ => Key::Other,
+            }
+        }
+        b'\t' => Key::Tab,
+        0x7f | 8 => Key::Back,
+        b' '..=b'~' => Key::Char(first as char),
+        // A character of several bytes, all of which are there.
+        0xc2..=0xf4 => {
+            let mut bytes = vec![first];
+            let more = match first {
+                0xf0.. => 3,
+                0xe0.. => 2,
+                _ => 1,
+            };
+            bytes.extend((0..more).map_while(|_| next()));
+            std::str::from_utf8(&bytes).ok().and_then(|text| text.chars().next()).map_or(Key::Other, Key::Char)
+        }
+        _ => Key::Other,
+    }
+}
+
+/// The next key within WAIT, read to its sequence's end. Err: the terminal
+/// is gone.
+fn key_within(input: &Input, wait: Duration) -> Result<Key, Gone> {
+    match input.typed(wait) {
+        Typed::Nothing => Ok(Key::Nothing),
+        Typed::Gone => Err(Gone),
+        Typed::Byte(byte) => Ok(key_of(byte, &mut || match input.typed(Duration::from_millis(30)) {
+            Typed::Byte(byte) => Some(byte),
+            _ => None,
+        })),
+    }
+}
+
+/// The terminal is gone: nobody answers any more.
+struct Gone;
+
+/// A question as the one loop asks it ([`Ui::ask`]): its rows, what a key
+/// makes of it, and what stays of it. Nothing in it waits or reads keys, so
+/// what goes on beside it can end it or change what it shows.
+pub trait Widget {
+    type Answer;
+    /// Its rows, in a terminal of ROOM columns.
+    fn rows(&self, room: usize) -> Vec<String>;
+    /// Where the terminal's own cursor stands in them: so many rows above
+    /// the line under them, in this column (from 1). None: no cursor.
+    fn cursor(&self) -> Option<(usize, usize)> {
+        None
+    }
+    /// A key; None: still open.
+    fn press(&mut self, key: Key) -> Option<Self::Answer>;
+    /// The answer once the terminal is gone.
+    fn gone(&mut self) -> Self::Answer;
+    /// The rows that stay once it is over; none: what comes next is drawn
+    /// in its place. `answer` None: it ended unanswered (what it asked about
+    /// went away).
+    fn closed(&self, answer: Option<&Self::Answer>, room: usize) -> Vec<String>;
+    /// Ctrl-C is a key of this question (it leaves it), not the run's end.
+    fn takes_ctrl_c(&self) -> bool {
+        false
+    }
+}
+
+/// What goes on beside a question says after each look at it ([`Ui::ask`]).
+// Only a loop with something beside the question says the last two.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Left {
-    Asked,
-    Gone,
+pub enum Pump {
+    /// Nothing changed.
+    Idle,
+    /// What the question shows changed: draw it again.
+    Redraw,
+    /// What it asked about went away: it ends unanswered.
+    Moot,
+}
+
+/// The rows of a step the person left, or that went away.
+pub fn left_rows(title: &str) -> Vec<String> {
+    vec![format!("{}  {}", ink(RED, "■"), strong(TITLE, title)), side(TRACK)]
+}
+
+/// The systems or the like of a step: one of its rows; None: left.
+pub struct List {
+    title: String,
+    /// A name, a hint, and why it can't be taken.
+    rows: Vec<(String, String, Option<String>)>,
+    /// Rows with a question of their own: taking one leaves nothing behind.
+    asks: Vec<usize>,
+    on: usize,
+}
+
+impl List {
+    /// Rows shown at once; a longer list moves under the mark.
+    const SHOWN: usize = 12;
+
+    /// None where no row can be taken.
+    pub fn new(title: &str, rows: &[(String, String, Option<String>)]) -> Option<List> {
+        let on = rows.iter().position(|row| row.2.is_none())?;
+        Some(List { title: title.to_owned(), rows: rows.to_vec(), asks: Vec::new(), on })
+    }
+
+    /// The rows `asks` have a question of their own, which can lead back here.
+    pub fn asking(mut self, asks: &[usize]) -> List {
+        self.asks = asks.to_vec();
+        self
+    }
+
+    fn can(&self, i: usize) -> bool {
+        self.rows[i].2.is_none()
+    }
+}
+
+impl Widget for List {
+    type Answer = Option<usize>;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        let names = self.rows.iter().map(|(name, ..)| term::text_width(name)).max().unwrap_or(0);
+        let left = room.saturating_sub(names + 8);
+        let from = self.on.saturating_sub(List::SHOWN / 2).min(self.rows.len().saturating_sub(List::SHOWN));
+        let rows = self.rows.iter().enumerate().skip(from).take(List::SHOWN).map(|(i, (name, hint, off))| {
+            let hint = term::cut_end(off.as_ref().unwrap_or(hint), left);
+            let name = format!("{name}{}", " ".repeat(names - term::text_width(name)));
+            let (mark, name) = match (off, i == self.on) {
+                (Some(_), _) => (ink(TRACK, "·"), ink(MUTED, &name)),
+                (None, on) => (Look.radio_symbol(&ThemeState::Active, on), ink(if on { TITLE } else { SUB }, &name)),
+            };
+            format!("  {mark} {name}   {}", ink(MUTED, &hint))
+        });
+        open("◆", BLUE, &strong(TITLE, &self.title), rows)
+    }
+
+    fn press(&mut self, key: Key) -> Option<Option<usize>> {
+        match key {
+            Key::Up => self.on = (0..self.on).rev().find(|i| self.can(*i)).unwrap_or(self.on),
+            Key::Down | Key::Tab => self.on = (self.on + 1..self.rows.len()).find(|i| self.can(*i)).unwrap_or(self.on),
+            Key::Enter => return Some(Some(self.on)),
+            Key::Leave => return Some(None),
+            _ => {}
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Option<usize> {
+        None
+    }
+
+    fn closed(&self, answer: Option<&Option<usize>>, room: usize) -> Vec<String> {
+        match answer {
+            Some(Some(on)) if self.asks.contains(on) => vec![],
+            Some(Some(on)) => {
+                shown(&format!("{}: {}", self.title, self.rows[*on].0));
+                answer_rows(&self.title, &term::cut_end(&self.rows[*on].0, room.saturating_sub(3)))
+            }
+            Some(None) | None => {
+                shown(&format!("{}: {}", self.title, if answer.is_some() { "left" } else { "no longer asked" }));
+                left_rows(&self.title)
+            }
+        }
+    }
+}
+
+/// One of a few rows, each a name and a hint in its own column, which
+/// shrinks to the name that was taken: drawn by the theme row for row as
+/// cliclack's own list was, whose place it takes. None: left.
+pub struct Select {
+    title: String,
+    rows: Vec<(String, String)>,
+    on: usize,
+}
+
+impl Select {
+    /// None without rows.
+    pub fn new(title: &str, rows: &[(String, String)]) -> Option<Select> {
+        (!rows.is_empty()).then(|| Select { title: title.to_owned(), rows: rows.to_vec(), on: 0 })
+    }
+
+    /// The whole of it in a state, as cliclack puts a list together.
+    fn frame(&self, state: &ThemeState, room: usize) -> Vec<String> {
+        let names = self.rows.iter().map(|(name, _)| term::text_width(name)).max().unwrap_or(0);
+        let left = room.saturating_sub(names + 8);
+        let rows: String = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, (name, hint))| {
+                let name = format!("{name}{}", " ".repeat(names - term::text_width(name)));
+                Look.format_select_item(state, i == self.on, &name, &if left < 4 { String::new() } else { term::cut_end(hint, left) })
+            })
+            .collect();
+        (Look.format_header(state, &strong(TITLE, &self.title)) + &rows + &Look.format_footer(state)).lines().map(str::to_owned).collect()
+    }
+}
+
+impl Widget for Select {
+    type Answer = Option<usize>;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        self.frame(&ThemeState::Active, room)
+    }
+
+    fn press(&mut self, key: Key) -> Option<Option<usize>> {
+        match key {
+            Key::Up | Key::Left | Key::Char('k' | 'h') => self.on = self.on.saturating_sub(1),
+            Key::Down | Key::Right | Key::Char('j' | 'l') => self.on = (self.on + 1).min(self.rows.len() - 1),
+            Key::Enter => return Some(Some(self.on)),
+            Key::Leave => return Some(None),
+            _ => {}
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Option<usize> {
+        None
+    }
+
+    fn closed(&self, answer: Option<&Option<usize>>, room: usize) -> Vec<String> {
+        shown(&format!("{}: {}", self.title, answer.copied().flatten().map_or("left", |on| &self.rows[on].0)));
+        self.frame(if answer.copied().flatten().is_some() { &ThemeState::Submit } else { &ThemeState::Cancel }, room)
+    }
+
+    fn takes_ctrl_c(&self) -> bool {
+        true
+    }
+}
+
+/// A line of text, or a secret typed unseen, with the mark where the next
+/// key goes: drawn by the theme as cliclack's own input was, whose place it
+/// takes. `check` says what is wrong with it, and it stays to be changed.
+/// None: left.
+pub struct Line<'a> {
+    title: String,
+    secret: bool,
+    typed: StringCursor,
+    /// What was wrong with it at the last Enter.
+    wrong: Option<String>,
+    check: Box<dyn Fn(&str) -> std::result::Result<(), String> + 'a>,
+}
+
+impl<'a> Line<'a> {
+    pub fn new(title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'a) -> Line<'a> {
+        Line { title: title.to_owned(), secret: false, typed: StringCursor::default(), wrong: None, check: Box::new(check) }
+    }
+
+    /// As [`Line::new`], typed unseen; it reaches no log, a wrong one neither.
+    pub fn secret(title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'a) -> Line<'a> {
+        Line { secret: true, ..Line::new(title, check) }
+    }
+
+    /// The whole of it in a state, as cliclack puts an input together.
+    fn frame(&self, state: &ThemeState) -> Vec<String> {
+        let mut shown = self.typed.clone();
+        if self.secret {
+            shown.iter_mut().for_each(|c| *c = '•');
+        }
+        let typed = match !self.secret && self.typed.is_empty() {
+            true => Look.format_placeholder(state, &StringCursor::default()),
+            false => Look.format_input(state, &shown),
+        };
+        (Look.format_header(state, &strong(TITLE, &self.title)) + &typed + &Look.format_footer(state)).lines().map(str::to_owned).collect()
+    }
+}
+
+impl Widget for Line<'_> {
+    type Answer = Option<String>;
+
+    fn rows(&self, _: usize) -> Vec<String> {
+        self.frame(&self.wrong.clone().map_or(ThemeState::Active, ThemeState::Error))
+    }
+
+    fn press(&mut self, key: Key) -> Option<Option<String>> {
+        if key != Key::Nothing {
+            self.wrong = None;
+        }
+        match key {
+            Key::Char(c) => self.typed.insert(c),
+            Key::Back => self.typed.delete_left(),
+            Key::Left => self.typed.move_left(),
+            Key::Right => self.typed.move_right(),
+            Key::Home => self.typed.move_home(),
+            Key::End => self.typed.move_end(),
+            Key::Enter => {
+                let typed = self.typed.to_string();
+                if self.secret {
+                    // Before anything is done with it, a wrong one too.
+                    orchard_cache::runlog::secret(&typed);
+                }
+                match if typed.is_empty() { Err("Input required".to_owned()) } else { (self.check)(&typed) } {
+                    Ok(()) => return Some(Some(typed)),
+                    Err(why) => self.wrong = Some(why),
+                }
+            }
+            Key::Leave => return Some(None),
+            _ => {}
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Option<String> {
+        None
+    }
+
+    fn closed(&self, answer: Option<&Option<String>>, _: usize) -> Vec<String> {
+        let given = answer.is_some_and(|answer| answer.is_some());
+        shown(&format!("{}: {}", self.title, match (given, self.secret) {
+            (false, _) => "left",
+            (true, true) => "(hidden)",
+            (true, false) => "(typed)",
+        }));
+        self.frame(if given { &ThemeState::Submit } else { &ThemeState::Cancel })
+    }
+
+    fn takes_ctrl_c(&self) -> bool {
+        true
+    }
+}
+
+/// A short list that leaves nothing behind, below the rows `above`: what
+/// comes of it says the answer. With paragraphs under the question it is a
+/// warning, and the last of them is what matters. None: Esc.
+pub struct Pick {
+    above: Vec<String>,
+    title: String,
+    told: Vec<String>,
+    names: Vec<String>,
+    on: usize,
+}
+
+impl Pick {
+    pub fn new(above: &[String], title: &str, told: &[String], names: &[&str]) -> Pick {
+        Pick { above: above.to_vec(), title: title.to_owned(), told: told.to_vec(), names: names.iter().map(|name| (*name).to_owned()).collect(), on: 0 }
+    }
+}
+
+impl Widget for Pick {
+    type Answer = Option<usize>;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        let room = room.saturating_sub(4);
+        let rows = self.names.iter().enumerate().map(|(i, name)| format!("  {} {}", Look.radio_symbol(&ThemeState::Active, i == self.on), ink(if i == self.on { TITLE } else { SUB }, name)));
+        let block = match self.told.split_last() {
+            None => open("◆", BLUE, &strong(TITLE, &self.title), rows),
+            Some((last, before)) => {
+                let before = before.iter().map(|text| rich(text, FG, room));
+                let told = before.chain([rich(&format!("**{last}**"), YELLOW, room)]).flat_map(|text| text.into_iter().map(|row| format!("  {row}")).chain([String::new()]));
+                open("▲", YELLOW, &strong(YELLOW, &self.title), told.chain(rows))
+            }
+        };
+        [self.above.clone(), block].concat()
+    }
+
+    fn press(&mut self, key: Key) -> Option<Option<usize>> {
+        match split_bar::of(key) {
+            Press::Enter => {
+                shown(&format!("{} {}", self.title, self.names[self.on]));
+                return Some(Some(self.on));
+            }
+            Press::Leave => return Some(None),
+            // Up and down, as split_bar names them.
+            Press::FarRight | Press::Left => self.on = self.on.saturating_sub(1),
+            Press::FarLeft | Press::Right => self.on = (self.on + 1).min(self.names.len() - 1),
+            _ => {}
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Option<usize> {
+        None
+    }
+
+    fn closed(&self, _: Option<&Option<usize>>, _: usize) -> Vec<String> {
+        vec![]
+    }
+}
+
+/// The word typed for `things` to go, below the rows `above`; `notes`: what
+/// to know before, in rows of their own. False: Esc, and what asked takes
+/// this one's place.
+pub struct Erase {
+    above: Vec<String>,
+    things: Vec<String>,
+    notes: Vec<String>,
+    text: String,
+    /// What was wrong with what was typed.
+    said: Option<String>,
+}
+
+impl Erase {
+    pub fn new(above: &[String], things: &[String], notes: &[String]) -> Erase {
+        Erase { above: above.to_vec(), things: things.to_vec(), notes: notes.to_vec(), text: String::new(), said: None }
+    }
+
+    /// The title, and the things in rows of their own where they are several.
+    fn named(&self) -> (String, &[String]) {
+        match self.things.as_slice() {
+            [one] => (format!("This erases {one}"), &[]),
+            many => ("This erases".to_owned(), many),
+        }
+    }
+}
+
+impl Widget for Erase {
+    type Answer = bool;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        let room = room.saturating_sub(4);
+        let (title, list) = self.named();
+        let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, &term::cut_end(thing, room)))).collect();
+        for note in &self.notes {
+            rows.push(String::new());
+            rows.extend(rich(note, FG, room).into_iter().map(|row| format!("  {row}")));
+        }
+        if !self.notes.is_empty() {
+            rows.push(String::new());
+        }
+        rows.push(format!("  {} {} {} {}", ink(FG, "Type"), strong(TITLE, WORD), ink(FG, "to continue:"), ink(TITLE, &self.text)));
+        rows.push(format!("  {}", self.said.as_ref().map_or_else(|| ink(MUTED, "Esc goes back"), |said| ink(YELLOW, said))));
+        [self.above.clone(), open("▲", RED, &strong(RED, &title), rows)].concat()
+    }
+
+    fn cursor(&self) -> Option<(usize, usize)> {
+        Some((3, "│  Type  to continue: ".chars().count() + WORD.len() + self.text.len() + 1))
+    }
+
+    fn press(&mut self, key: Key) -> Option<bool> {
+        match key {
+            Key::Back => {
+                self.text.pop();
+            }
+            Key::Char(c @ ' '..='~') if self.text.len() < 12 => self.text.push(c),
+            Key::Enter if self.text.trim().eq_ignore_ascii_case(WORD) => return Some(true),
+            Key::Enter => {
+                self.said = Some(match self.text.trim() {
+                    "" => format!("Type {WORD}, or press Esc to go back"),
+                    typed => format!("\"{typed}\" doesn't match, try again"),
+                });
+                self.text.clear();
+            }
+            Key::Leave => return Some(false),
+            _ => {}
+        }
+        None
+    }
+
+    fn gone(&mut self) -> bool {
+        false
+    }
+
+    fn closed(&self, answer: Option<&bool>, _: usize) -> Vec<String> {
+        if answer != Some(&true) {
+            return vec![];
+        }
+        let (title, list) = self.named();
+        shown(&format!("This erases {}: approved", self.things.join(", ")));
+        let mut rows = self.above.clone();
+        rows.push(format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, &title)));
+        rows.extend(list.iter().map(|thing| format!("{}  {}", side(TRACK), ink(SUB, thing))));
+        if list.is_empty() {
+            rows.push(format!("{}  {}", side(TRACK), ink(SUB, WORD)));
+        }
+        rows.push(side(TRACK));
+        rows
+    }
+}
+
+/// The last question before something is done: one of two, or the word.
+enum Sure {
+    Pick(Pick),
+    Erase(Erase),
+    /// Nothing changes: nothing to ask, and these rows stay.
+    Nothing(Vec<String>),
+}
+
+impl Sure {
+    fn rows(&self, room: usize) -> Vec<String> {
+        match self {
+            Sure::Pick(pick) => pick.rows(room),
+            Sure::Erase(erase) => erase.rows(room),
+            Sure::Nothing(rows) => rows.clone(),
+        }
+    }
+
+    /// Whether it is done; None: still open.
+    fn press(&mut self, key: Key) -> Option<bool> {
+        match self {
+            Sure::Pick(pick) => pick.press(key).map(|on| on == Some(0)),
+            Sure::Erase(erase) => erase.press(key),
+            Sure::Nothing(_) => Some(true),
+        }
+    }
+
+    /// What stays once it is done.
+    fn done(&self, room: usize) -> Vec<String> {
+        match self {
+            Sure::Pick(pick) => pick.above.clone(),
+            Sure::Erase(erase) => erase.closed(Some(&true), room),
+            Sure::Nothing(rows) => rows.clone(),
+        }
+    }
+}
+
+/// Which of a storage screen's questions is open.
+enum Stage {
+    Screen,
+    /// Whether the person really leaves.
+    Leaving(Pick),
+    Sure(Sure),
+}
+
+/// The device's storage, what the person marks on it, and the last question
+/// before it is done; None where they leave. Every question after the
+/// storage goes back to it, with the marks as they were.
+pub struct StorageAsk<'a> {
+    disk: &'a Storage,
+    at: Marked,
+    /// What may go already.
+    approved: Box<dyn Fn(&[String]) -> bool + 'a>,
+    coloured: bool,
+    stage: Stage,
+}
+
+impl<'a> StorageAsk<'a> {
+    /// `from`: the marks to begin with. `coloured`: [`Ui::coloured`].
+    pub fn new(disk: &'a Storage, from: Option<Marked>, approved: impl Fn(&[String]) -> bool + 'a, coloured: bool) -> StorageAsk<'a> {
+        StorageAsk { disk, at: from.unwrap_or_else(|| disk.start()), approved: Box::new(approved), coloured, stage: Stage::Screen }
+    }
+}
+
+impl Widget for StorageAsk<'_> {
+    type Answer = Option<Marked>;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        match &self.stage {
+            Stage::Leaving(pick) => return pick.rows(room),
+            Stage::Sure(sure) => return sure.rows(room),
+            Stage::Screen => {}
+        }
+        let room = room.saturating_sub(1);
+        let size = format!("{} GB", split_bar::in_gb(self.disk.total));
+        let rows = storage::screen(self.disk, &self.at, room).into_iter().map(|line| if self.coloured { line.painted } else { line.plain });
+        let mut title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &size));
+        if let Some(note) = &self.at.size.note {
+            let left = room.saturating_sub("◆  Storage    ".chars().count() + size.len());
+            title += &format!("  {}", ink(YELLOW, &term::cut_end(note, left)));
+        }
+        open("◆", BLUE, &title, rows)
+    }
+
+    fn cursor(&self) -> Option<(usize, usize)> {
+        match &self.stage {
+            Stage::Sure(Sure::Erase(erase)) => erase.cursor(),
+            _ => None,
+        }
+    }
+
+    fn press(&mut self, key: Key) -> Option<Option<Marked>> {
+        let disk = self.disk;
+        match &mut self.stage {
+            Stage::Screen => {
+                let (marked, ends) = storage::pressed(disk, &self.at, key);
+                self.at = marked;
+                match ends {
+                    Some(Ends::Taken(bytes)) => {
+                        self.at.size = Chosen { bytes, ..Default::default() };
+                        let above = answer_rows("Storage", &disk.change(bytes));
+                        let going = disk.erased(self.at.removing);
+                        if !going.is_empty() && !(self.approved)(&going) {
+                            self.stage = Stage::Sure(Sure::Erase(Erase::new(&above, &going, &[])));
+                        } else if bytes == disk.now && !self.at.removing && disk.parts.is_empty() {
+                            self.stage = Stage::Sure(Sure::Nothing(above));
+                            return Some(Some(self.at.clone()));
+                        } else {
+                            self.stage = Stage::Sure(Sure::Pick(Pick::new(&above, &disk.question(bytes), &[], &["Resize", "Go back"])));
+                        }
+                    }
+                    // Leaving gives up the whole way into the ramdisk: asked
+                    // once more.
+                    Some(Ends::Left) => self.stage = Stage::Leaving(Pick::new(&[], "Leave without resizing?", &[], &["Go back", &format!("Restart into {}", disk.os)])),
+                    None => {}
+                }
+            }
+            Stage::Leaving(pick) => match pick.press(key)? {
+                Some(1) => return Some(None),
+                _ => self.stage = Stage::Screen,
+            },
+            Stage::Sure(sure) => match sure.press(key)? {
+                true => return Some(Some(self.at.clone())),
+                false => self.stage = Stage::Screen,
+            },
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Option<Marked> {
+        None
+    }
+
+    fn closed(&self, answer: Option<&Option<Marked>>, room: usize) -> Vec<String> {
+        match (answer, &self.stage) {
+            (Some(Some(at)), Stage::Sure(sure)) => {
+                shown(&format!("Storage: {}", self.disk.change(at.size.bytes)));
+                sure.done(room)
+            }
+            _ => {
+                shown("Storage: left");
+                left_rows("Storage")
+            }
+        }
+    }
+}
+
+/// Where a system goes, with what stays and what is erased, and the last
+/// question before it is installed.
+pub struct PlaceAsk<'a> {
+    place: &'a Place,
+    coloured: bool,
+    stage: Stage,
+}
+
+impl<'a> PlaceAsk<'a> {
+    /// `coloured`: [`Ui::coloured`].
+    pub fn new(place: &'a Place, coloured: bool) -> PlaceAsk<'a> {
+        PlaceAsk { place, coloured, stage: Stage::Screen }
+    }
+}
+
+impl Widget for PlaceAsk<'_> {
+    type Answer = Placed;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        match &self.stage {
+            Stage::Leaving(pick) => return pick.rows(room),
+            Stage::Sure(sure) => return sure.rows(room),
+            Stage::Screen => {}
+        }
+        let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", self.place.total)));
+        let rows = self.place.screen(room.saturating_sub(1)).into_iter().map(|line| if self.coloured { line.painted } else { line.plain });
+        open("◆", BLUE, &title, rows)
+    }
+
+    fn cursor(&self) -> Option<(usize, usize)> {
+        match &self.stage {
+            Stage::Sure(Sure::Erase(erase)) => erase.cursor(),
+            _ => None,
+        }
+    }
+
+    fn press(&mut self, key: Key) -> Option<Placed> {
+        let place = self.place;
+        match &mut self.stage {
+            Stage::Screen => match key {
+                Key::Enter => {
+                    let above = answer_rows("Storage", &place.answer());
+                    let going = place.erased();
+                    self.stage = Stage::Sure(match going.is_empty() {
+                        true => Sure::Pick(Pick::new(&above, &format!("Install {}?", place.name), &[], &["Install", "Go back"])),
+                        false => Sure::Erase(Erase::new(&above, &going, &[])),
+                    });
+                }
+                Key::Char('r' | 'R') if place.resizable && place.now > 0 => return Some(Placed::Resize),
+                // Its question is the caller's, over this screen.
+                Key::Char('e' | 'E') if place.erasable && place.now > 0 => return Some(Placed::Erase),
+                Key::Leave => self.stage = Stage::Leaving(Pick::new(&[], "Leave without installing?", &[], &["Go back", "Leave"])),
+                _ => {}
+            },
+            Stage::Leaving(pick) => match pick.press(key)? {
+                Some(1) => return Some(Placed::Leave),
+                _ => self.stage = Stage::Screen,
+            },
+            Stage::Sure(sure) => match sure.press(key)? {
+                true => return Some(Placed::Install),
+                false => self.stage = Stage::Screen,
+            },
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Placed {
+        Placed::Leave
+    }
+
+    fn closed(&self, answer: Option<&Placed>, room: usize) -> Vec<String> {
+        match (answer, &self.stage) {
+            (Some(Placed::Install), Stage::Sure(sure)) => {
+                shown(&format!("Storage: {}", self.place.answer()));
+                sure.done(room)
+            }
+            (Some(Placed::Resize), _) => {
+                let answer = format!("Resize {}", self.place.os);
+                shown(&format!("Storage: {answer}"));
+                answer_rows("Storage", &term::cut_end(&answer, room.saturating_sub(3)))
+            }
+            (Some(Placed::Erase), _) => vec![],
+            _ => {
+                shown("Storage: left");
+                left_rows("Storage")
+            }
+        }
+    }
+}
+
+/// What the person does away from this computer: rows drawn by what goes on
+/// beside them, until Enter (true), Esc (false) or their end.
+// The install's one loop asks with it; the commands with loops of their own
+// draw theirs with `Ui::step`.
+#[allow(dead_code)]
+pub struct Steps<'a> {
+    title: String,
+    /// The rows in so many columns.
+    rows: Box<dyn Fn(usize) -> Vec<String> + 'a>,
+    /// Whether Enter answers it; else it only waits.
+    pub enter: bool,
+    /// What stands as its answer.
+    pub answer: String,
+}
+
+#[allow(dead_code)]
+impl<'a> Steps<'a> {
+    pub fn new(title: &str, rows: impl Fn(usize) -> Vec<String> + 'a) -> Steps<'a> {
+        Steps { title: title.to_owned(), rows: Box::new(rows), enter: true, answer: "Ready".to_owned() }
+    }
+
+    /// Other rows, as the step went on.
+    pub fn set(&mut self, rows: impl Fn(usize) -> Vec<String> + 'a) {
+        self.rows = Box::new(rows);
+    }
+}
+
+impl Widget for Steps<'_> {
+    type Answer = bool;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        open("◆", BLUE, &strong(TITLE, &self.title), (self.rows)(room.saturating_sub(3)).into_iter().map(|row| format!("  {row}")))
+    }
+
+    fn press(&mut self, key: Key) -> Option<bool> {
+        match key {
+            Key::Enter if self.enter => Some(true),
+            Key::Leave => Some(false),
+            _ => None,
+        }
+    }
+
+    fn gone(&mut self) -> bool {
+        false
+    }
+
+    fn closed(&self, answer: Option<&bool>, room: usize) -> Vec<String> {
+        match answer {
+            Some(true) => {
+                shown(&format!("{}: {}", self.title, self.answer));
+                answer_rows(&self.title, &term::cut_end(&self.answer, room.saturating_sub(3)))
+            }
+            _ => {
+                shown(&format!("{}: left", self.title));
+                left_rows(&self.title)
+            }
+        }
+    }
 }
 
 /// What turns on the last line.
@@ -228,6 +1021,13 @@ struct Screen {
     /// The rows of the block that is drawn over itself, the last thing on
     /// the terminal.
     drawn: usize,
+    /// The rows of the step that waits for the person, while it is the
+    /// block: what is said meanwhile goes above it, and it stays.
+    open: Option<Vec<String>>,
+    /// A question is asked ([`Ui::ask`]): the live line waits for its end.
+    asking: bool,
+    /// Where the terminal's cursor stands in the open step ([`Widget::cursor`]).
+    pointed: Option<(usize, usize)>,
 }
 
 impl Screen {
@@ -237,10 +1037,29 @@ impl Screen {
         let room = self.room().saturating_sub(3);
         let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
         let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
-        let live = self.live.take();
-        self.settle(&block);
-        self.live = live;
-        self.tick();
+        self.above(&block);
+    }
+
+    /// Rows that stay, above the open step or the live line, which stay too.
+    fn above(&mut self, rows: &[String]) {
+        // A live line turns over a step that was left as it was.
+        match self.open.take().filter(|_| self.asking || self.live.is_none()) {
+            Some(open) => {
+                let at = self.pointed;
+                self.draw(&[rows, &open].concat());
+                self.drawn = open.len();
+                self.open = Some(open);
+                if let Some(at) = at {
+                    self.point(at);
+                }
+            }
+            None => {
+                let live = self.live.take();
+                self.settle(rows);
+                self.live = live;
+                self.tick();
+            }
+        }
     }
 
     /// The columns a row may take.
@@ -248,15 +1067,36 @@ impl Screen {
         self.term.room().unwrap_or(79)
     }
 
-    fn block(&mut self, rows: &[String]) {
+    /// Draws ROWS over the block.
+    fn draw(&mut self, rows: &[String]) {
+        self.unpoint();
         self.term.draw(self.drawn, rows);
         self.drawn = rows.len();
+        self.open = None;
+    }
+
+    /// The rows of a step that waits for the person.
+    fn block(&mut self, rows: &[String]) {
+        self.draw(rows);
+        self.open = Some(rows.to_vec());
+    }
+
+    /// The terminal's cursor in the open step, until the next draw.
+    fn point(&mut self, (up, column): (usize, usize)) {
+        self.term.point(up, column);
+        self.pointed = Some((up, column));
+    }
+
+    fn unpoint(&mut self) {
+        if let Some((up, _)) = self.pointed.take() {
+            self.term.unpoint(up);
+        }
     }
 
     /// The block's last state, which stays.
     fn settle(&mut self, rows: &[String]) {
         self.live = None;
-        self.block(rows);
+        self.draw(rows);
         self.drawn = 0;
     }
 
@@ -265,6 +1105,7 @@ impl Screen {
         let room = self.room();
         let row = match &self.live {
             None => return,
+            Some(_) if self.asking => return,
             Some(Live::Turning(text, part)) => {
                 let text = term::cut_end(text, room.saturating_sub(3));
                 let left = room.saturating_sub(term::text_width(&text) + 5);
@@ -277,7 +1118,7 @@ impl Screen {
                 format!("{mark}  {}  {}  {percent:>3}%", strong(TITLE, text), cells(width * *percent as usize / 100, width))
             }
         };
-        self.block(&[row]);
+        self.draw(&[row]);
     }
 
     /// The title and the answer of a step that is over.
@@ -287,253 +1128,18 @@ impl Screen {
         self.settle(&rows);
     }
 
+    /// What to do or to know, above the open step or the live line.
+    fn tell(&mut self, text: &str) {
+        let room = self.room().saturating_sub(3);
+        let mut lines: Vec<String> = text.lines().flat_map(|line| rich(line, FG, room)).map(|row| format!("{}  {row}", side(TRACK))).collect();
+        lines.push(side(TRACK));
+        self.above(&lines);
+    }
+
     /// A step the person left.
     fn left(&mut self, title: &str) {
         shown(&format!("{title}: left"));
-        self.settle(&[format!("{}  {}", ink(RED, "■"), strong(TITLE, title)), side(TRACK)]);
-    }
-
-    /// The word typed for `things` to go, below the rows `above`.
-    /// `notes`: what to know before, in rows of their own.
-    fn erases(&mut self, above: &[String], things: &[String], notes: &[String]) -> bool {
-        self.live = None;
-        term::forget_typed();
-        let (title, list): (String, &[String]) = match things {
-            [one] => (format!("This erases {one}"), &[]),
-            many => ("This erases".to_owned(), many),
-        };
-        let named = format!("This erases {}", things.join(", "));
-        let (mut text, mut said) = (String::new(), ink(MUTED, "Esc goes back"));
-        loop {
-            let room = self.room().saturating_sub(4);
-            let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, &term::cut_end(thing, room)))).collect();
-            for note in notes {
-                rows.push(String::new());
-                rows.extend(rich(note, FG, room).into_iter().map(|row| format!("  {row}")));
-            }
-            if !notes.is_empty() {
-                rows.push(String::new());
-            }
-            rows.push(format!("  {} {} {} {}", ink(FG, "Type"), strong(TITLE, WORD), ink(FG, "to continue:"), ink(TITLE, &text)));
-            rows.push(format!("  {said}"));
-            self.block(&[above, &open("▲", RED, &strong(RED, &title), rows)].concat());
-            let column = "│  Type  to continue: ".chars().count() + WORD.len() + text.len() + 1;
-            let byte = match self.term.typed_at(3, column, Duration::from_millis(500)) {
-                Typed::Nothing => continue,
-                Typed::Gone => 4,
-                Typed::Byte(byte) => byte,
-            };
-            match byte {
-                0x7f | 8 => {
-                    text.pop();
-                }
-                b' '..=b'~' if text.len() < 12 => text.push(byte as char),
-                _ => match self.key_of(byte) {
-                    Key::Enter if text.trim().eq_ignore_ascii_case(WORD) => {
-                        shown(&format!("{named}: approved"));
-                        let mut rows = above.to_vec();
-                        rows.push(format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, &title)));
-                        rows.extend(list.iter().map(|thing| format!("{}  {}", side(TRACK), ink(SUB, thing))));
-                        if list.is_empty() {
-                            rows.push(format!("{}  {}", side(TRACK), ink(SUB, WORD)));
-                        }
-                        rows.push(side(TRACK));
-                        self.settle(&rows);
-                        return true;
-                    }
-                    Key::Enter => {
-                        said = ink(YELLOW, &match text.trim() {
-                            "" => format!("Type {WORD}, or press Esc to go back"),
-                            typed => format!("\"{typed}\" doesn't match, try again"),
-                        });
-                        text.clear();
-                    }
-                    // The storage screen takes this one's place.
-                    Key::Leave => return false,
-                    _ => {}
-                },
-            }
-        }
-    }
-
-    /// The storage until a size is taken (its GB) or left.
-    fn marks(&mut self, disk: &Storage, mut at: Marked) -> (Marked, Result<u64, Left>) {
-        let size = format!("{} GB", split_bar::in_gb(disk.total));
-        let coloured = self.term.coloured();
-        let mut drawn: Option<(Marked, usize)> = None;
-        loop {
-            let room = self.room().saturating_sub(1);
-            if drawn.as_ref() != Some(&(at.clone(), room)) {
-                let rows = storage::screen(disk, &at, room).into_iter().map(|line| if coloured { line.painted } else { line.plain });
-                let mut title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &size));
-                if let Some(note) = &at.size.note {
-                    let left = room.saturating_sub("◆  Storage    ".chars().count() + size.len());
-                    title += &format!("  {}", ink(YELLOW, &term::cut_end(note, left)));
-                }
-                self.block(&open("◆", BLUE, &title, rows));
-                drawn = Some((at.clone(), room));
-            }
-            let first = match self.term.typed(Duration::from_millis(200)) {
-                Typed::Byte(byte) => byte,
-                // The window may have another width now.
-                Typed::Nothing => continue,
-                Typed::Gone => return (at, Err(Left::Gone)),
-            };
-            let term = &mut self.term;
-            let mut next = || match term.typed(Duration::from_millis(30)) {
-                Typed::Byte(byte) => Some(byte),
-                _ => None,
-            };
-            let (marked, ends) = storage::press(disk, &at, first, &mut next);
-            at = marked;
-            match ends {
-                Some(Ends::Taken(bytes)) => return (at, Ok(bytes)),
-                Some(Ends::Left) => return (at, Err(Left::Asked)),
-                None => {}
-            }
-        }
-    }
-
-    /// A short list that leaves nothing behind, below the rows `above`; the
-    /// caller settles what stays. None: Esc.
-    fn pick(&mut self, above: &[String], title: &str, names: &[&str]) -> Option<usize> {
-        self.pick_told(above, title, &[], names)
-    }
-
-    /// As [`Screen::pick`]; with paragraphs under the question it is a
-    /// warning, and the last of them is what matters.
-    fn pick_told(&mut self, above: &[String], title: &str, told: &[String], names: &[&str]) -> Option<usize> {
-        let mut on = 0;
-        loop {
-            let room = self.room().saturating_sub(4);
-            let rows = names.iter().enumerate().map(|(i, name)| format!("  {} {}", Look.radio_symbol(&ThemeState::Active, i == on), ink(if i == on { TITLE } else { SUB }, name)));
-            let block = match told.split_last() {
-                None => open("◆", BLUE, &strong(TITLE, title), rows),
-                Some((last, before)) => {
-                    let before = before.iter().map(|text| rich(text, FG, room));
-                    let told = before.chain([rich(&format!("**{last}**"), YELLOW, room)]).flat_map(|text| text.into_iter().map(|row| format!("  {row}")).chain([String::new()]));
-                    open("▲", YELLOW, &strong(YELLOW, title), told.chain(rows))
-                }
-            };
-            self.block(&[above, &block].concat());
-            let first = match self.term.typed(Duration::from_millis(500)) {
-                Typed::Byte(byte) => byte,
-                Typed::Nothing => continue,
-                Typed::Gone => return None,
-            };
-            let term = &mut self.term;
-            let mut next = || match term.typed(Duration::from_millis(30)) {
-                Typed::Byte(byte) => Some(byte),
-                _ => None,
-            };
-            match split_bar::press(first, &mut next) {
-                Press::Enter => {
-                    shown(&format!("{title} {}", names[on]));
-                    return Some(on);
-                }
-                Press::Leave => return None,
-                // Up and down, as split_bar names them.
-                Press::FarRight | Press::Left => on = on.saturating_sub(1),
-                Press::FarLeft | Press::Right => on = (on + 1).min(names.len() - 1),
-                _ => {}
-            }
-        }
-    }
-
-    /// A key, an arrow key's sequence read to its end.
-    fn key(&mut self, wait: Duration) -> Key {
-        match self.term.typed(wait) {
-            Typed::Nothing => Key::Nothing,
-            Typed::Gone => Key::Leave,
-            Typed::Byte(byte) => self.key_of(byte),
-        }
-    }
-
-    fn key_of(&mut self, byte: u8) -> Key {
-        match byte {
-            b'\r' | b'\n' => Key::Enter,
-            3 | 4 => Key::Leave,
-            0x1b => match self.rest_of_sequence().as_slice() {
-                [] => Key::Leave,
-                [b'[' | b'O', b'A'] => Key::Up,
-                [b'[' | b'O', b'B'] => Key::Down,
-                [b'[' | b'O', b'C'] => Key::Right,
-                [b'[' | b'O', b'D'] => Key::Left,
-                _ => Key::Other,
-            },
-            b'\t' => Key::Down,
-            0x7f | 8 => Key::Back,
-            b' '..=b'~' => Key::Char(byte as char),
-            // A character of several bytes, all of which are there.
-            0xc2..=0xf4 => {
-                let mut bytes = vec![byte];
-                bytes.extend(self.rest_of(match byte { 0xf0.. => 3, 0xe0.. => 2, _ => 1 }));
-                std::str::from_utf8(&bytes).ok().and_then(|text| text.chars().next()).map_or(Key::Other, Key::Char)
-            }
-            _ => Key::Other,
-        }
-    }
-
-    /// What came with an Esc (an arrow key, not Esc itself), read to its end.
-    fn rest_of_sequence(&mut self) -> Vec<u8> {
-        self.rest_of(usize::MAX)
-    }
-
-    /// The bytes that are there already, `most` of them.
-    fn rest_of(&mut self, most: usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        while bytes.len() < most {
-            match self.term.typed(Duration::from_millis(30)) {
-                Typed::Byte(byte) => bytes.push(byte),
-                _ => break,
-            }
-        }
-        bytes
-    }
-
-    /// The systems or the like of a step: `rows` are a name, a hint and why
-    /// it can't be taken. None: Esc.
-    fn list(&mut self, title: &str, rows: &[(String, String, Option<String>)], open_ends: &[usize]) -> Option<usize> {
-        /// Rows shown at once; a longer list moves under the mark.
-        const SHOWN: usize = 12;
-        let can = |i: &usize| rows[*i].2.is_none();
-        let mut on = (0..rows.len()).find(can)?;
-        let names = rows.iter().map(|(name, ..)| term::text_width(name)).max().unwrap_or(0);
-        loop {
-            let left = self.room().saturating_sub(names + 8);
-            let from = on.saturating_sub(SHOWN / 2).min(rows.len().saturating_sub(SHOWN));
-            let shown_rows: Vec<String> = rows
-                .iter()
-                .enumerate()
-                .skip(from)
-                .take(SHOWN)
-                .map(|(i, (name, hint, off))| {
-                    let hint = term::cut_end(off.as_ref().unwrap_or(hint), left);
-                    let name = format!("{name}{}", " ".repeat(names - term::text_width(name)));
-                    let (mark, name) = match (off, i == on) {
-                        (Some(_), _) => (ink(TRACK, "·"), ink(MUTED, &name)),
-                        (None, on) => (Look.radio_symbol(&ThemeState::Active, on), ink(if on { TITLE } else { SUB }, &name)),
-                    };
-                    format!("  {mark} {name}   {}", ink(MUTED, &hint))
-                })
-                .collect();
-            self.block(&open("◆", BLUE, &strong(TITLE, title), shown_rows));
-            match self.key(Duration::from_millis(500)) {
-                Key::Up => on = (0..on).rev().find(can).unwrap_or(on),
-                Key::Down => on = (on + 1..rows.len()).find(can).unwrap_or(on),
-                Key::Enter => {
-                    if !open_ends.contains(&on) {
-                        self.answered(title, &rows[on].0);
-                    }
-                    return Some(on);
-                }
-                Key::Leave => {
-                    self.left(title);
-                    return None;
-                }
-                _ => {}
-            }
-        }
+        self.settle(&left_rows(title));
     }
 }
 
@@ -627,10 +1233,9 @@ impl Ui {
         for set in [console::set_colors_enabled, console::set_colors_enabled_stderr, console::set_true_colors_enabled, console::set_true_colors_enabled_stderr] {
             set(term.coloured());
         }
-        cliclack::set_theme(Look);
         // Keys are read one at a time and never show where they are typed.
         term.keys(true);
-        let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0 };
+        let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0, open: None, asking: false, pointed: None };
         let intro: Vec<String> = Look.format_intro(&strong(TITLE, title)).lines().map(str::to_owned).collect();
         screen.settle(&intro);
         let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default(), told: Default::default() };
@@ -846,13 +1451,7 @@ impl Ui {
     pub fn tell(&self, text: &str) {
         let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
         shown(&text.replace("**", ""));
-        let room = screen.room().saturating_sub(3);
-        let mut lines: Vec<String> = text.lines().flat_map(|line| rich(line, FG, room)).map(|row| format!("{}  {row}", side(TRACK))).collect();
-        lines.push(side(TRACK));
-        let live = screen.live.take();
-        screen.settle(&lines);
-        screen.live = live;
-        screen.tick();
+        screen.tell(text);
     }
 
     /// What the person does away from this computer, and a note under it.
@@ -865,10 +1464,7 @@ impl Ui {
         rows.extend(rich(note, SUB, room));
         let mut lines: Vec<String> = rows.into_iter().map(|row| format!("{}  {row}", side(TRACK))).collect();
         lines.push(side(TRACK));
-        let live = screen.live.take();
-        screen.settle(&lines);
-        screen.live = live;
-        screen.tick();
+        screen.above(&lines);
     }
 
     /// The run's last line.
@@ -915,149 +1511,81 @@ impl Ui {
     /// One of `rows` (a name, and a hint in its own column); None where the
     /// person leaves.
     pub fn choose(&self, title: &str, rows: &[(String, String)]) -> Option<usize> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        let names = rows.iter().map(|(name, _)| term::text_width(name)).max().unwrap_or(0);
-        let left = screen.room().saturating_sub(names + 8);
-        let mut list = cliclack::select(strong(TITLE, title));
-        for (i, (name, hint)) in rows.iter().enumerate() {
-            list = list.item(i, format!("{name}{}", " ".repeat(names - term::text_width(name))), if left < 4 { String::new() } else { term::cut_end(hint, left) });
-        }
-        let chosen = screen.term.on_stderr(|| list.interact()).ok();
-        shown(&format!("{title}: {}", chosen.map_or("left", |i| &rows[i].0)));
-        chosen
+        self.screen()?.settle(&[]);
+        self.ask(&mut Select::new(title, rows)?, &mut idle).flatten()
     }
 
     /// One of `rows`: a name, a hint, and why it can't be chosen, where it
     /// can't. None where the person leaves.
     pub fn choose_among(&self, title: &str, rows: &[(String, String, Option<String>)]) -> Option<usize> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        screen.list(title, rows, &[])
+        self.screen()?.settle(&[]);
+        self.ask(&mut List::new(title, rows)?, &mut idle).flatten()
     }
 
     /// As [`Ui::choose`], where the rows `asks` have a question of their own,
     /// which can lead back here: choosing it leaves nothing behind.
     pub fn choose_or_ask(&self, title: &str, rows: &[(String, String)], asks: &[usize]) -> Option<usize> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
+        self.screen()?.settle(&[]);
         let rows: Vec<(String, String, Option<String>)> = rows.iter().map(|(name, hint)| (name.clone(), hint.clone(), None)).collect();
-        screen.list(title, &rows, asks)
+        self.ask(&mut List::new(title, &rows)?.asking(asks), &mut idle).flatten()
     }
 
     /// One of `names`, leaving nothing behind: what comes of it says the
     /// answer. None: Esc.
     pub fn offer(&self, title: &str, names: &[&str]) -> Option<usize> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        screen.pick(&[], title, names)
+        self.screen()?.settle(&[]);
+        self.ask(&mut Pick::new(&[], title, &[], names), &mut idle).flatten()
     }
 
     /// Whether the person really skips a step nearly everybody needs, with
     /// what speaks against it; `answer` then stands as the step's.
     pub fn skips(&self, (title, answer): (&str, &str), told: &[String]) -> bool {
-        self.screen().is_some_and(|mut screen| {
-            term::forget_typed();
-            let sure = screen.pick_told(&[], "Skip this step?", told, &["Don't skip", "Skip"]) == Some(1);
-            if sure {
-                screen.answered(title, answer);
-            }
-            sure
-        })
+        let sure = self.ask(&mut Pick::new(&[], "Skip this step?", told, &["Don't skip", "Skip"]), &mut idle) == Some(Some(1));
+        if sure {
+            self.answered(title, answer);
+        }
+        sure
     }
 
     /// Whether the person really leaves, asked before long work is given up;
     /// what was drawn last gives way to the question.
     pub fn leaves(&self, question: &str, leave: &str) -> bool {
-        self.screen().is_none_or(|mut screen| screen.pick(&[], question, &["Go back", leave]) == Some(1))
+        !self.asks() || self.ask(&mut Pick::new(&[], question, &[], &["Go back", leave]), &mut idle) == Some(Some(1))
     }
 
     /// Where a system goes, with what stays and what is erased, and the last
     /// question before it is installed.
     pub fn place(&self, place: &Place) -> Placed {
-        let Some(mut screen) = self.screen() else { return Placed::Leave };
-        screen.settle(&[]);
-        term::forget_typed();
-        let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", place.total)));
-        let coloured = screen.term.coloured();
-        loop {
-            let room = screen.room().saturating_sub(1);
-            let rows = place.screen(room).into_iter().map(|line| if coloured { line.painted } else { line.plain });
-            screen.block(&open("◆", BLUE, &title, rows));
-            let above = answer_rows("Storage", &place.answer());
-            match screen.key(Duration::from_millis(500)) {
-                Key::Enter => {
-                    let going = place.erased();
-                    let sure = match going.is_empty() {
-                        true => screen.pick(&above, &format!("Install {}?", place.name), &["Install", "Go back"]) == Some(0),
-                        false => screen.erases(&above, &going, &[]),
-                    };
-                    if sure {
-                        if going.is_empty() {
-                            screen.settle(&above);
-                        }
-                        shown(&format!("Storage: {}", place.answer()));
-                        return Placed::Install;
-                    }
-                }
-                Key::Char('r' | 'R') if place.resizable && place.now > 0 => {
-                    screen.answered("Storage", &format!("Resize {}", place.os));
-                    return Placed::Resize;
-                }
-                // Its question is the caller's, over this screen.
-                Key::Char('e' | 'E') if place.erasable && place.now > 0 => return Placed::Erase,
-                Key::Leave => {
-                    if screen.pick(&[], "Leave without installing?", &["Go back", "Leave"]) == Some(1) {
-                        screen.left("Storage");
-                        return Placed::Leave;
-                    }
-                }
-                _ => {}
-            }
+        match self.screen() {
+            Some(mut screen) => screen.settle(&[]),
+            None => return Placed::Leave,
         }
+        self.ask(&mut PlaceAsk::new(place, self.coloured()), &mut idle).unwrap_or(Placed::Leave)
     }
 
     /// A password, typed unseen; `check` says what is wrong with it, and it
     /// is asked again. None where the person leaves.
     pub fn password(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        let mut ask = cliclack::password(strong(TITLE, title)).mask('•').validate(move |typed: &String| {
-            // Before anything is done with it, a wrong one too.
-            orchard_cache::runlog::secret(typed);
-            check(typed)
-        });
-        let given = screen.term.on_stderr(|| ask.interact()).ok();
-        shown(&format!("{title}: {}", if given.is_some() { "(hidden)" } else { "left" }));
-        given
+        self.screen()?.settle(&[]);
+        self.ask(&mut Line::secret(title, check), &mut idle).flatten()
     }
 
     /// A line of text, typed; as [`Ui::password`].
     pub fn text(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        let mut ask = cliclack::input(strong(TITLE, title)).validate(move |typed: &String| check(typed));
-        let given: Option<String> = screen.term.on_stderr(|| ask.interact()).ok();
-        shown(&format!("{title}: {}", if given.is_some() { "(typed)" } else { "left" }));
-        given
+        self.screen()?.settle(&[]);
+        self.ask(&mut Line::new(title, check), &mut idle).flatten()
     }
 
     /// Asks before `things` are erased, once for all of them: true when the
     /// word was typed. Esc goes back to what asked.
     pub fn erases(&self, things: &[String]) -> bool {
-        self.screen().is_some_and(|mut screen| screen.erases(&[], things, &[]))
+        self.erases_all(things, &[])
     }
 
     /// As [`Ui::erases`], for everything on the device, with what to know
     /// before it (`notes`).
     pub fn erases_all(&self, things: &[String], notes: &[String]) -> bool {
-        self.screen().is_some_and(|mut screen| screen.erases(&[], things, notes))
+        self.ask(&mut Erase::new(&[], things, notes), &mut idle) == Some(true)
     }
 
     /// The device's storage, what the person marks on it, and the last
@@ -1065,43 +1593,81 @@ impl Ui {
     /// after the storage goes back to it, with the marks as they were.
     /// `from`: the marks to begin with. `approved`: what may go already.
     pub fn storage(&self, disk: &Storage, from: Option<Marked>, approved: impl Fn(&[String]) -> bool) -> Option<Marked> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        let mut at = from.unwrap_or_else(|| disk.start());
+        self.screen()?.settle(&[]);
+        self.ask(&mut StorageAsk::new(disk, from, approved, self.coloured()), &mut idle).flatten()
+    }
+
+    /// Whether this terminal shows colours (the storage screens are told).
+    pub fn coloured(&self) -> bool {
+        self.screen().is_some_and(|screen| screen.term.coloured())
+    }
+
+    /// Asks a question: the one loop every question runs in. It draws the
+    /// widget when it changed, gives it each key, and after every look
+    /// (50 ms at most) calls `pump`, which does what goes on beside the
+    /// question and may change the widget ([`Pump::Redraw`]) or end the
+    /// question unanswered ([`Pump::Moot`]). The terminal is held only
+    /// while something is drawn: what is said meanwhile goes above the
+    /// question. None: moot, or nobody is asked here.
+    pub fn ask<W: Widget>(&self, widget: &mut W, pump: &mut dyn FnMut(&mut W) -> Pump) -> Option<W::Answer> {
+        let shared = self.screen.as_ref()?;
+        let input = {
+            let mut screen = lock(shared);
+            screen.asking = true;
+            if widget.takes_ctrl_c() {
+                screen.term.signals(false);
+            }
+            screen.term.input()
+        };
+        // A key pressed before it showed is no answer to it.
+        input.forget();
+        let close = |widget: &W, answer: Option<&W::Answer>| {
+            let mut screen = lock(shared);
+            let rows = widget.closed(answer, screen.room());
+            screen.asking = false;
+            screen.unpoint();
+            screen.open = None;
+            if !rows.is_empty() {
+                screen.settle(&rows);
+            }
+            if widget.takes_ctrl_c() {
+                screen.term.signals(true);
+            }
+        };
+        let (mut dirty, mut drawn) = (true, 0);
         loop {
-            let (marked, ends) = screen.marks(disk, at);
-            at = marked;
-            let bytes = match ends {
-                Ok(bytes) => bytes,
-                // Leaving gives up the whole way into the ramdisk: asked
-                // once more, unless nobody is there to answer.
-                Err(why) => {
-                    if why == Left::Gone || screen.pick(&[], "Leave without resizing?", &["Go back", &format!("Restart into {}", disk.os)]) == Some(1) {
-                        screen.left("Storage");
-                        return None;
+            {
+                let mut screen = lock(shared);
+                let room = screen.room();
+                if dirty || room != drawn {
+                    screen.block(&widget.rows(room));
+                    if let Some(at) = widget.cursor() {
+                        screen.point(at);
                     }
-                    continue;
+                    (dirty, drawn) = (false, room);
                 }
-            };
-            at.size = Chosen { bytes, ..Default::default() };
-            let above = answer_rows("Storage", &disk.change(bytes));
-            let going = disk.erased(at.removing);
-            let sure = if !going.is_empty() && !approved(&going) {
-                screen.erases(&above, &going, &[])
-            } else if bytes == disk.now && !at.removing && disk.parts.is_empty() {
-                screen.settle(&above);
-                true
-            } else {
-                let sure = screen.pick(&above, &disk.question(bytes), &["Resize", "Go back"]) == Some(0);
-                if sure {
-                    screen.settle(&above);
+            }
+            let answer = match key_within(&input, LOOK) {
+                Ok(Key::Nothing) => None,
+                Ok(key) => {
+                    dirty = true;
+                    widget.press(key)
                 }
-                sure
+                Err(Gone) => Some(widget.gone()),
             };
-            if sure {
-                shown(&format!("Storage: {}", disk.change(bytes)));
-                return Some(at);
+            if let Some(answer) = answer {
+                close(widget, Some(&answer));
+                return Some(answer);
+            }
+            match pump(widget) {
+                Pump::Idle => {}
+                Pump::Redraw => dirty = true,
+                Pump::Moot => {
+                    close(widget, None);
+                    // Nor is a key meant for it an answer to the next one.
+                    input.forget();
+                    return None;
+                }
             }
         }
     }
@@ -1147,10 +1713,21 @@ impl Ui {
         self.questions(|room| failed_rows(why, over, room), over);
     }
 
-    /// The next key at a step, waited for at most this long.
+    /// The next key at a step, waited for at most this long. The terminal
+    /// is not held meanwhile.
     pub fn key(&self, wait: Duration) -> Key {
-        self.screen().map_or(Key::Nothing, |mut screen| screen.key(wait))
+        let Some(input) = self.screen().map(|screen| screen.term.input()) else { return Key::Nothing };
+        key_within(&input, wait).unwrap_or(Key::Leave)
     }
+}
+
+/// How long a question waits for a key before it looks at what goes on
+/// beside it.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// The pump of a question nothing goes on beside.
+fn idle<W>(_: &mut W) -> Pump {
+    Pump::Idle
 }
 
 /// The live line while macOS holds the device back.
@@ -1247,6 +1824,631 @@ mod tests {
             ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, LEFT));
         }
         ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, "the split stopped").hint("your iPhone restarts into iOS"));
+    }
+
+    /// What a terminal shows after the bytes a [`Term`] wrote: its rows,
+    /// without their colours.
+    pub(crate) fn shows(bytes: &[u8]) -> Vec<String> {
+        let moves = String::from_utf8_lossy(bytes).into_owned();
+        let (mut rows, mut r, mut c): (Vec<Vec<char>>, usize, usize) = (vec![vec![]], 0, 0);
+        let mut chars = moves.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\x1b' if chars.peek() == Some(&'[') => {
+                    chars.next();
+                    let mut number = String::new();
+                    let last = loop {
+                        match chars.next() {
+                            Some(ch) if ch.is_ascii_digit() || ch == ';' || ch == '?' => number.push(ch),
+                            other => break other,
+                        }
+                    };
+                    let n = number.parse().unwrap_or(1);
+                    match last {
+                        Some('A') => r = r.saturating_sub(n),
+                        Some('B') => r += n,
+                        Some('G') => c = n - 1,
+                        Some('K') => rows[r].truncate(c),
+                        Some('J') => {
+                            rows[r].truncate(c);
+                            rows.truncate(r + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                '\r' => c = 0,
+                '\n' => (r, c) = (r + 1, 0),
+                ch => {
+                    if rows[r].len() <= c {
+                        rows[r].resize(c + 1, ' ');
+                    }
+                    rows[r][c] = ch;
+                    c += 1;
+                }
+            }
+            if rows.len() <= r {
+                rows.resize(r + 1, vec![]);
+            }
+        }
+        rows.iter().map(|row| row.iter().collect::<String>().trim_end().to_owned()).collect()
+    }
+
+    /// What was written, to read while the screen still writes.
+    #[derive(Clone, Default)]
+    pub(crate) struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Written {
+        pub(crate) fn shows(&self) -> Vec<String> {
+            shows(&self.0.lock().unwrap())
+        }
+    }
+
+    /// A person's terminal of 60 columns: what it shows, and the keys that
+    /// are given to it. Nothing turns by itself in it.
+    fn asked() -> (Ui, Written, Input) {
+        let written = Written::default();
+        let (term, input) = Term::given(Box::new(written.clone()), Some(60));
+        let screen = Screen { term, live: None, since: Instant::now(), drawn: 0, open: None, asking: false, pointed: None };
+        (Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default(), told: Default::default() }, written, input)
+    }
+
+    /// Asks with `widget` and types `keys`, each once the one before is
+    /// read; when they are used up and what they made of it is drawn, what
+    /// it asked about goes away.
+    fn types<W: Widget>(ui: &Ui, input: &Input, widget: &mut W, keys: &[&str]) -> Option<W::Answer> {
+        let (mut keys, mut drawn) = (keys.iter(), false);
+        ui.ask(widget, &mut |_| {
+            if input.read() {
+                match keys.next() {
+                    Some(key) => input.give(key.as_bytes()),
+                    None if drawn => return Pump::Moot,
+                    None => drawn = true,
+                }
+            }
+            Pump::Idle
+        })
+    }
+
+    const UP: &str = "\x1b[A";
+    const DOWN: &str = "\x1b[B";
+
+    #[test]
+    fn keys_are_read_from_their_bytes() {
+        let key = |bytes: &[u8]| {
+            let mut rest = bytes[1..].iter().copied();
+            key_of(bytes[0], &mut || rest.next())
+        };
+        for (bytes, is) in [
+            (&b"\r"[..], Key::Enter),
+            (b"\x1b", Key::Leave),
+            (b"\x03", Key::Leave),
+            (b"\x1b[A", Key::Up),
+            (b"\x1bOB", Key::Down),
+            (b"\x1b[C", Key::Right),
+            (b"\x1b[D", Key::Left),
+            (b"\x1b[1;2D", Key::ShiftLeft),
+            (b"\x1b[1;2C", Key::ShiftRight),
+            (b"\x1b[H", Key::Home),
+            (b"\x1b[4~", Key::End),
+            (b"\x1b[5~", Key::Other),
+            (b"\t", Key::Tab),
+            (b"\x7f", Key::Back),
+            (b"q", Key::Char('q')),
+            ("é".as_bytes(), Key::Char('é')),
+            ("€".as_bytes(), Key::Char('€')),
+            (b"\xc3", Key::Other),
+        ] {
+            assert_eq!(key(bytes), is, "{bytes:?}");
+        }
+        // A sequence ends with its letter: what follows is the next key.
+        let mut rest = b"[Bx".iter().copied();
+        assert_eq!((key_of(0x1b, &mut || rest.next()), rest.next()), (Key::Down, Some(b'x')));
+    }
+
+    #[test]
+    fn a_list_gives_the_row_under_its_mark() {
+        let (ui, written, input) = asked();
+        let row = |name: &str, hint: &str, off: Option<&str>| (name.to_owned(), hint.to_owned(), off.map(str::to_owned));
+        let rows = [row("Omarchy A", "the tablet desktop", None), row("Debian", "", Some("needs 16 GB")), row("Alpine", "minimal", None)];
+        let mut list = List::new("System", &rows).unwrap();
+        assert_eq!(list.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["◆  System", "│  ● Omarchy A   the tablet desktop", "│  · Debian      needs 16 GB", "│  ○ Alpine      minimal", "└"]);
+        // What can't be taken is passed over, and the ends don't wrap.
+        assert_eq!(types(&ui, &input, &mut list, &[DOWN, DOWN, "\r"]), Some(Some(2)));
+        assert_eq!(written.shows(), ["◇  System", "│  Alpine", "│", ""]);
+        // Left, and a row with a question of its own, which leaves nothing.
+        assert_eq!(types(&ui, &input, &mut List::new("System", &rows).unwrap(), &[UP, "\x1b"]), Some(None));
+        assert_eq!(written.shows()[3..], ["■  System", "│", ""]);
+        assert_eq!(types(&ui, &input, &mut List::new("Version", &rows).unwrap().asking(&[0]), &["\r"]), Some(Some(0)));
+        assert_eq!(written.shows()[5..], ["◆  Version", "│  ● Omarchy A   the tablet desktop", "│  · Debian      needs 16 GB", "│  ○ Alpine      minimal", "└", ""]);
+        assert!(List::new("System", &rows[1..2]).is_none());
+    }
+
+    #[test]
+    fn a_pick_leaves_nothing_behind() {
+        let (ui, written, input) = asked();
+        let mut pick = Pick::new(&[], "Skip this step?", &["Linux needs room of its own.".into(), "Nothing can be installed without it.".into()], &["Don't skip", "Skip"]);
+        assert_eq!(types(&ui, &input, &mut pick, &[DOWN, DOWN, "\r"]), Some(Some(1)));
+        assert_eq!(written.shows(), ["▲  Skip this step?", "│  Linux needs room of its own.", "│", "│  Nothing can be installed without it.", "│", "│  ○ Don't skip", "│  ● Skip", "└", ""]);
+        // What comes next is drawn in its place.
+        ui.answered("Storage", "Skipped");
+        assert_eq!(written.shows(), ["◇  Storage", "│  Skipped", "│", ""]);
+        for (keys, answer) in [(&["k", "\r"][..], Some(0)), (&["j", "q"], None), (&["\x1b"], None)] {
+            assert_eq!(types(&ui, &input, &mut Pick::new(&[], "Leave?", &[], &["Go back", "Leave"]), keys), Some(answer));
+        }
+    }
+
+    #[test]
+    fn the_word_is_typed_before_anything_is_erased() {
+        let (ui, written, input) = asked();
+        let things = ["omarchy-a (21 GB)".to_owned()];
+        let mut erase = Erase::new(&[], &things, &[]);
+        assert_eq!(types(&ui, &input, &mut erase, &["\r", "erasr", "\r"]), None);
+        assert_eq!(written.shows(), ["▲  This erases omarchy-a (21 GB)", "│  Type erase to continue:", "│  \"erasr\" doesn't match, try again", "└", ""]);
+        assert_eq!(types(&ui, &input, &mut erase, &["erasee", "\x7f", "\r"]), Some(true));
+        assert_eq!(written.shows(), ["◇  This erases omarchy-a (21 GB)", "│  erase", "│", ""]);
+        // The cursor stood where the word is typed, after its last letter.
+        assert!(String::from_utf8_lossy(&written.0.lock().unwrap()).contains("\x1b[3A\x1b[33G"));
+        // Esc goes back: what asked takes its place.
+        let mut erase = Erase::new(&[], &["iOS".into(), "Debian".into()], &["Everything on it is lost.".into()]);
+        assert_eq!(types(&ui, &input, &mut erase, &["\x1b"]), Some(false));
+        assert_eq!(written.shows()[3..], ["▲  This erases", "│  iOS", "│  Debian", "│", "│  Everything on it is lost.", "│", "│  Type erase to continue:", "│  Esc goes back", "└", ""]);
+    }
+
+    #[test]
+    fn the_storage_goes_back_to_its_marks_from_every_question_after_it() {
+        let (ui, written, input) = asked();
+        let disk = Storage { total: 32 * split_bar::GB, os: "iOS".into(), now: 28 * split_bar::GB, used: 14 * split_bar::GB, floor: 20 * split_bar::GB, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
+        let titles = |asks: &StorageAsk| asks.rows(60).iter().map(|row| console::strip_ansi_codes(row).into_owned()).filter(|row| row.starts_with(['◆', '◇', '▲'])).collect::<Vec<_>>();
+        // Enter asks for the word, Esc goes back, q asks whether to leave.
+        let mut asks = StorageAsk::new(&disk, None, |_| false, false);
+        assert_eq!(types(&ui, &input, &mut asks, &["\r"]), None);
+        assert_eq!(titles(&asks), ["◇  Storage", "▲  This erases omarchy-a (4 GB)"]);
+        assert_eq!(asks.cursor(), Some((3, 28)));
+        assert_eq!(types(&ui, &input, &mut asks, &["\x1b"]), None);
+        assert_eq!((titles(&asks), asks.cursor()), (vec!["◆  Storage  32 GB".to_owned()], None));
+        assert_eq!(types(&ui, &input, &mut asks, &["q"]), None);
+        assert_eq!(titles(&asks), ["◆  Leave without resizing?"]);
+        assert_eq!(types(&ui, &input, &mut asks, &["\r", "m", "q", DOWN, "\r"]), Some(None));
+        assert_eq!(written.shows().iter().rev().take(3).rev().collect::<Vec<_>>(), ["■  Storage", "│", ""]);
+        // What may go already is not asked about: the size is.
+        let mut asks = StorageAsk::new(&disk, None, |_| true, false);
+        let marked = types(&ui, &input, &mut asks, &["m", "\r", "\r"]).flatten().expect("resized");
+        assert_eq!(marked.size.bytes, disk.least(false));
+        assert_eq!(written.shows().iter().rev().take(4).rev().collect::<Vec<_>>(), ["◇  Storage", format!("│  {}", disk.change(disk.least(false))).as_str(), "│", ""]);
+        // Nothing changes: nothing is asked. And a terminal that went away
+        // leaves, without a question nobody answers.
+        let full = Storage { parts: vec![], ..disk.clone() };
+        assert!(types(&ui, &input, &mut StorageAsk::new(&full, None, |_| false, false), &["\r"]).flatten().is_some());
+        input.end();
+        assert_eq!(ui.storage(&disk, None, |_| false), None);
+    }
+
+    #[test]
+    fn a_place_asks_before_it_installs() {
+        let (ui, written, input) = asked();
+        let place = Place { total: 64, os: "iOS".into(), now: 32, name: "Fedora Remix".into(), bytes: 21 * split_bar::GB, boot_new: false, others: vec![("omarchy-a".into(), 21, true)], free: 0, resizable: true, erasable: true };
+        let ask = |keys: &[&str]| types(&ui, &input, &mut PlaceAsk::new(&place, false), keys);
+        assert_eq!(ask(&["\r", "erase", "\r"]), Some(Placed::Install));
+        assert_eq!(written.shows(), ["◇  Storage", "│  Fedora Remix 21 GB, iOS stays 32 GB", "│", "◇  This erases omarchy-a (21 GB)", "│  erase", "│", ""]);
+        assert_eq!(ask(&["\r", "\x1b", "r"]), Some(Placed::Resize));
+        assert_eq!(written.shows()[6..], ["◇  Storage", "│  Resize iOS", "│", ""]);
+        assert_eq!(ask(&["x", "e"]), Some(Placed::Erase));
+        assert_eq!(ask(&["\x1b", "\r", "\x1b", DOWN, "\r"]), Some(Placed::Leave));
+        assert_eq!(written.shows().iter().rev().take(3).rev().collect::<Vec<_>>(), ["■  Storage", "│", ""]);
+        // Nothing is erased: one of two.
+        let free = Place { others: vec![], erasable: false, ..place.clone() };
+        assert_eq!(types(&ui, &input, &mut PlaceAsk::new(&free, false), &["e", "\r", DOWN, "\r", "\r", "\r"]), Some(Placed::Install));
+        input.end();
+        assert_eq!(ui.place(&place), Placed::Leave);
+    }
+
+    #[test]
+    fn the_account_is_one_question_and_says_what_the_device_needs() {
+        use super::super::account_step::{Ends, Form, Known};
+        let (ui, written, input) = asked();
+        let mut form = Form::new(Known { user: "tablet".into(), ..Default::default() });
+        let mut keys = ["12345678\r", "12345678\r", "\r"].iter();
+        let ends = ui.ask(&mut form, &mut |form: &mut Form| {
+            if !input.read() {
+                return Pump::Idle;
+            }
+            // Said while the second row is typed: it stands in the frame's end.
+            if keys.len() == 1 {
+                let shown = written.shows();
+                assert!(shown[..2] == ["◆  Password for the tablet user", "│  Password  ••••••••"] && shown[3..] == ["└  Unplug the cable", ""], "{shown:#?}");
+            }
+            input.give(keys.next().expect("answered by now").as_bytes());
+            match form.needs((keys.len() == 1).then(|| "Unplug the cable".to_owned())) {
+                true => Pump::Redraw,
+                false => Pump::Idle,
+            }
+        });
+        assert_eq!(ends, Some(Ends::Done));
+        assert_eq!(written.shows()[..4], ["◇  Password for the tablet user", "│  Set", "│", "◇  SSH"]);
+        // Left at its first question: whether to leave is asked by the caller.
+        assert_eq!(types(&ui, &input, &mut Form::new(Known { user: "tablet".into(), ..Default::default() }), &["\x1b"]), Some(Ends::Left));
+    }
+
+    #[test]
+    fn steps_wait_for_enter_or_for_their_end() {
+        let (ui, written, input) = asked();
+        let steps = ["Hold **Home** and **Power**".to_owned(), "Let go of **Power**".to_owned()];
+        let mut asks = Steps::new("DFU mode", |room| numbered(&steps, room));
+        assert_eq!(types(&ui, &input, &mut asks, &["x", "\r"]), Some(true));
+        assert_eq!(written.shows(), ["◇  DFU mode", "│  Ready", "│", ""]);
+        // Rows that only wait, and change as the step goes on.
+        let mut asks = Steps::new("DFU mode", |room| numbered(&steps, room));
+        asks.enter = false;
+        let mut looks = 0;
+        let ends = ui.ask(&mut asks, &mut |asks: &mut Steps| {
+            looks += 1;
+            match looks {
+                1 => input.give(b"\r"),
+                2 => {
+                    assert_eq!(written.shows()[3..], ["◆  DFU mode", "│  1  Hold Home and Power", "│  2  Let go of Power", "└", ""]);
+                    asks.set(|_| vec!["Keep holding".to_owned()]);
+                    return Pump::Redraw;
+                }
+                3 => {
+                    assert_eq!(written.shows()[3..], ["◆  DFU mode", "│  Keep holding", "└", ""]);
+                    input.give(b"\x1b");
+                }
+                _ => {}
+            }
+            Pump::Idle
+        });
+        assert_eq!(ends, Some(false));
+        assert_eq!(written.shows()[3..], ["■  DFU mode", "│", ""]);
+    }
+
+    #[test]
+    fn a_moot_question_ends_and_leaves_its_title() {
+        let (ui, written, input) = asked();
+        let rows = [("Stable".to_owned(), String::new(), None), ("Edge".to_owned(), String::new(), None)];
+        assert_eq!(types(&ui, &input, &mut List::new("Version", &rows).unwrap(), &[DOWN]), None);
+        assert_eq!(written.shows(), ["■  Version", "│", ""]);
+        // One that leaves nothing behind gives way to what comes next.
+        assert_eq!(types(&ui, &input, &mut Pick::new(&[], "Leave?", &[], &["Go back", "Leave"]), &[]), None);
+        ui.answered("Device", "iPad Air 2");
+        assert_eq!(written.shows()[2..], ["◇  Device", "│  iPad Air 2", "│", ""]);
+    }
+
+    #[test]
+    fn keys_typed_for_a_question_that_went_away_are_dropped() {
+        let (ui, written, input) = asked();
+        let rows = [("Stable".to_owned(), String::new(), None), ("Edge".to_owned(), String::new(), None)];
+        // Enter is on its way when what was asked about goes away.
+        let moot = ui.ask(&mut List::new("Version", &rows).unwrap(), &mut |_| {
+            input.give(b"\r\r");
+            Pump::Moot
+        });
+        assert!(moot.is_none() && input.read());
+        // And one typed before the next question shows is no answer to it.
+        input.give(b"\r");
+        assert_eq!(types(&ui, &input, &mut List::new("System", &rows).unwrap(), &[DOWN, "\r"]), Some(Some(1)));
+        assert_eq!(written.shows()[2..], ["◇  System", "│  Edge", "│", ""]);
+    }
+
+    #[test]
+    fn what_is_said_while_a_question_is_asked_goes_above_it() {
+        let (ui, written, input) = asked();
+        let rows = [("Stable".to_owned(), String::new(), None), ("Edge".to_owned(), String::new(), None)];
+        let mut looks = 0;
+        let chosen = ui.ask(&mut List::new("Version", &rows).unwrap(), &mut |_| {
+            looks += 1;
+            match looks {
+                // As another thread says it: the terminal is free between keys.
+                1 => {
+                    ui.warn("Brave Browser is using your iPad.");
+                    ui.now("Downloading");
+                    lock(ui.screen.as_ref().unwrap()).tick();
+                }
+                2 => {
+                    assert_eq!(written.shows(), ["▲  Brave Browser is using your iPad.", "│", "◆  Version", "│  ● Stable", "│  ○ Edge", "└", ""]);
+                    input.give(b"\x1b[B\r");
+                }
+                _ => {}
+            }
+            Pump::Idle
+        });
+        assert_eq!(chosen, Some(Some(1)));
+        assert_eq!(written.shows(), ["▲  Brave Browser is using your iPad.", "│", "◇  Version", "│  Edge", "│", ""]);
+    }
+
+    /// Runs the test `name` again in a process of its own, where the colours,
+    /// the run log and stderr are its alone; true in that process.
+    fn alone(name: &str) -> bool {
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &format!("commands::prompts::tests::{name}"), "--nocapture", "--test-threads=1"]).env(ALONE, "1").output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        false
+    }
+
+    const ALONE: &str = "ORCHARD_PROMPTS_ALONE";
+
+    /// The bytes cliclack's own list and password wrote in the approved
+    /// build (0.5.8, read from its terminal row by row): what takes their
+    /// place writes the same, colours included.
+    #[test]
+    fn a_choice_and_a_password_are_drawn_as_the_library_drew_them() {
+        if !alone("a_choice_and_a_password_are_drawn_as_the_library_drew_them") {
+            return;
+        }
+        console::set_colors_enabled(true);
+        console::set_true_colors_enabled(true);
+        const BLUE: &str = "\x1b[38;2;122;162;247m";
+        const TRACK: &str = "\x1b[38;2;59;66;97m";
+        const TITLE: &str = "\x1b[38;2;230;233;250m";
+        let version = |mark: &str| format!("{mark}\x1b[0m  {TITLE}\x1b[1mVersion\x1b[0m");
+        let mut list = Select::new("Version", &[("Edge".into(), String::new()), ("Stable".into(), String::new())]).unwrap();
+        assert_eq!(list.rows(80), [
+            version(&format!("{BLUE}◆")),
+            format!("{BLUE}│\x1b[0m  {BLUE}●\x1b[0m {TITLE}Edge  \x1b[0m   \x1b[38;2;86;95;137m\x1b[0m"),
+            format!("{BLUE}│\x1b[0m  \x1b[38;2;86;95;137m○\x1b[0m \x1b[38;2;169;177;214mStable\x1b[0m   \x1b[38;2;86;95;137m\x1b[0m"),
+            format!("{BLUE}└\x1b[0m"),
+        ]);
+        assert_eq!(list.press(Key::Down), None);
+        assert_eq!(list.rows(80)[2], format!("{BLUE}│\x1b[0m  {BLUE}●\x1b[0m {TITLE}Stable\x1b[0m   \x1b[38;2;86;95;137m\x1b[0m"));
+        assert_eq!(list.closed(Some(&Some(1)), 80), [version("\x1b[38;2;158;206;106m◇"), format!("{TRACK}│\x1b[0m  \x1b[38;2;169;177;214mStable\x1b[0m"), format!("{TRACK}│\x1b[0m")]);
+        assert_eq!(list.closed(Some(&None), 80), [version("\x1b[38;2;247;118;142m■"), format!("{TRACK}│\x1b[0m")]);
+        // The recommended row loses its mark as the answer, and a hint has
+        // its column.
+        let ways = Select::new("How to enter DFU mode", &[("Through recovery (recommended)".into(), "the Mac does the first step".into()), ("Buttons only".into(), String::new())]).unwrap();
+        assert!(ways.rows(80)[1].ends_with(&format!("{TITLE}Through recovery (recommended)\x1b[0m   \x1b[38;2;86;95;137mthe Mac does the first step\x1b[0m")));
+        assert_eq!(ways.closed(Some(&Some(0)), 80)[1], format!("{TRACK}│\x1b[0m  \x1b[38;2;169;177;214mThrough recovery\x1b[0m"));
+
+        let password = |mark: &str| format!("{mark}\x1b[0m  {TITLE}\x1b[1mRoot password of iOS\x1b[0m");
+        let mut line = Line::secret("Root password of iOS", |_| Ok(()));
+        assert_eq!(line.rows(80), [password(&format!("{BLUE}◆")), format!("{BLUE}│\x1b[0m  \x1b[7m \x1b[0m"), format!("{BLUE}└\x1b[0m")]);
+        assert_eq!(line.press(Key::Enter), None);
+        const YELLOW: &str = "\x1b[38;2;224;175;104m";
+        assert_eq!(line.rows(80), [password(&format!("{YELLOW}▲")), format!("{YELLOW}│\x1b[0m  \x1b[7m \x1b[0m"), format!("{YELLOW}└  Input required\x1b[0m")]);
+        for key in [Key::Char('a'), Key::Char('b')] {
+            assert_eq!(line.press(key), None);
+        }
+        assert_eq!(line.rows(80), [password(&format!("{BLUE}◆")), format!("{BLUE}│\x1b[0m  ••\x1b[7m \x1b[0m"), format!("{BLUE}└\x1b[0m")]);
+        assert_eq!(line.press(Key::Left), None);
+        assert_eq!(line.rows(80)[1], format!("{BLUE}│\x1b[0m  •\x1b[7m•\x1b[0m"));
+        const RED: &str = "\x1b[38;2;247;118;142m";
+        assert_eq!(line.closed(Some(&None), 80), [password(&format!("{RED}■")), format!("{RED}│\x1b[0m  \x1b[2m\x1b[9m••\x1b[0m"), format!("{TRACK}│\x1b[0m")]);
+        assert_eq!(line.press(Key::Enter), Some(Some("ab".into())));
+        assert_eq!(line.closed(Some(&Some("ab".into())), 80), [password("\x1b[38;2;158;206;106m◇"), format!("{TRACK}│\x1b[0m  \x1b[2m••\x1b[0m"), format!("{TRACK}│\x1b[0m")]);
+    }
+
+    #[test]
+    fn a_choice_takes_the_keys_the_library_took() {
+        let (ui, written, input) = asked();
+        let rows = [("Edge".to_owned(), "newest".to_owned()), ("Stable".to_owned(), String::new()), ("Old".to_owned(), String::new())];
+        let ask = |keys: &[&str]| types(&ui, &input, &mut Select::new("Version", &rows).unwrap(), keys);
+        // Tab is no key of it, the ends don't wrap, and Ctrl-C leaves it.
+        assert_eq!(ask(&["\t", UP, DOWN, "j", "l", "\x1b[C", "\r"]), Some(Some(2)));
+        assert_eq!(written.shows(), ["◇  Version", "│  Old", "│", ""]);
+        assert_eq!(ask(&[DOWN, "k", "h", "\x1b[D", "\r"]), Some(Some(0)));
+        assert_eq!(ask(&["\x03"]), Some(None));
+        assert_eq!(written.shows()[6..], ["■  Version", "│", ""]);
+        assert!(Select::new("Version", &rows).unwrap().takes_ctrl_c() && Select::new("Version", &[]).is_none());
+        assert_eq!(ui.choose("Version", &[]), None);
+    }
+
+    #[test]
+    fn a_line_is_typed_and_changed_until_it_is_right() {
+        let (ui, written, input) = asked();
+        let mut line = Line::new("Apple ID", |typed| if typed.contains('@') { Ok(()) } else { Err("An Apple ID is an email address".to_owned()) });
+        assert_eq!(types(&ui, &input, &mut line, &["meexample.com", "\r"]), None);
+        assert_eq!(line.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["▲  Apple ID", "│  meexample.com", "└  An Apple ID is an email address"]);
+        // What was typed stays, and is changed where the mark stands.
+        let home_right = ["\x1b[H", "\x1b[C", "\x1b[C", "@", "x", "\x7f", "\x1b[F", "\r"];
+        assert_eq!(types(&ui, &input, &mut line, &home_right), Some(Some("me@example.com".into())));
+        assert_eq!(written.shows()[3..], ["◇  Apple ID", "│  me@example.com", "│", ""]);
+        assert_eq!(types(&ui, &input, &mut Line::new("Apple ID", |_| Ok(())), &["me", "\x1b"]), Some(None));
+        assert_eq!(written.shows()[6..], ["■  Apple ID", "│  me", "│", ""]);
+    }
+
+    /// In a process of its own (the log is the process's): a password is
+    /// hidden from the log before anything is done with it, a wrong one too.
+    #[test]
+    fn a_password_never_reaches_the_log() {
+        if !alone("a_password_never_reaches_the_log") {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("orchard-prompts-secret-{}.log", std::process::id()));
+        orchard_cache::runlog::start_at(&path, "test").expect("started");
+        let (ui, written, input) = asked();
+        let check = |typed: &str| {
+            orchard_cache::note!("unlocking with {typed}");
+            if typed.ends_with('!') { Ok(()) } else { Err("That password is wrong".to_owned()) }
+        };
+        let mut line = Line::secret("Root password of iOS", check);
+        assert_eq!(types(&ui, &input, &mut line, &["hunter2-secret", "\r"]), None);
+        assert_eq!(line.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["▲  Root password of iOS", "│  ••••••••••••••", "└  That password is wrong"]);
+        assert_eq!(types(&ui, &input, &mut line, &["!", "\r"]), Some(Some("hunter2-secret!".into())));
+        assert_eq!(written.shows()[3..], ["◇  Root password of iOS", "│  •••••••••••••••", "│", ""]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!log.contains("hunter2") && log.matches("unlocking with (hidden)").count() == 2 && log.contains("Root password of iOS: (hidden)"), "{log}");
+    }
+
+    /// In a process of its own, on a terminal of its own (a pty): lines as
+    /// the driver's threads write them to stderr, and notes for the log,
+    /// come the whole time the Ui lives and after it ended, while questions
+    /// are asked and answered. None of them is on the terminal; all of them
+    /// are in the log.
+    #[test]
+    fn no_log_line_reaches_the_terminal() {
+        const NAME: &str = "commands::prompts::tests::no_log_line_reaches_the_terminal";
+        if let Some(log) = std::env::var_os(ALONE) {
+            let ui = Ui::on(Term::new(Some(std::path::Path::new(&log))), "orchard install");
+            // Started once the Ui is there, as the driver has to be.
+            let (ui, stop, asked) = (Arc::new(ui), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let noisy = {
+                let (ui, stop, asked) = (Arc::downgrade(&ui), stop.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    let mut warned = None;
+                    for n in 0.. {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        eprintln!("[{:05.1}] [driver] effect: Fetch {n}", n as f32 / 10.);
+                        orchard_cache::note!("a note for the log {n}");
+                        // What the person has to know is said while the first
+                        // question is open: above it.
+                        if asked.load(Ordering::SeqCst) && *warned.get_or_insert(n) + 25 == n {
+                            if let Some(ui) = ui.upgrade() {
+                                ui.warn("Brave Browser is using your iPad.");
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            };
+            ui.now("Reading the list of systems");
+            std::thread::sleep(Duration::from_millis(100));
+            let row = |name: &str| (name.to_owned(), String::new());
+            asked.store(true, Ordering::SeqCst);
+            assert_eq!(ui.choose("Version", &[row("Edge"), row("Stable")]), Some(1));
+            assert_eq!(ui.choose("How to enter DFU mode", &[row("Through recovery"), row("Buttons only")]), None);
+            assert_eq!(ui.password("Root password of iOS", |_| Ok(())).as_deref(), Some("alpine"));
+            assert!(ui.erases(&["Debian (31 GB)".to_owned()]));
+            ui.end("Nothing was changed");
+            drop(Arc::try_unwrap(ui).ok().expect("the thread holds no Ui"));
+            // The driver's threads may outlive the Ui for a moment.
+            std::thread::sleep(Duration::from_millis(150));
+            stop.store(true, Ordering::SeqCst);
+            noisy.join().unwrap();
+            return;
+        }
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let log = std::env::temp_dir().join(format!("orchard-prompts-pty-{}.log", std::process::id()));
+        let (mut terminal, mut its) = (0, 0);
+        let mut size = libc::winsize { ws_row: 40, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: a new pty; both ends are owned below.
+        assert_eq!(unsafe { libc::openpty(&mut terminal, &mut its, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) }, 0);
+        let (terminal, its) = unsafe { (OwnedFd::from_raw_fd(terminal), OwnedFd::from_raw_fd(its)) };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, &log)
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .stdin(its.try_clone().unwrap())
+            .stderr(its)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Each question is answered once it is on the screen, the first one
+        // once the warning stands above it.
+        let steps: [(&str, &[u8]); 5] = [("Brave Browser is using", b"\x1b[B\r"), ("◆  How to enter DFU mode", b"\x03"), ("◆  Root password of iOS", b"alpine\r"), ("Type erase to continue", b"erase\r"), ("Nothing was changed", b"")];
+        let (mut bytes, mut step, since) = (Vec::new(), 0, Instant::now());
+        let mut status = None;
+        while status.is_none() && since.elapsed() < Duration::from_secs(20) {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd { fd: terminal.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut read = [0u8; 4096];
+            // SAFETY: poll and read on the pty this test owns.
+            let n = unsafe {
+                match libc::poll(&mut fd, 1, 20) {
+                    1.. => libc::read(terminal.as_raw_fd(), read.as_mut_ptr().cast(), read.len()),
+                    _ => 0,
+                }
+            };
+            bytes.extend_from_slice(&read[..n.max(0) as usize]);
+            if step < steps.len() && shows(&bytes).iter().any(|row| row.contains(steps[step].0)) {
+                let keys = steps[step].1;
+                // SAFETY: writes the keys to the pty.
+                assert_eq!(unsafe { libc::write(terminal.as_raw_fd(), keys.as_ptr().cast(), keys.len()) }, keys.len() as isize);
+                step += 1;
+            }
+            if n <= 0 {
+                status = child.try_wait().unwrap();
+            }
+        }
+        let _ = child.kill();
+        let written = String::from_utf8_lossy(&bytes).into_owned();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let shown = shows(&bytes);
+        assert!(status.is_some_and(|status| status.success()), "{status:?} at step {step}\n{shown:#?}\n{logged}");
+        for line in ["[driver]", "effect:", "a note for the log", "] ["] {
+            assert!(!written.contains(line), "{line} is on the terminal:\n{shown:#?}");
+        }
+        // They came the whole time, and are in the log.
+        assert!(logged.contains("effect: Fetch 0") && logged.matches("[driver]").count() > 100 && logged.contains("a note for the log 100"), "{logged}");
+        assert_eq!(shown, [
+            "┌  orchard install",
+            "│",
+            "▲  Brave Browser is using your iPad.",
+            "│",
+            "◇  Version",
+            "│  Stable",
+            "│",
+            "■  How to enter DFU mode",
+            "│",
+            "◇  Root password of iOS",
+            "│  ••••••",
+            "│",
+            "◇  This erases Debian (31 GB)",
+            "│  erase",
+            "│",
+            "└  Nothing was changed",
+            "",
+        ]);
+    }
+
+    /// A screen that writes into what is returned with it, 60 columns wide.
+    fn screen() -> (Screen, Written) {
+        let written = Written::default();
+        (Screen { term: Term::wide(Box::new(written.clone()), Some(60)), live: None, since: Instant::now(), drawn: 0, open: None, asking: false, pointed: None }, written)
+    }
+
+    #[test]
+    fn a_warning_goes_above_an_open_step_and_the_step_stays() {
+        let (mut screen, written) = screen();
+        screen.settle(&answer_rows("Device", "iPad Air"));
+        let step = open("◆", BLUE, "DFU mode", ["  1  Hold Home and Power".to_owned()]);
+        screen.block(&step);
+        screen.warn("Brave Browser is using your iPad.");
+        assert_eq!(written.shows(), ["◇  Device", "│  iPad Air", "│", "▲  Brave Browser is using your iPad.", "│", "◆  DFU mode", "│  1  Hold Home and Power", "└", ""]);
+        // The step is still the block: its next state is drawn over it, not
+        // over the warning.
+        screen.block(&open("◆", BLUE, "DFU mode", ["  2  Let go of Power".to_owned()]));
+        screen.tell("It takes a moment.");
+        assert_eq!(written.shows()[3..], ["▲  Brave Browser is using your iPad.", "│", "│  It takes a moment.", "│", "◆  DFU mode", "│  2  Let go of Power", "└", ""]);
+        screen.answered("DFU mode", "Ready");
+        assert_eq!(written.shows()[7..], ["◇  DFU mode", "│  Ready", "│", ""]);
+    }
+
+    #[test]
+    fn a_warning_over_the_account_form_leaves_the_form_drawn() {
+        let (mut screen, written) = screen();
+        let form = super::super::account_step::Form::new(super::super::account_step::Known { user: "tablet".into(), ..Default::default() });
+        screen.block(&form.rows(60, None));
+        let before = written.shows();
+        screen.warn("If your Mac asks to connect your iPad, click **Allow** each time.");
+        screen.warn("Unplug the cable at your iPad and plug it back in.");
+        let after = written.shows();
+        assert_eq!(before, ["◆  Password for the tablet user", "│  Password", "└", ""]);
+        assert!(after.ends_with(&before) && after.len() == before.len() + 5 && after[0].starts_with("▲  If your Mac asks"), "{after:#?}");
+    }
+
+    #[test]
+    fn a_warning_goes_above_the_live_line_which_turns_on() {
+        let (mut screen, written) = screen();
+        screen.live = Some(Live::Turning("Downloading".into(), String::new()));
+        screen.tick();
+        screen.warn("Brave Browser is using your iPad.");
+        let shown = written.shows();
+        assert!(shown[0] == "▲  Brave Browser is using your iPad." && shown[2].ends_with("  Downloading") && shown.len() == 4, "{shown:#?}");
     }
 
     #[test]
