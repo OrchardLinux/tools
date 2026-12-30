@@ -389,6 +389,7 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         cache: options.cache.clone(),
         app_options: flow_options,
         held_elsewhere: Vec::new(),
+        given_up: crate::silent::GivenUp::default(),
         approval: None,
         split_approval: None,
         orchard_pinned: options.orchard_pinned,
@@ -577,6 +578,9 @@ struct Driver<O: Observer> {
     /// The ports other work holds, as last looked: nothing there is
     /// reconnected.
     held_elsewhere: Vec<String>,
+    /// Since when usbmuxd is without each silent device, and where a
+    /// reconnect was tried (`silent::GivenUp`).
+    given_up: crate::silent::GivenUp,
     /// What the install worker was last handed (`Flow::approval`).
     approval: Option<orchard_flow::agreed::Approval>,
     /// What the companion's worker was last handed (`Flow::split_approval`).
@@ -851,6 +855,7 @@ impl<O: Observer> Driver<O> {
                 // on the cable. Looked at again first: only while it is
                 // still there in iOS, unlisted, and nobody else's.
                 Effect::Reconnect { port } => {
+                    self.given_up.tried(&port);
                     let (events, held) = (self.events.clone(), self.held_elsewhere.contains(&port));
                     std::thread::spawn(move || {
                         use crate::silent::{self, Usb};
@@ -1166,7 +1171,6 @@ impl<O: Observer> Driver<O> {
         // The silent device the flow was last told of, and since when
         // usbmuxd has been without it.
         let mut silent_told: Option<orchard_flow::SilentAt> = None;
-        let mut given_up = crate::silent::GivenUp::default();
         // Since when each device in normal mode has been plugged in, and
         // which of them failed to answer: a device that was just plugged in
         // fails the first questions while usbmuxd and iPadOS set up, which
@@ -1394,8 +1398,7 @@ impl<O: Observer> Driver<O> {
                             let quiet = devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && !d.approval_pending && !elsewhere.contains(&d.location)).find(|d| {
                                 d.identity.udid.as_ref().is_some_and(|u| plugged.contains(u) && !watcher.knows(u) && failed.contains(u) && !self.in_ramdisk(u))
                             });
-                            let now = quiet.map(|d| orchard_flow::SilentAt { port: d.location.clone(), product: d.product.clone(), dropped: given_up.on(&crate::silent::Host, d, Instant::now()) });
-                            given_up.keep(&now.iter().map(|at| at.port.as_str()).collect::<Vec<_>>());
+                            let now = self.given_up.seen(&crate::silent::Host, quiet, Instant::now());
                             self.held_elsewhere = elsewhere;
                             if now != silent_told {
                                 silent_told = now.clone();

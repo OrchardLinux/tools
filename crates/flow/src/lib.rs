@@ -1704,6 +1704,10 @@ pub struct Flow {
     /// ([`Event::StartNote`]); it goes with the start's log.
     pub start_note: Option<String>,
     /// macOS holds a device back until Allow is clicked ([`Event::HeldBack`]).
+    /// The ports whose silent device was reconnected by software since
+    /// usbmuxd last had it: not again before it is listed once more,
+    /// whatever was seen of the port in between ([`Event::Silent`]).
+    pub reconnect_tried: Vec<String>,
     pub held_back: bool,
     /// It has been held back for [`HELD_REPLUG`]: macOS asks again once
     /// the cable is put in again, and the program says so. Over with the
@@ -2623,7 +2627,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, held_long: false, held_over: false, linux_stayed: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -4343,12 +4347,28 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
         Event::Silent(at) => {
             let asks = flow.options.reconnects && flow.lock_refused.is_none() && matches!(flow.state, State::Connect | State::Several { .. });
             let Some(at) = at.filter(|_| asks) else {
-                flow.silent = None;
+                // Nothing silent in this look. While its reconnect runs
+                // that is the reconnect itself (the hub takes the port off
+                // USB for a moment): the entry stays until that ends.
+                if !(asks && flow.silent.as_ref().is_some_and(|known| known.what == Silent::Reconnecting)) {
+                    flow.silent = None;
+                }
                 return Ok((flow, Vec::new()));
             };
             let mut out = Vec::new();
             let before = flow.silent.take().filter(|known| known.port == at.port);
-            let (was, tried) = before.map_or((Silent::Unlock, false), |known| (known.what, known.tried));
+            let was = before.map_or(Silent::Unlock, |known| known.what);
+            // usbmuxd has it (again): what was tried at this port is over.
+            // (Not while the reconnect runs: its end says how it is.)
+            if !at.dropped && was != Silent::Reconnecting {
+                flow.reconnect_tried.retain(|port| *port != at.port);
+            }
+            // Tried at this port since usbmuxd last had its device: also
+            // where the entry was lost sight of in between.
+            let tried = flow.reconnect_tried.contains(&at.port);
+            if at.dropped && was != Silent::Reconnecting && !tried {
+                flow.reconnect_tried.push(at.port.clone());
+            }
             let (what, tried) = match (at.dropped, was, tried) {
                 // Under way: its end says what comes next.
                 (_, Silent::Reconnecting, _) => (Silent::Reconnecting, true),
@@ -4366,6 +4386,9 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
             Ok((flow, out))
         }
         Event::ReconnectEnded { port, back } => {
+            if back {
+                flow.reconnect_tried.retain(|tried| *tried != port);
+            }
             if let Some(known) = flow.silent.as_mut().filter(|known| known.port == port && known.what == Silent::Reconnecting) {
                 // Back: unlocked, it answers. Not back: only the plug does it.
                 (known.what, known.tried) = if back { (Silent::Unlock, false) } else { (Silent::Replug, true) };

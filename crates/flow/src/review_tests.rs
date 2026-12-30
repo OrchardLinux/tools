@@ -858,3 +858,71 @@ fn every_state_leads_on_after_every_usb_event() {
     // Every kind of way occurs: the test looks at what it says it does.
     assert_eq!(counted.len(), 5, "{counted:?}");
 }
+
+// ---- The recheck's points ----
+
+fn silent_at(dropped: bool) -> Event {
+    Event::Silent(Some(SilentAt { port: "0x1130000".into(), product: Some("iPhone".into()), dropped }))
+}
+
+/// The terminal's install, started, with no device yet.
+fn started() -> Flow {
+    let mut flow = Flow { options: terminal(), ..Flow::new() };
+    flow.system_chosen = true;
+    flow.release = Some(ReleaseInfo { name: "Omarchy A".into(), ..Default::default() });
+    step(App::Installer, flow, Event::Started).0
+}
+
+fn reconnects(effects: &[Effect]) -> usize {
+    effects.iter().filter(|e| matches!(e, Effect::Reconnect { .. })).count()
+}
+
+/// Recheck 1. A reconnect that doesn't help is done once. The hub takes
+/// the port off USB for it and the runtime sees nothing silent for a
+/// look: the entry stays while the reconnect runs, its end is heard, and
+/// nothing is tried again while usbmuxd stays without the device.
+#[test]
+fn a_reconnect_that_doesnt_help_is_not_done_again() {
+    let app = App::Installer;
+    let ended = |back| Event::ReconnectEnded { port: "0x1130000".into(), back };
+    let (flow, effects) = run(app, started(), vec![silent_at(false), silent_at(true)]);
+    assert_eq!(reconnects(&effects), 1);
+    let (flow, effects) = run(app, flow, vec![Event::Silent(None)]);
+    assert!(effects.is_empty());
+    assert_eq!(flow.silent.as_ref().map(|s| s.what), Some(Silent::Reconnecting), "the port is off for the reconnect");
+    let (mut flow, _) = step(app, flow, ended(false));
+    assert_eq!(flow.silent.as_ref().map(|s| (s.what, s.tried)), Some((Silent::Replug, true)));
+    // Given up on, look after look; lost sight of in between; given up on again.
+    let mut again = 0;
+    for _ in 0..5 {
+        let (next, effects) = run(app, flow, vec![silent_at(true), Event::Silent(None), silent_at(true)]);
+        again += reconnects(&effects);
+        assert!(next.silent.as_ref().is_some_and(|s| s.what != Silent::Reconnecting && s.tried), "{:?}", next.silent);
+        flow = next;
+    }
+    assert_eq!(again, 0);
+    assert_eq!(flow.reconnect_tried, ["0x1130000"]);
+    // Another port's device is its own matter.
+    let (other, effects) = step(app, flow.clone(), Event::Silent(Some(SilentAt { port: "0x2".into(), product: None, dropped: true })));
+    assert_eq!((reconnects(&effects), other.reconnect_tried.len()), (1, 2));
+    // usbmuxd lists it again (it was replugged): the next time it gives
+    // up is tried once more.
+    let (flow, effects) = run(app, flow, vec![silent_at(false), silent_at(true)]);
+    assert_eq!(reconnects(&effects), 1);
+    // And one that came back is tried anew when given up on later.
+    let (flow, effects) = run(app, flow, vec![ended(true), silent_at(true)]);
+    assert_eq!(reconnects(&effects), 1);
+    assert_eq!(flow.silent.as_ref().map(|s| s.what), Some(Silent::Reconnecting));
+}
+
+/// Recheck 1. Lost sight of outside a reconnect, the entry goes as
+/// before; and once the flow works on a device, also during one.
+#[test]
+fn a_silent_device_out_of_sight_is_kept_only_while_it_is_reconnected() {
+    let app = App::Installer;
+    let (unlock, _) = run(app, started(), vec![silent_at(false), Event::Silent(None)]);
+    assert_eq!(unlock.silent, None);
+    let (flow, _) = run(app, started(), vec![silent_at(false), silent_at(true)]);
+    let (found, _) = run(app, flow, vec![seen(ipad6(), UsbMode::Normal), Event::Silent(None)]);
+    assert_eq!(found.silent, None, "a device answered: the flow is on it");
+}

@@ -65,24 +65,49 @@ pub fn unlisted(usb: &dyn Usb, device: &Device) -> bool {
     device.identity.udid.as_deref().is_some_and(|udid| usb.listed(udid) == Some(false))
 }
 
-/// Since when each port's device has been unlisted.
+/// Since when each port's device has been unlisted, and at which ports
+/// a reconnect was tried since usbmuxd last had the device.
 #[derive(Default)]
-pub struct GivenUp(BTreeMap<String, Instant>);
+pub struct GivenUp {
+    since: BTreeMap<String, Instant>,
+    tried: std::collections::BTreeSet<String>,
+}
 
 impl GivenUp {
     /// Whether usbmuxd gave up on `device`: unlisted now, and for
-    /// [`GIVEN_UP_AFTER`] already.
+    /// [`GIVEN_UP_AFTER`] already. At a port where a reconnect was tried
+    /// it stays given up on until usbmuxd lists it again: coming back on
+    /// USB after the hub switched its port is no new plugging in, and
+    /// gets no new time to be listed (nor a second reconnect).
     pub fn on(&mut self, usb: &dyn Usb, device: &Device, now: Instant) -> bool {
+        if device.identity.udid.as_deref().is_some_and(|udid| usb.listed(udid) == Some(true)) {
+            self.tried.remove(&device.location);
+        }
         if !unlisted(usb, device) {
-            self.0.remove(&device.location);
+            self.since.remove(&device.location);
             return false;
         }
-        now.duration_since(*self.0.entry(device.location.clone()).or_insert(now)) >= GIVEN_UP_AFTER
+        let since = *self.since.entry(device.location.clone()).or_insert(now);
+        self.tried.contains(&device.location) || now.duration_since(since) >= GIVEN_UP_AFTER
     }
 
-    /// Forgets the ports nothing silent is at any more.
+    /// A reconnect goes out at `port`.
+    pub fn tried(&mut self, port: &str) {
+        self.tried.insert(port.to_owned());
+    }
+
+    /// Forgets since when the ports nothing silent is at any more were
+    /// unlisted. What was tried there is kept.
     pub fn keep(&mut self, ports: &[&str]) {
-        self.0.retain(|port, _| ports.contains(&port.as_str()));
+        self.since.retain(|port, _| ports.contains(&port.as_str()));
+    }
+
+    /// What the flow hears of the silent device of this look
+    /// (`Event::Silent`): where it is, and whether usbmuxd gave up on it.
+    pub fn seen(&mut self, usb: &dyn Usb, quiet: Option<&Device>, now: Instant) -> Option<orchard_flow::SilentAt> {
+        let at = quiet.map(|d| orchard_flow::SilentAt { port: d.location.clone(), product: d.product.clone(), dropped: self.on(usb, d, now) });
+        self.keep(&at.iter().map(|at| at.port.as_str()).collect::<Vec<_>>());
+        at
     }
 }
 
@@ -241,5 +266,75 @@ mod tests {
         assert!(!given_up.on(&usb, &ios("0x22"), start + Duration::from_secs(6)));
         given_up.keep(&["0x22"]);
         assert!(!given_up.on(&usb, &ios("0x11"), start + Duration::from_secs(7)));
+    }
+
+    /// Recheck 1, the driver's half with the flow: a reconnect that
+    /// doesn't help goes out once. The port is off for a look, the device
+    /// is back on USB and still unlisted: given up on at once, not "just
+    /// plugged in", and nothing more is done until usbmuxd has it again.
+    #[test]
+    fn a_reconnect_that_doesnt_help_goes_out_once() {
+        use orchard_flow::{step, App, Effect, Event, Flow, Options};
+        let unlisted_usb = Scripted::new(Ok(true), None);
+        let listed = Scripted::new(Ok(true), Some(0));
+        let mut given_up = GivenUp::default();
+        let mut flow = step(App::Installer, Flow { options: Options { reconnects: true, ..Options::default() }, ..Flow::new() }, Event::Started).0;
+        let start = Instant::now();
+        let mut reconnects = Vec::new();
+        let mut told = None;
+        // One look of the driver's every half second.
+        let mut look = |half_seconds: u64, usb: &Scripted, there: bool, ended: Option<bool>, flow: Flow, given_up: &mut GivenUp| {
+            let device = ios("0x11");
+            let now = given_up.seen(usb, there.then_some(&device), start + Duration::from_millis(500 * half_seconds));
+            let mut flow = flow;
+            if now != told {
+                told = now.clone();
+                let (next, effects) = step(App::Installer, flow, Event::Silent(now));
+                flow = next;
+                for effect in effects {
+                    if let Effect::Reconnect { port } = effect {
+                        given_up.tried(&port);
+                        reconnects.push(half_seconds);
+                    }
+                }
+            }
+            if let Some(back) = ended {
+                flow = step(App::Installer, flow, Event::ReconnectEnded { port: "0x11".into(), back }).0;
+            }
+            flow
+        };
+        // Unlisted for two seconds: given up on, reconnected.
+        for at in 0..=4 {
+            flow = look(at, &unlisted_usb, true, None, flow, &mut given_up);
+        }
+        // The hub has the port off for three looks, then it is back,
+        // unlisted; the reconnect ends 20 s later without it in usbmuxd.
+        for at in 5..=7 {
+            flow = look(at, &unlisted_usb, false, None, flow, &mut given_up);
+        }
+        for at in 8..=45 {
+            flow = look(at, &unlisted_usb, true, (at == 45).then_some(false), flow, &mut given_up);
+        }
+        assert_eq!(flow.silent.as_ref().map(|s| s.what), Some(orchard_flow::Silent::Replug));
+        // A minute more of it, out of sight now and then.
+        for at in 46..=170 {
+            flow = look(at, &unlisted_usb, at % 20 != 0, None, flow, &mut given_up);
+        }
+        drop(look);
+        assert_eq!(reconnects, [4], "once, when it was given up on");
+        // Replugged and listed, then given up on again minutes later: anew.
+        let mut look = |half_seconds: u64, usb: &Scripted, flow: Flow, given_up: &mut GivenUp| {
+            let device = ios("0x11");
+            let now = given_up.seen(usb, Some(&device), start + Duration::from_millis(500 * half_seconds));
+            let (flow, effects) = step(App::Installer, flow, Event::Silent(now));
+            effects.iter().filter(|e| matches!(e, Effect::Reconnect { .. })).for_each(|_| given_up.tried("0x11"));
+            (flow, effects.iter().any(|e| matches!(e, Effect::Reconnect { .. })))
+        };
+        let (flow, again) = look(171, &listed, flow, &mut given_up);
+        assert!(!again && flow.silent.as_ref().is_some_and(|s| s.what == orchard_flow::Silent::Unlock));
+        let (flow, again) = look(172, &unlisted_usb, flow, &mut given_up);
+        assert!(!again, "two seconds to be listed, as for one just plugged in");
+        let (_, again) = look(176, &unlisted_usb, flow, &mut given_up);
+        assert!(again);
     }
 }
