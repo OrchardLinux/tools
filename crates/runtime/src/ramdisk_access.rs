@@ -335,14 +335,23 @@ fn token_file(cache: &Path, ecid: &str) -> std::path::PathBuf {
 
 /// Keeps `token` for the device (readable by this user only).
 pub fn save_token(cache: &Path, ecid: &str, token: &str) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let file = token_file(cache, ecid);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    write_token(&file, token)
+}
+
+/// `token` in `file`, readable by this user only, also where the file was
+/// there before with wider rights.
+pub fn write_token(file: &Path, token: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut open = std::fs::OpenOptions::new();
-    std::io::Write::write_all(&mut open.write(true).create(true).truncate(true).mode(0o600).open(&file)?, token.as_bytes())?;
+    let mut out = open.write(true).create(true).truncate(true).mode(0o600).open(file)?;
+    out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    std::io::Write::write_all(&mut out, token.as_bytes())?;
     Ok(())
 }
 
@@ -445,6 +454,24 @@ mod tests {
         std::fs::write(super::token_file(&cache, "a45d0"), "not a token").unwrap();
         assert_eq!(super::saved_token(&cache, "a45d0"), None);
         std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    /// The token `orchard ramdisk-shell` reads is this user's alone, also
+    /// where the file was there before with wider rights; a run that names
+    /// no file for it has none, and waits 300 s for its ramdisk as before.
+    #[test]
+    fn a_boots_token_for_the_shell_is_written_for_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("orchard-shell-token-{}", std::process::id()));
+        std::fs::write(&file, "an older boot's token, longer than the new one").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::write_token(&file, "0123abcd").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "0123abcd");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(&file).unwrap();
+        let options = crate::driver::Options::new(orchard_flow::App::Installer);
+        assert_eq!((options.ramdisk_start, options.ramdisk_token), (crate::driver::RAMDISK_START, None));
+        assert_eq!(crate::driver::RAMDISK_START, std::time::Duration::from_secs(300));
     }
 
     #[test]

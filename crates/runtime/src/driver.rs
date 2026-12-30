@@ -79,7 +79,18 @@ pub struct Options {
     /// The ramdisk access route's programs from a folder, in place of the
     /// companion's (`--ramdisk-files`, crate::ramdisk_access).
     pub ramdisk_files: Option<PathBuf>,
+    /// How long the ramdisk route's ramdisk may take to answer on USB
+    /// after it was sent (`orchard resize --timeout`); [`RAMDISK_START`]
+    /// where none is given.
+    pub ramdisk_start: Duration,
+    /// A file that gets the token of the ramdisk this run starts, readable
+    /// by this user only: `orchard ramdisk-shell` finds the boot's token
+    /// there (`orchard resize --ramdisk`). None: kept per device alone.
+    pub ramdisk_token: Option<PathBuf>,
 }
+
+/// How long the ramdisk route's ramdisk may take to answer on USB.
+pub const RAMDISK_START: Duration = Duration::from_secs(300);
 
 impl Options {
     pub fn new(app: App) -> Options {
@@ -98,6 +109,8 @@ impl Options {
             pongo: std::env::var_os("ORCHARD_PONGO").map(PathBuf::from),
             // `install --ramdisk-files`.
             ramdisk_files: std::env::var_os("ORCHARD_RAMDISK_FILES").map(PathBuf::from),
+            ramdisk_start: RAMDISK_START,
+            ramdisk_token: None,
             boot: None,
             m1n1: None,
             platform: None,
@@ -370,6 +383,8 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         told: Default::default(),
         ramdisks: Default::default(),
         ramdisk_files: options.ramdisk_files.clone(),
+        ramdisk_start: options.ramdisk_start,
+        ramdisk_token: options.ramdisk_token.clone(),
         linux_at: Default::default(),
         cache: options.cache.clone(),
         app_options: flow_options,
@@ -549,6 +564,8 @@ struct Driver<O: Observer> {
     /// is not the one iOS has).
     ramdisks: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
     ramdisk_files: Option<PathBuf>,
+    ramdisk_start: Duration,
+    ramdisk_token: Option<PathBuf>,
     /// The USB location of each device seen running Orchard Linux, to reach
     /// it there.
     linux_at: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
@@ -939,6 +956,7 @@ impl<O: Observer> Driver<O> {
                     // for the device, with our program answering in it.
                     if matches!(effect, Effect::BootIpadosWithOverlay(_)) && next.helper() == Some(orchard_flow::Helper::Ramdisk) {
                         let (executor, events, jobs, files) = (self.executor.clone(), self.events.clone(), self.companion_jobs.clone(), self.ramdisk_files.clone());
+                        let (most, token_file) = (self.ramdisk_start, self.ramdisk_token.clone());
                         let device = next.state.device().cloned();
                         std::thread::spawn(move || {
                             let Some(device) = device else { return };
@@ -946,9 +964,15 @@ impl<O: Observer> Driver<O> {
                             // Its files may still be on their way, fetched
                             // ahead: waited for, not downloaded twice.
                             executor.ramdisk_settled();
-                            let started = crate::ramdisk_access::start(&executor, &device, files.as_deref(), Duration::from_secs(300), &say);
+                            let started = crate::ramdisk_access::start(&executor, &device, files.as_deref(), most, &say);
                             match started {
                                 Ok(ramdisk) => {
+                                    // `orchard ramdisk-shell` finds this boot's token there.
+                                    if let Some(file) = &token_file {
+                                        if let Err(e) = crate::ramdisk_access::write_token(file, &ramdisk.token) {
+                                            orchard_cache::note!("{} ramdisk: its token was not written to {}: {e}", crate::install::stamp(), file.display());
+                                        }
+                                    }
                                     // What the start has to say (another iOS
                                     // than the installed one) is the flow's.
                                     if let Some(note) = ramdisk.hint.clone() {
