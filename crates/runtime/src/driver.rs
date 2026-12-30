@@ -771,6 +771,22 @@ impl<O: Observer> Driver<O> {
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
+                // The storage of a running Linux of ours, as it lists it:
+                // read only, over the sign-in its restart uses. One that
+                // can't be read is said as such, and nothing is known of it.
+                Effect::ReadStorage(id) => {
+                    let (cache, location, events) = (self.cache.clone(), self.linux_at.get(&id).cloned(), self.events.clone());
+                    std::thread::spawn(move || {
+                        let read = match location {
+                            Some(location) => crate::storage_now::of_linux(&cache, &orchard_device::select::Selector { location: Some(location), ..Default::default() }),
+                            None => Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, "where the device is on USB is not known")),
+                        };
+                        if let Err(e) = &read {
+                            orchard_cache::note!("{} the storage as it runs: {e}", crate::install::stamp());
+                        }
+                        let _ = events.send(Event::StorageRead(read.ok()));
+                    });
+                }
                 // The owner answered for the A11's passcode history: the
                 // ramdisk route may start on it (it refuses the chip else).
                 Effect::ConfirmA11 => crate::ramdisk_access::confirm_a11(),

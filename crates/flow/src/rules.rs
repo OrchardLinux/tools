@@ -474,7 +474,17 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
     if restart {
         return waiting(Next::RestartNormally);
     }
+    // The storage is settled before the device leaves its system: its own
+    // system can go for the new one where the board starts without it.
+    let settles = app == App::Installer && options.settles_storage && !options.stop_in_dfu;
+    let erase = settles && !options.only_room && whole_ipad(device) && !device.whole_device;
     match mode {
+        // A running Linux of ours, for a program that settles the storage
+        // there and restarts it: make room (Continue), install on the
+        // storage as it lists it (Skip), or erase the device's own system.
+        UsbMode::Installed if settles && options.restart_linux => {
+            FoundView { can_continue: helper(options, device).is_some(), can_skip: !options.only_room, can_erase: erase, options: Some(OptionsFor::Helper), ..waiting(Next::LinuxSteps) }
+        }
         // `orchard dfu enter` restarts a RAM payload or an installed system
         // into recovery mode, with the button steps where that fails; so
         // does a launch of another entry (`orchard launch --entry`).
@@ -488,18 +498,20 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         // Waiting in m1n1's proxy: the install goes on from there, as from
         // pwned DFU mode (Options::from_proxy). A 64-bit board's only: the
         // 32-bit m1n1 starts Linux only from what is packed behind it.
-        UsbMode::M1n1 if app == App::Installer && options.from_proxy && !device.arm => FoundView { can_make_room: true, board_notice: false, ..acting(Next::Install, OptionsFor::Start) },
+        UsbMode::M1n1 if app == App::Installer && options.from_proxy && !device.arm => FoundView { can_make_room: true, can_erase: erase, board_notice: false, ..acting(Next::Install, OptionsFor::Start) },
         UsbMode::Pongo | UsbMode::M1n1 => waiting(Next::RestartNormally),
         // Nothing of ours starts from plain DFU mode here.
         UsbMode::Dfu if needs_pwned => waiting(Next::RestartNormally),
         UsbMode::PwnedDfu if app == App::Launcher => acting(Next::StartSystem, OptionsFor::Start),
-        UsbMode::PwnedDfu => FoundView { can_make_room: true, ..acting(Next::Install, OptionsFor::Start) },
+        UsbMode::PwnedDfu => FoundView { can_make_room: true, can_erase: erase, ..acting(Next::Install, OptionsFor::Start) },
         _ if app == App::Launcher => acting(Next::StartSystem, OptionsFor::Start),
         // Its own iOS takes it into kDFU, and the install follows; making
         // room first is for a helper that works on it.
         UsbMode::Normal if kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => acting(Next::Install, OptionsFor::Start),
         mode => {
-            let Some(helper) = helper(options, device) else { return waiting(Next::VersionUnsupported) };
+            // Nothing makes room on it: it can still be installed on as it
+            // is, or with its own system erased, where the program asks.
+            let Some(helper) = helper(options, device) else { return FoundView { can_skip: settles && !options.only_room, can_erase: erase, ..waiting(Next::VersionUnsupported) } };
             if passcode_blocks_palera1n(options, device) {
                 return FoundView {
                     options: Some(OptionsFor::Helper),
@@ -513,7 +525,7 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
                 _ => Next::RoomFromDfu,
             };
             // Skipping leads into the install: not where the run only makes room.
-            FoundView { version_question: !exact && matches!(mode, UsbMode::Dfu | UsbMode::Recovery), can_skip: !options.only_room, ..acting(next, OptionsFor::Helper) }
+            FoundView { version_question: !exact && matches!(mode, UsbMode::Dfu | UsbMode::Recovery), can_skip: !options.only_room, can_erase: erase, ..acting(next, OptionsFor::Helper) }
         }
     }
 }

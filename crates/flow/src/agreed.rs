@@ -51,22 +51,99 @@ impl Agreed {
     /// The place `layout` shows for the system, to agree on; None where it
     /// names none.
     pub fn place(layout: &Layout) -> Option<Agreed> {
-        let _ = layout;
-        None
+        let goes = layout.goes?;
+        let erased = layout.erased().iter().map(|p| (p.name.clone(), p.gb)).collect();
+        Some(Agreed::As(Place { erased, ipados_gb: layout.ipados_gb, bytes: goes.bytes }))
     }
 
     /// Erasing the device's own system, as named from `layout` (the
     /// storage read while a Linux of ours runs), or without one.
     pub fn whole(layout: Option<&Layout>) -> Agreed {
-        let _ = layout;
-        Agreed::Whole(Whole { ipados_gb: None, outside: Vec::new() })
+        Agreed::Whole(Whole {
+            ipados_gb: layout.map(|l| l.ipados_gb),
+            outside: layout.map(|l| l.outside.iter().map(|p| (p.name.clone(), p.gb)).collect()).unwrap_or_default(),
+        })
     }
 
     /// Whether `layout`, as the install system read it, is what was agreed
     /// on: the same things erased, each within a GB of its size, and
     /// nothing nobody named.
     pub fn holds(&self, layout: &Layout) -> bool {
-        let _ = layout;
-        false
+        match self {
+            Agreed::Beside => layout.erased().is_empty(),
+            Agreed::As(then) => match Agreed::place(layout) {
+                Some(Agreed::As(now)) => same(&then.erased, &now.erased) && then.ipados_gb.abs_diff(now.ipados_gb) <= 1 && then.bytes.abs_diff(now.bytes) <= 1_000_000_000,
+                _ => false,
+            },
+            // The device's own system is still there to be the one named,
+            // and after it exactly what was named: a partition nobody
+            // named is nobody's to erase.
+            Agreed::Whole(named) => {
+                let outside: Vec<(String, u32)> = layout.outside.iter().map(|p| (p.name.clone(), p.gb)).collect();
+                layout.total_gb > 0 && layout.ipados_gb > 0 && named.ipados_gb.is_none_or(|gb| gb.abs_diff(layout.ipados_gb) <= 1) && same(&named.outside, &outside)
+            }
+        }
+    }
+}
+
+/// Whether `now` is what was named: the same things in the same order,
+/// each within a GB of its size.
+fn same(named: &[(String, u32)], now: &[(String, u32)]) -> bool {
+    named.len() == now.len() && named.iter().zip(now).all(|(a, b)| a.0 == b.0 && a.1.abs_diff(b.1) <= 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Goes, Partition};
+
+    fn part(name: &str, gb: u32) -> Partition {
+        Partition { name: name.into(), filesystem: "ext4".into(), gb }
+    }
+
+    fn layout(ipados_gb: u32, outside: Vec<Partition>, goes: Option<Goes>) -> Layout {
+        Layout { total_gb: 128, ipados_gb, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside, outside_bytes: 0, goes, stays: vec![] }
+    }
+
+    /// The storage read before is the one the install system reads: within a
+    /// GB, since the two read it differently.
+    #[test]
+    fn what_was_agreed_holds_for_the_same_storage_only() {
+        let goes = |bytes, replaces| Some(Goes { bytes, replaces, boot: Some(0) });
+        let then = layout(96, vec![part("BOOT", 1), part("Debian", 31)], goes(31_000_000_000, Some(1)));
+        let agreed = Agreed::place(&then).unwrap();
+        assert!(agreed.holds(&then));
+        assert!(agreed.holds(&layout(97, vec![part("BOOT", 1), part("Debian", 30)], goes(30_400_000_000, Some(1)))));
+        assert!(!agreed.holds(&layout(64, vec![part("BOOT", 1), part("Debian", 63)], goes(63_000_000_000, Some(1)))));
+        assert!(!agreed.holds(&layout(96, vec![part("BOOT", 1), part("Fedora", 31)], goes(31_000_000_000, Some(1)))));
+        // The same partition, but the system would get another share of it.
+        assert!(!agreed.holds(&layout(96, vec![part("BOOT", 1), part("Debian", 31)], goes(20_000_000_000, Some(1)))));
+        // Nothing says where it goes: everything after iOS would go.
+        assert!(!agreed.holds(&layout(96, vec![part("BOOT", 1), part("Debian", 31)], None)));
+        assert!(Agreed::place(&layout(128, vec![], None)).is_none());
+        // Beside: only where nothing is erased.
+        assert!(!Agreed::Beside.holds(&then));
+        assert!(Agreed::Beside.holds(&layout(96, vec![part("BOOT", 1), part("Debian", 31)], goes(31_000_000_000, None))));
+        assert!(Agreed::Beside.holds(&layout(96, vec![], None)));
+    }
+
+    #[test]
+    fn erasing_the_own_system_holds_for_what_was_named_and_nothing_more() {
+        // Named without a reading: the own system alone.
+        let unread = Agreed::whole(None);
+        assert!(unread.holds(&layout(128, vec![], None)));
+        assert!(unread.holds(&layout(64, vec![], None)), "whatever its size: none was named");
+        assert!(!unread.holds(&layout(96, vec![part("Debian", 32)], None)), "a partition nobody named");
+        assert!(!unread.holds(&layout(0, vec![], None)), "no own system left to be the one named");
+        assert!(!unread.holds(&Layout { total_gb: 0, ..layout(0, vec![], None) }));
+        // Named from a reading: that system at that size, those partitions.
+        let read = Agreed::whole(Some(&layout(96, vec![part("BOOT", 1), part("Debian", 31)], None)));
+        assert!(read.holds(&layout(96, vec![part("BOOT", 1), part("Debian", 31)], None)));
+        assert!(read.holds(&layout(97, vec![part("BOOT", 1), part("Debian", 30)], None)));
+        assert!(!read.holds(&layout(90, vec![part("BOOT", 1), part("Debian", 31)], None)), "another size");
+        assert!(!read.holds(&layout(96, vec![part("BOOT", 1), part("Fedora", 31)], None)), "another partition");
+        assert!(!read.holds(&layout(96, vec![part("BOOT", 1), part("Debian", 20), part("Data", 11)], None)), "one more");
+        assert!(!read.holds(&layout(96, vec![part("BOOT", 1)], None)), "one less");
+        assert!(!read.holds(&layout(96, vec![part("Debian", 31), part("BOOT", 1)], None)), "another order");
     }
 }

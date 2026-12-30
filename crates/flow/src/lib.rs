@@ -1498,9 +1498,9 @@ pub struct Flow {
     pub confirming_a11: bool,
     /// The device whose owner answered it with "never": not asked again.
     pub a11_confirmed: Option<DeviceId>,
-    /// The start of the helper that waits for that answer: DFU mode was
-    /// reached before the question was asked.
-    pub a11_waiting: Option<Effect>,
+    /// The start of the helper waits for that answer: DFU mode was reached
+    /// before the question was asked.
+    pub a11_waiting: bool,
     /// The storage of the running Linux of ours the flow is about, as it
     /// lists it ([`Event::StorageRead`]); it goes with the device.
     pub storage: Option<Layout>,
@@ -1521,6 +1521,9 @@ pub struct Flow {
     /// device it finds (set by the runtime from the catalog); None: not
     /// told, and every board's is taken to ([`Flow::takes_any_device`]).
     pub ramdisk_through_pongo: Option<Vec<String>>,
+    /// The device whose running Linux was asked for its storage: asked
+    /// once for as long as it runs it.
+    pub storage_for: Option<DeviceId>,
     /// The companion is removing the system snapshot (split screen).
     pub removing_snapshot: bool,
     /// The window asks whether to remove it.
@@ -2333,6 +2336,19 @@ impl Flow {
         !self.options.only_room && matches!(&self.state, State::ChooseSplit { device, .. } if rules::whole_ipad(device))
     }
 
+    /// Found offers "Erase iPadOS" ([`rules::FoundView::can_erase`]): for a
+    /// program that settles the storage before the device leaves its
+    /// system, on a board that starts without it, and never for an install
+    /// into a disk file. Asked and approved there (AskWholeIpad,
+    /// ApproveWholeIpad, UseWholeIpad), it is an agreement
+    /// ([`Flow::agreed`]): nothing is erased before the install system has
+    /// read the storage and found it as it was named.
+    pub fn erase_offered(&self, program: App) -> bool {
+        !self.disk_install
+            && matches!(&self.state, State::Found { device, mode, confirm_skip: false, restart: false }
+                if rules::found(self.app_for(program), &self.options, device, *mode, false).can_erase)
+    }
+
     /// The install system runs with nothing written, on a board that starts
     /// without iPadOS: the whole disk can still be chosen there, with no
     /// second round into DFU mode. The terminal's storage step offers it.
@@ -2356,7 +2372,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: None, storage: None, reading_storage: false, agreed: None, agreed_holds: false, storage_changed: false, ramdisk_through_pongo: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, storage_changed: false, ramdisk_through_pongo: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2402,7 +2418,7 @@ impl Flow {
             State::SplitDone { .. } => Some(Event::Continue),
             State::Found { device, mode, confirm_skip: false, restart: false } if !self.asks_install_or_start() => {
                 let view = rules::found(self.app_for(program), &self.options, device, *mode, false);
-                (view.can_continue && !view.can_skip && !view.can_make_room && !view.version_question).then_some(Event::Continue)
+                (view.can_continue && !view.can_skip && !view.can_make_room && !view.can_erase && !view.version_question).then_some(Event::Continue)
             }
             _ => None,
         }
@@ -2762,9 +2778,10 @@ pub fn for_device(text: &str) -> &'static str {
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let screen = flow.screen(app);
     let on_form = matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. });
-    let (flow, effects) = step_screens(app, flow, event);
+    let (flow, mut effects) = step_screens(app, flow, event);
     // Skip recovery is the Options' of one screen: it goes with it.
     let mut flow = flow;
+    settle_storage(app, &mut flow, &mut effects);
     if flow.options.skip_recovery && flow.screen(app) != screen {
         flow.options.skip_recovery = false;
     }
@@ -2940,7 +2957,33 @@ fn system_first(mut flow: Flow, mut effects: Vec<Effect>) -> (Flow, Vec<Effect>)
     (flow, effects)
 }
 
+/// A refusal is a failure with its reason: noted, and stepped again as the
+/// failure. Here, in a frame of its own: [`step_arms`]' is deep, and steps
+/// taken from within it stacked up beyond a thread's stack (a refused
+/// whole-device install nests three).
 fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
+    // The one app: which program's flow runs follows what the user chose.
+    let chosen = flow.app_for(app);
+    match event {
+        Event::InstallRefused(reason) => {
+            flow.install_problem = Some(reason);
+            flow.install_untouched = false;
+            step(chosen, flow, Event::InstallFinished { ok: false })
+        }
+        Event::InstallRefusedUntouched(reason) => {
+            let (mut flow, out) = step(chosen, flow, Event::InstallRefused(reason));
+            flow.install_untouched = matches!(flow.state, State::InstallFailed { .. });
+            (flow, out)
+        }
+        Event::SplitRefused(reason) => {
+            flow.split_problem = Some(reason);
+            step(chosen, flow, Event::SplitFinished { ok: false })
+        }
+        other => step_arms(app, flow, other),
+    }
+}
+
+fn step_arms(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let mut out = Vec::new();
     let fetch = |assets: Vec<Asset>| assets.into_iter().map(Effect::Fetch);
     // The one app: which program's flow runs follows what the user chose.
@@ -2950,7 +2993,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Ok(done) => return done,
         Err(back) => back,
     };
-    let (mut flow, event) = match a11_question(app, flow, event) {
+    let (flow, event) = match a11_question(app, flow, event) {
+        Ok(done) => return done,
+        Err(back) => back,
+    };
+    let (mut flow, event) = match agreed_storage(app, flow, event) {
         Ok(done) => return done,
         Err(back) => back,
     };
@@ -3305,16 +3352,6 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             }
             return (flow, out);
         }
-        Event::InstallRefused(reason) => {
-            flow.install_problem = Some(reason);
-            flow.install_untouched = false;
-            return step(app, flow, Event::InstallFinished { ok: false });
-        }
-        Event::InstallRefusedUntouched(reason) => {
-            let (mut flow, out) = step(app, flow, Event::InstallRefused(reason));
-            flow.install_untouched = matches!(flow.state, State::InstallFailed { .. });
-            return (flow, out);
-        }
         Event::AccountNeeded if matches!(flow.state, State::Found { mode: UsbMode::Install, .. }) => flow.resuming = true,
         // The device runs iOS again while its start was under way: the
         // start didn't work, whatever the tool said last (a loader that
@@ -3391,10 +3428,6 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.state = State::Splitting { device, omarchy_gb: resume.omarchy_gb(), link: Link::Up, reopened: false, progress: None };
             out.push(Effect::ContinueSplit { apfs_bytes: resume.apfs_bytes(), splittable_bytes: resume.record.splittable_bytes });
             return (flow, out);
-        }
-        Event::SplitRefused(reason) => {
-            flow.split_problem = Some(reason);
-            return step(app, flow, Event::SplitFinished { ok: false });
         }
         // Only on the split screen, for a snapshot the companion said may go
         // (or may go after a restart), and once at a time.
@@ -3576,7 +3609,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             return (flow, out);
         }
         Event::AskWholeIpad(ask) => {
-            flow.confirming_whole = ask && (flow.whole_ipad_offered() || flow.whole_ipad_from_here()) && !flow.snapshot_busy() && !flow.confirming_split;
+            flow.confirming_whole = ask && (flow.whole_ipad_offered() || flow.whole_ipad_from_here() || flow.erase_offered(app)) && !flow.snapshot_busy() && !flow.confirming_split;
             flow.whole_approved = false;
             return (flow, out);
         }
@@ -3758,7 +3791,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     ) {
         flow.whole_ipad = false;
     }
-    if !matches!(flow.state, State::ChooseSplit { .. }) && !flow.whole_ipad_from_here() {
+    if !matches!(flow.state, State::ChooseSplit { .. }) && !flow.whole_ipad_from_here() && !flow.erase_offered(app) {
         flow.confirming_whole = false;
         flow.whole_approved = false;
     }
@@ -3797,10 +3830,10 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     // A held boot only counts while the flow still waits for it.
     if !matches!(flow.state, State::WaitingForIpados { .. }) {
         flow.boot_waiting = None;
-        flow.a11_waiting = None;
+        flow.a11_waiting = false;
     }
     // The A11's question belongs to the screen it was asked over.
-    if !matches!(flow.state, State::Found { .. }) && flow.a11_waiting.is_none() {
+    if !matches!(flow.state, State::Found { .. }) && !flow.a11_waiting {
         flow.confirming_a11 = false;
     }
     if !flow.starting(app) {
@@ -3843,6 +3876,134 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     route(&mut flow, effects, &mut out);
     (flow, out)
+}
+
+/// The storage settled before the device leaves its system
+/// ([`Options::settles_storage`]): what is agreed on Found, and what
+/// becomes of it when the install system reads the storage. Err: not about
+/// it, handed back (with the event the agreement leads to: the round as
+/// after Skip, or the install's start).
+///
+/// This decides when a device's own system is erased. `whole_ipad` is set
+/// here in one place only: an agreement to erase it, for this device, that
+/// holds the layout the install system just read. An agreement that
+/// doesn't hold is dropped, nothing is erased, and the storage is asked
+/// as it is.
+fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (Flow, Event)> {
+    use agreed::{Agreed, Agreement};
+    match event {
+        Event::StorageRead(layout) => {
+            if flow.reading_storage {
+                flow.reading_storage = false;
+                flow.storage = layout;
+            }
+            Ok((flow, Vec::new()))
+        }
+        // "Erase iPadOS", asked and approved over Found: agreed for this
+        // device, as it was named (with what a running Linux listed, or
+        // the own system alone). The round begins as after Skip; where
+        // Continue installs (pwned DFU mode), with that.
+        Event::UseWholeIpad if flow.confirming_whole && flow.whole_approved && flow.erase_offered(app) => {
+            let State::Found { device, mode, .. } = flow.state.clone() else { unreachable!() };
+            let view = rules::found(app, &flow.options, &device, mode, false);
+            flow.confirming_whole = false;
+            flow.whole_approved = false;
+            flow.agreed = Some(Agreement { device: device.id.clone(), agreed: Agreed::whole(flow.storage.as_ref()) });
+            if view.can_skip {
+                flow.state = State::Found { device, mode, confirm_skip: true, restart: false };
+                return Err((flow, Event::ConfirmSkip));
+            }
+            Err((flow, Event::Continue))
+        }
+        // Skipped: the system goes on the storage as it is. On the place a
+        // running Linux listed for it, where it did; else beside the
+        // device's own system, which erases nothing.
+        // (Only for an install beside the device's own system: a device the
+        // install takes whole, or a disk file, has its own approval.)
+        Event::ConfirmSkip if flow.options.settles_storage && app == App::Installer => {
+            if let Some(device) = match &flow.state {
+                State::Found { device, confirm_skip: true, .. } if target(device, flow.disk_install) == Target::Split => Some(device),
+                _ => None,
+            } {
+                let place = flow.storage.as_ref().filter(|layout| layout.goes_in(&flow.space)).and_then(Agreed::place);
+                flow.agreed = Some(Agreement { device: device.id.clone(), agreed: place.unwrap_or(Agreed::Beside) });
+            }
+            Err((flow, event))
+        }
+        // The install system read the storage: what was agreed is held
+        // against it, once.
+        Event::EnvReady { ref layout } if flow.agreed.is_some() && matches!(flow.state, State::CreateAccount { env: None, .. }) => {
+            let Agreement { device: id, agreed } = flow.agreed.take().expect("checked");
+            let State::CreateAccount { device, account, .. } = flow.state.clone() else { unreachable!() };
+            let holds = device.id == id && target(&device, flow.disk_install) == Target::Split && agreed.holds(layout);
+            match agreed {
+                // The whole disk, with no second round into DFU mode: the
+                // install's worker reads it again as all room, and EnvReady
+                // brings that (as "Erase iPadOS" from the install system).
+                Agreed::Whole(_) if holds && rules::whole_ipad(&device) => {
+                    flow.whole_ipad = true;
+                    flow.agreed_holds = true;
+                    flow.state = State::CreateAccount { device, account, env: None, erase_approved: false, slow: false };
+                    return Ok((flow, Vec::new()));
+                }
+                // The place as it was shown, with what it erases: approved.
+                Agreed::As(_) if holds => {
+                    flow.agreed_holds = true;
+                    flow.state = State::CreateAccount { device, account, env: None, erase_approved: true, slow: false };
+                }
+                Agreed::Beside if holds => flow.agreed_holds = true,
+                // Not the storage that was named. Its own system gone
+                // already (a run before this one) changes nothing for
+                // anyone; neither does "beside" where something is in the
+                // way: both are simply asked.
+                Agreed::Whole(_) => flow.storage_changed = layout.ipados_gb > 0,
+                Agreed::As(_) => flow.storage_changed = true,
+                Agreed::Beside => {}
+            }
+            Err((flow, event))
+        }
+        other => Err((flow, other)),
+    }
+}
+
+/// After every step: a running Linux of ours is asked for its storage
+/// once, for a program that settles the storage there; what it listed goes
+/// when it no longer runs it; an agreement lives only on the way from
+/// where it was made to the install system, for its device; and what the
+/// install system's storage said of it only while that storage is up.
+fn settle_storage(app: App, flow: &mut Flow, effects: &mut Vec<Effect>) {
+    let installer = flow.app_for(app) == App::Installer && flow.options.settles_storage;
+    match (flow.state.device().map(|d| d.id.clone()), flow.ctx().at) {
+        (Some(id), Some(UsbMode::Installed)) if installer => {
+            if flow.storage_for.as_ref() != Some(&id) {
+                flow.storage_for = Some(id.clone());
+                flow.storage = None;
+                flow.reading_storage = true;
+                effects.push(Effect::ReadStorage(id));
+            }
+        }
+        _ => {
+            flow.storage_for = None;
+            flow.storage = None;
+            flow.reading_storage = false;
+        }
+    }
+    let on_the_way = match (&flow.state, &flow.agreed) {
+        (State::DfuAgain { device, why, .. } | State::WaitPwned { device, why, .. } | State::EnteringKdfu { device, why, .. } | State::KdfuPassword { device, why, .. }, Some(agreement)) => {
+            why.installs() && device.id == agreement.device
+        }
+        (State::CreateAccount { device, env: None, .. }, Some(agreement)) => device.id == agreement.device,
+        _ => false,
+    };
+    if !on_the_way {
+        flow.agreed = None;
+    }
+    // The install system started again reads the storage again.
+    let restarted = effects.iter().any(|e| matches!(e, Effect::BootInstallEnv(_)));
+    if restarted || !matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. }) {
+        flow.agreed_holds = false;
+        flow.storage_changed = false;
+    }
 }
 
 /// The split screen's marks in bytes and what a resize says of itself: the
@@ -4014,8 +4175,11 @@ fn a11_question(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<Eff
             flow.confirming_a11 = false;
             flow.a11_confirmed = flow.state.device().map(|d| d.id.clone());
             out.push(Effect::ConfirmA11);
-            if let Some(effect) = flow.a11_waiting.take() {
-                route(&mut flow, vec![effect], &mut out);
+            if std::mem::take(&mut flow.a11_waiting) {
+                if let State::WaitingForIpados { device, .. } = &flow.state {
+                    let start = Effect::BootIpadosWithOverlay(device.id.clone());
+                    route(&mut flow, vec![start], &mut out);
+                }
                 return Ok((flow, out));
             }
             let (flow, more) = step(app, flow, Event::Continue);
@@ -4026,7 +4190,7 @@ fn a11_question(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<Eff
         // device that waits in DFU mode for it is found there again.
         Event::ConfirmA11(_) | Event::Cancel if flow.confirming_a11 => {
             flow.confirming_a11 = false;
-            if let (Some(_), State::WaitingForIpados { device, .. }) = (flow.a11_waiting.take(), flow.state.clone()) {
+            if let (true, State::WaitingForIpados { device, .. }) = (std::mem::take(&mut flow.a11_waiting), flow.state.clone()) {
                 let ctx = flow.ctx();
                 flow.state = start_over(device, ctx.at).0;
             }
@@ -4312,7 +4476,7 @@ fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
                     out.extend(fetch(flow.assets.start(&[Asset::Overlay])));
                 }
                 flow.confirming_a11 = true;
-                flow.a11_waiting = Some(effect);
+                flow.a11_waiting = true;
             }
             // The ramdisk route has no overlay: its start fetches what it sends.
             Effect::BootIpadosWithOverlay(_) if flow.helper() == Some(Helper::Ramdisk) => out.push(effect),
@@ -4920,6 +5084,15 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // Back to the split, by the helper it takes. The device has to leave
         // the install system first.
         (S::NotPrepared { device, .. }, E::Continue) => {
+            if rules::helper(&ctx.options, &device).is_some_and(Helper::is_app) {
+                let mode = ctx.at.unwrap_or(UsbMode::Install);
+                return (S::Found { device, mode, confirm_skip: false, restart: true }, none());
+            }
+            to_dfu(ctx, device, Again::Split, ctx.at)
+        }
+        // "Resize" on the storage the install system read (the terminal's
+        // account step): out of it for the split, as from "not prepared".
+        (S::CreateAccount { device, env: Some(_), .. }, E::MakeRoom) if app == App::Installer && ctx.options.settles_storage && !ctx.disk => {
             if rules::helper(&ctx.options, &device).is_some_and(Helper::is_app) {
                 let mode = ctx.at.unwrap_or(UsbMode::Install);
                 return (S::Found { device, mode, confirm_skip: false, restart: true }, none());

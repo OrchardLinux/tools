@@ -393,7 +393,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     }
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let on_steps = matches!(flow.state, orchard_flow::State::DownloadSteps { .. });
-        let in_env = flow.whole_ipad_from_here();
+        let was_whole = flow.whole_ipad;
         let hand = flow.hand;
         let (next, effects) = step(app, flow, event);
         observer.stepped(&next);
@@ -405,8 +405,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 due.push((at(1.), attached(UsbMode::Dfu)));
             }
         }
-        // Erased from the install system: it reads the disk again.
-        if in_env && next.whole_ipad {
+        // Erased from the install system (asked there, or as agreed before
+        // it started): it reads the disk again.
+        if !was_whole && next.whole_ipad && matches!(next.state, orchard_flow::State::CreateAccount { .. }) {
             due.push((at(1.), Event::EnvReady { layout: erased_layout() }));
         }
         // 5.23: the stick is opened, its points connected and plugged in;
@@ -525,6 +526,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                         due.push((at(5.2), Event::SplitFinished { ok: true }));
                     }
                 }
+                // The running Debian lists its storage: the disk
+                // ORCHARD_DEMO_ENV names (none: it can't be read).
+                Effect::ReadStorage(_) => due.push((at(1.), Event::StorageRead(storage()))),
                 // Cancelled: nothing more of the shrink comes, iPadOS is as
                 // it was, and the device restarts into it.
                 Effect::CancelSplit => {

@@ -5552,19 +5552,19 @@ fn an_a11_that_reaches_dfu_mode_unasked_waits_there_for_the_answer() {
     let flow = Flow { state: State::NotPrepared { device: phone.clone(), env: None }, at: Some((phone.id.clone(), UsbMode::Install)), ..a11_flow(Helper::Ramdisk, true, UsbMode::Normal) };
     let (flow, e) = steps_in(App::Installer, flow, vec![dfu(phone.clone())]);
     assert!(matches!(flow.state, State::WaitingForIpados { .. }), "{:?}", flow.state);
-    assert!(flow.confirming_a11 && flow.a11_waiting.is_some());
+    assert!(flow.confirming_a11 && flow.a11_waiting);
     assert!(!e.contains(&Effect::BootIpadosWithOverlay(phone.id.clone())), "{e:?}");
     // Never: it starts.
     let (went, e) = step(App::Installer, flow.clone(), Event::ConfirmA11(false));
     assert_eq!(e, vec![Effect::ConfirmA11, Effect::BootIpadosWithOverlay(phone.id.clone())]);
-    assert!(!went.confirming_a11 && went.a11_waiting.is_none());
+    assert!(!went.confirming_a11 && !went.a11_waiting);
     // Yes, or not sure: nothing starts; the phone is found in DFU mode again.
     let (stayed, e) = step(App::Installer, flow.clone(), Event::ConfirmA11(true));
     assert!(e.is_empty() && matches!(stayed.state, State::Found { mode: UsbMode::Dfu, .. }), "{:?}", stayed.state);
-    assert!(!stayed.confirming_a11 && stayed.a11_waiting.is_none());
+    assert!(!stayed.confirming_a11 && !stayed.a11_waiting);
     // The phone left meanwhile: the question goes with the start it held.
     let (gone, _) = steps_in(App::Installer, flow, vec![Event::ChainFailed("gone".into())]);
-    assert!(gone.a11_waiting.is_none() && !gone.confirming_a11);
+    assert!(!gone.a11_waiting && !gone.confirming_a11);
 }
 
 #[test]
@@ -5579,4 +5579,382 @@ fn a_passcode_set_now_blocks_the_ramdisk_route_too_where_the_history_is_asked() 
     // Dopamine works whatever the passcode.
     let dopamine = Options { helper: Some(Helper::Dopamine), ..asks };
     assert!(rules::found(App::Installer, &dopamine, &locked, UsbMode::Normal, false).can_continue);
+}
+
+// ---- The storage settled before DFU mode (the terminal) ----
+//
+// `whole_ipad` is what lets the install take the whole disk. It may be set
+// only by an approval on a layout the person saw, or by an agreement that
+// holds the layout the install system read. Everything else asks again and
+// erases nothing.
+
+/// A flow of a program that settles the storage before DFU mode, with its
+/// files here: the device found in `mode`.
+fn settling(device: Device, mode: UsbMode) -> Flow {
+    let options = Options { settles_storage: true, wait_for_start: true, restart_linux: true, ..Options::default() };
+    let (mut flow, _) = steps_in(App::Installer, Flow { options, ..Flow::new() }, vec![Event::Started, seen(device, mode)]);
+    for asset in assets::ALL {
+        flow.assets.set(asset, AssetState::Ready);
+    }
+    flow
+}
+
+fn part(name: &str, gb: u32) -> Partition {
+    Partition { name: name.into(), filesystem: "ext4".into(), gb }
+}
+
+/// The disk as an install system (or a running Linux) reads it: iOS, then
+/// `outside`, the system going where `replaces` is (None: into free space).
+fn disk(ipados_gb: u32, outside: Vec<Partition>, replaces: Option<usize>) -> Layout {
+    let room = u64::from(128 - ipados_gb) * GB;
+    let bytes = replaces.map_or(room.saturating_sub(BOOT_BYTES), |i| u64::from(outside[i].gb) * GB);
+    let boot = outside.iter().position(|p| p.name == "BOOT");
+    Layout { total_gb: 128, ipados_gb, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, goes: (ipados_gb < 128).then_some(Goes { bytes, replaces, boot }), outside, outside_bytes: room, stays: vec![] }
+}
+
+/// "Erase iPadOS" approved on Found, as the terminal's typed word sends it.
+fn erase_from_found() -> Vec<Event> {
+    vec![Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::UseWholeIpad]
+}
+
+/// From the round's screen into DFU mode, where the install system starts.
+fn into_dfu(flow: Flow) -> (Flow, Vec<Effect>) {
+    let id = flow.state.device().expect("a device").clone();
+    steps_in(App::Installer, flow, vec![Event::Continue, Event::Detached { id: id.id.clone() }, dfu(id)])
+}
+
+/// Whether anything in `effects` writes to the device's storage.
+fn writes(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| matches!(e, Effect::PrepareInstall | Effect::StartInstall(_)))
+}
+
+#[test]
+fn erase_chosen_before_dfu_mode_erases_only_the_storage_as_it_was_named() {
+    let found = settling(on(ipad6(), "16.5"), UsbMode::Normal);
+    assert!(found.erase_offered(App::Installer));
+    // Asked and approved over Found: nothing is erased, nothing is "whole"
+    // yet; the round into DFU mode begins as after Skip.
+    let (flow, e) = steps_in(App::Installer, found.clone(), erase_from_found());
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Install, awaits_start: true, .. }), "{:?}", flow.state);
+    assert!(!flow.whole_ipad && !writes(&e) && !flow.confirming_whole);
+    assert_eq!(flow.agreed.as_ref().map(|a| (&a.device, &a.agreed)), Some((&ipad6().id, &agreed::Agreed::Whole(agreed::Whole { ipados_gb: None, outside: vec![] }))));
+    let (flow, e) = into_dfu(flow);
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }) && !flow.whole_ipad && !writes(&e));
+    assert!(flow.agreed.is_some(), "kept through the round");
+    // The install system reads iOS alone, as named: now the whole disk is
+    // the install's, and the worker reads it again as all room.
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: disk(128, vec![], None) });
+    assert!(flow.whole_ipad && flow.agreed.is_none() && flow.agreed_holds && !flow.storage_changed);
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }) && !writes(&e), "{:?}", flow.state);
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: disk(0, vec![], None) });
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }) && flow.whole_ipad && flow.agreed_holds);
+    assert_eq!(e, vec![Effect::PrepareInstall]);
+    // Not approved: nothing is agreed, and Found stays.
+    for events in [vec![Event::AskWholeIpad(true), Event::UseWholeIpad], vec![Event::UseWholeIpad], vec![Event::ApproveWholeIpad(true), Event::UseWholeIpad], vec![Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::Cancel, Event::UseWholeIpad]] {
+        let (flow, e) = steps_in(App::Installer, found.clone(), events);
+        assert!(flow.agreed.is_none() && !flow.whole_ipad && e.is_empty() && matches!(flow.state, State::Found { .. }));
+    }
+    // Nor on a board that can't start without its own system, nor into a disk file.
+    let phone = settling(on(Device { arm: true, ..ipad6() }, "9.3.5"), UsbMode::Normal);
+    assert!(!phone.erase_offered(App::Installer));
+    let (flow, _) = steps_in(App::Installer, phone, erase_from_found());
+    assert!(flow.agreed.is_none() && !flow.confirming_whole && matches!(flow.state, State::Found { .. }));
+    let file = Flow { disk_install: true, ..found.clone() };
+    assert!(!file.erase_offered(App::Installer));
+    let (flow, _) = steps_in(App::Installer, file, erase_from_found());
+    assert!(flow.agreed.is_none() && matches!(flow.state, State::Found { .. }));
+}
+
+#[test]
+fn a_partition_nobody_named_asks_again_and_erases_nothing() {
+    // "Erase iPadOS" named iOS alone; the install system finds a Debian after it.
+    let (flow, _) = steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Normal), erase_from_found());
+    let (flow, _) = into_dfu(flow);
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1)) });
+    assert!(!flow.whole_ipad && !writes(&e), "{e:?}");
+    assert!(flow.storage_changed && !flow.agreed_holds && flow.agreed.is_none());
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), erase_approved: false, .. }), "asked on the storage as it is");
+    // The person can still erase it from here, on the layout now seen.
+    assert!(flow.whole_ipad_from_here());
+    // iOS gone already (a run before this one): nothing changed, nothing to say.
+    let (flow, _) = steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Dfu), erase_from_found());
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }), "{:?}", flow.state);
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: disk(0, vec![], None) });
+    assert!(!flow.whole_ipad && !flow.storage_changed && !flow.agreed_holds);
+    assert_eq!(e, vec![Effect::PrepareInstall], "nothing of anyone's is erased by it");
+}
+
+#[test]
+fn skipping_on_a_running_linux_agrees_on_its_storage() {
+    use agreed::{Agreed, Place};
+    let linux = settling(ipad6(), UsbMode::Installed);
+    // Its storage is read once, as soon as it is found running.
+    let (again, e) = steps(App::Installer, vec![Event::Started]);
+    let options = Options { settles_storage: true, wait_for_start: true, restart_linux: true, ..Options::default() };
+    let (found, e2) = step(App::Installer, Flow { options, ..again }, seen(ipad6(), UsbMode::Installed));
+    assert!(!e.contains(&Effect::ReadStorage(ipad6().id)) && e2.contains(&Effect::ReadStorage(ipad6().id)));
+    assert!(found.reading_storage && found.storage.is_none());
+    let (_, e) = step(App::Installer, found, seen(ipad6(), UsbMode::Installed));
+    assert!(!e.contains(&Effect::ReadStorage(ipad6().id)), "once");
+    let there = disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1));
+    let (flow, _) = step(App::Installer, linux.clone(), Event::StorageRead(Some(there.clone())));
+    assert!(!flow.reading_storage && flow.storage.as_ref() == Some(&there));
+    // Found there offers all three: resize (Continue), install as it is (Skip), erase.
+    let State::Found { device, mode, .. } = &flow.state else { panic!("{:?}", flow.state) };
+    let view = rules::found(App::Installer, &flow.options, device, *mode, false);
+    assert!(view.can_continue && view.can_skip && view.can_erase);
+    assert_eq!(flow.unasked(App::Installer), None);
+    // Install on it as it is: the place it showed is what was agreed.
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::Skip, Event::ConfirmSkip]);
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Install, seen: Some(UsbMode::Installed), awaits_start: true, .. }), "{:?}", flow.state);
+    assert!(e.is_empty());
+    let place = Place { erased: vec![("Debian".into(), 31)], ipados_gb: 96, bytes: 31 * GB };
+    assert_eq!(flow.agreed.as_ref().map(|a| &a.agreed), Some(&Agreed::As(place)));
+    assert!(flow.storage.is_some(), "while it still runs Linux");
+    // Off Linux, the reading goes: the agreement is what stays of it.
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::Continue, Event::Detached { id: ipad6().id }, seen(ipad6(), UsbMode::Recovery)]);
+    assert!(flow.storage.is_none() && flow.agreed.is_some());
+    // It couldn't be read: nothing is known, and skipping agrees on "beside" alone.
+    let (flow, _) = steps_in(App::Installer, linux.clone(), vec![Event::StorageRead(None), Event::Skip, Event::ConfirmSkip]);
+    assert_eq!(flow.agreed.as_ref().map(|a| &a.agreed), Some(&Agreed::Beside));
+    // Erase there names everything the reading showed.
+    let (flow, _) = steps_in(App::Installer, linux.clone(), vec![Event::StorageRead(Some(there.clone()))]);
+    let (flow, _) = steps_in(App::Installer, flow, erase_from_found());
+    let named = agreed::Whole { ipados_gb: Some(96), outside: vec![("BOOT".into(), 1), ("Debian".into(), 31)] };
+    assert_eq!(flow.agreed.as_ref().map(|a| &a.agreed), Some(&Agreed::Whole(named)));
+    assert!(!flow.whole_ipad);
+    // A reading that comes for a device no longer running Linux is dropped.
+    let (flow, _) = steps_in(App::Installer, linux, vec![seen(ipad6(), UsbMode::Dfu), Event::StorageRead(Some(there))]);
+    assert!(flow.storage.is_none());
+}
+
+#[test]
+fn an_agreed_place_prepares_as_the_install_system_comes_up() {
+    let there = disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1));
+    let agreed_on = |layout: Layout| {
+        let (flow, _) = steps_in(App::Installer, settling(ipad6(), UsbMode::Installed), vec![Event::StorageRead(Some(layout)), Event::Skip, Event::ConfirmSkip]);
+        let (flow, _) = steps_in(App::Installer, flow, vec![Event::Continue, Event::Detached { id: ipad6().id }, dfu(ipad6())]);
+        assert!(matches!(flow.state, State::CreateAccount { env: None, .. }) && flow.agreed.is_some(), "{:?}", flow.state);
+        flow
+    };
+    // The same storage: prepared at once, the erase approved as it was named.
+    let (flow, e) = step(App::Installer, agreed_on(there.clone()), Event::EnvReady { layout: there.clone() });
+    assert_eq!(e, vec![Effect::PrepareInstall]);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), erase_approved: true, .. }), "{:?}", flow.state);
+    assert!(flow.agreed_holds && !flow.storage_changed && flow.agreed.is_none() && !flow.whole_ipad);
+    // The account, and it installs with no second question.
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::EditAccount(account()), Event::Continue]);
+    assert!(matches!(flow.state, State::Installing { .. }), "{:?}", flow.state);
+    assert_eq!(e, vec![Effect::StartInstall(account())]);
+    // Within a GB it is the same storage.
+    let near = Layout { ipados_gb: 97, outside: vec![part("BOOT", 1), part("Debian", 30)], goes: Some(Goes { bytes: 30_400_000_000, replaces: Some(1), boot: Some(0) }), ..there.clone() };
+    let (flow, e) = step(App::Installer, agreed_on(there.clone()), Event::EnvReady { layout: near });
+    assert!(flow.agreed_holds && e == vec![Effect::PrepareInstall]);
+    // Another partition, another size, another place, one more partition,
+    // iOS another size: asked again, nothing written.
+    let others = [
+        ("another partition", Layout { outside: vec![part("BOOT", 1), part("Fedora", 31)], ..there.clone() }),
+        ("another size", Layout { ipados_gb: 64, outside: vec![part("BOOT", 1), part("Debian", 63)], goes: Some(Goes { bytes: 63 * GB, replaces: Some(1), boot: Some(0) }), outside_bytes: 64 * GB, ..there.clone() }),
+        ("another place", Layout { outside: vec![part("BOOT", 1), part("Debian", 20), part("Debian", 11)], goes: Some(Goes { bytes: 11 * GB, replaces: Some(2), boot: Some(0) }), ..there.clone() }),
+        ("one more erased", Layout { goes: None, ..there.clone() }),
+        ("iOS another size", Layout { ipados_gb: 90, ..there.clone() }),
+        ("free space instead", disk(96, vec![], None)),
+    ];
+    for (what, layout) in others {
+        let (flow, e) = step(App::Installer, agreed_on(there.clone()), Event::EnvReady { layout });
+        // (Into free space nothing of anyone's goes: prepared as ever.)
+        assert!(!writes(&e) || what == "free space instead", "{what}: {e:?}");
+        assert!(flow.storage_changed && !flow.agreed_holds && flow.agreed.is_none() && !flow.whole_ipad, "{what}");
+        assert!(matches!(flow.state, State::CreateAccount { env: Some(_), erase_approved: false, .. } | State::NotPrepared { .. }), "{what}: {:?}", flow.state);
+        // Install then asks for the erase, as it always did.
+        if matches!(flow.state, State::CreateAccount { .. }) && what != "free space instead" {
+            let (flow, e) = steps_in(App::Installer, flow, vec![Event::EditAccount(account()), Event::Continue]);
+            assert!(matches!(flow.state, State::ConfirmErase { approved: false, .. }) && !writes(&e), "{what}: {:?}", flow.state);
+        }
+    }
+    // Agreed "beside" (skipped where nothing was read): holds where nothing
+    // goes, and never approves an erase.
+    let beside = || {
+        let (flow, _) = steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Normal), vec![Event::Skip, Event::ConfirmSkip]);
+        into_dfu(flow).0
+    };
+    let (flow, e) = step(App::Installer, beside(), Event::EnvReady { layout: disk(96, vec![], None) });
+    assert!(flow.agreed_holds && !flow.storage_changed && e == vec![Effect::PrepareInstall]);
+    assert!(matches!(flow.state, State::CreateAccount { erase_approved: false, .. }));
+    let (flow, e) = step(App::Installer, beside(), Event::EnvReady { layout: there.clone() });
+    assert!(!flow.agreed_holds && !flow.storage_changed && !writes(&e), "asked, with nothing to warn of");
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), erase_approved: false, .. }));
+}
+
+#[test]
+fn an_agreement_goes_with_the_device() {
+    let whole = || steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Normal), erase_from_found()).0;
+    let ios_only = disk(128, vec![], None);
+    // The start is given up (Start over) and another iPad is found: what
+    // was agreed for the first one is gone, and skipping on the second
+    // agrees on nothing but "beside".
+    let (flow, _) = into_dfu(whole());
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::Detached { id: ipad6().id }, Event::Timeout, Event::Retry]);
+    assert!(matches!(flow.state, State::Connect) && flow.agreed.is_none(), "{:?}", flow.state);
+    let other = on(ipad7(), "16.5");
+    let (flow, _) = steps_in(App::Installer, flow, vec![seen(other.clone(), UsbMode::Normal), Event::Skip, Event::ConfirmSkip]);
+    assert_eq!(flow.agreed.as_ref().map(|a| (&a.device, &a.agreed)), Some((&other.id, &agreed::Agreed::Beside)));
+    let (flow, _) = into_dfu(flow);
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: ios_only.clone() });
+    assert!(!flow.whole_ipad && matches!(flow.state, State::NotPrepared { .. }) && !writes(&e), "{:?}", flow.state);
+    // An agreement for another device than the one the install system is
+    // on never holds, however it got there.
+    let (flow, _) = into_dfu(whole());
+    let mut flow = flow;
+    flow.agreed.as_mut().unwrap().device = ipad7().id;
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: ios_only.clone() });
+    assert!(!flow.whole_ipad && flow.agreed.is_none() && !flow.agreed_holds && !writes(&e));
+    // The device that left for good: back on Connect, then found again.
+    let (flow, _) = steps_in(App::Installer, whole(), vec![Event::Detached { id: ipad6().id }]);
+    assert!(flow.agreed.is_some(), "off USB on its way into DFU mode is no leaving");
+    // Going back: the round left for Found (the device found again as it is).
+    let (back, _) = steps_in(App::Installer, into_dfu(whole()).0, vec![Event::Timeout, Event::Retry]);
+    assert!(matches!(back.state, State::Found { .. }) && back.agreed.is_none(), "{:?}", back.state);
+    let (back, _) = steps_in(App::Installer, back, vec![Event::Skip, Event::ConfirmSkip]);
+    let (back, e) = step(App::Installer, back, Event::EnvReady { layout: ios_only.clone() });
+    assert!(!back.whole_ipad && !writes(&e), "what was agreed before going back is not what holds now");
+}
+
+#[test]
+fn an_agreement_is_used_once() {
+    let ios_only = disk(128, vec![], None);
+    let there = disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1));
+    // A start that didn't work has read nothing: the same run tries again
+    // with what was agreed, and it is still held against the layout then.
+    let (flow, _) = steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Normal), erase_from_found());
+    let (flow, _) = into_dfu(flow);
+    let (flow, _) = step(App::Installer, flow, Event::ChainFailed("no".into()));
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Retry, .. }) && flow.agreed.is_some() && !flow.whole_ipad);
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }), "{:?}", flow.state);
+    let (changed, e) = step(App::Installer, flow.clone(), Event::EnvReady { layout: there.clone() });
+    assert!(!changed.whole_ipad && changed.storage_changed && !writes(&e));
+    let (flow, _) = step(App::Installer, flow, Event::EnvReady { layout: ios_only.clone() });
+    assert!(flow.whole_ipad);
+    // The install system that read it went away and came back: the place
+    // agreed on before is not agreed again.
+    let (flow, _) = steps_in(App::Installer, settling(ipad6(), UsbMode::Installed), vec![Event::StorageRead(Some(there.clone())), Event::Skip, Event::ConfirmSkip]);
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::Continue, Event::Detached { id: ipad6().id }, dfu(ipad6()), Event::EnvReady { layout: there.clone() }]);
+    assert!(flow.agreed_holds && matches!(flow.state, State::CreateAccount { erase_approved: true, .. }));
+    let (flow, e) = steps_in(App::Installer, flow, vec![dfu(ipad6()), Event::EnvReady { layout: there.clone() }]);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), erase_approved: false, .. }), "{:?}", flow.state);
+    assert!(!flow.agreed_holds && flow.agreed.is_none() && !e.contains(&Effect::PrepareInstall));
+    // An install that failed and is tried again asks again too.
+    let (flow, _) = steps_in(App::Installer, settling(ipad6(), UsbMode::Installed), vec![Event::StorageRead(Some(there.clone())), Event::Skip, Event::ConfirmSkip]);
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::Continue, Event::Detached { id: ipad6().id }, dfu(ipad6()), Event::EnvReady { layout: there.clone() }, Event::EditAccount(account()), Event::Continue, Event::InstallFinished { ok: false }]);
+    assert!(matches!(flow.state, State::InstallFailed { .. }) && flow.agreed.is_none() && !flow.agreed_holds);
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::Retry, dfu(ipad6()), Event::EnvReady { layout: there }]);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), erase_approved: false, .. }) && !e.contains(&Effect::PrepareInstall), "{:?}", flow.state);
+}
+
+#[test]
+fn the_window_is_never_agreed() {
+    // A program that doesn't settle the storage before (the window): Found
+    // offers no erase, its skip agrees on nothing, nothing is read from a
+    // running Linux, and the install system's storage is asked as ever.
+    let (found, _) = steps(App::Installer, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+    assert!(!found.erase_offered(App::Installer));
+    let State::Found { device, mode, .. } = &found.state else { panic!() };
+    assert!(!rules::found(App::Installer, &found.options, device, *mode, false).can_erase);
+    let (flow, e) = steps_in(App::Installer, found.clone(), erase_from_found());
+    assert!(e.is_empty() && flow.agreed.is_none() && !flow.confirming_whole && matches!(flow.state, State::Found { .. }));
+    let (flow, _) = steps_in(App::Installer, found, vec![Event::Skip, Event::ConfirmSkip]);
+    assert!(flow.agreed.is_none() && matches!(flow.state, State::DfuAgain { why: Again::Install, .. }));
+    let (flow, e) = steps_in(App::Installer, flow, vec![dfu(ipad6()), Event::EnvReady { layout: installed_layout() }]);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), erase_approved: false, .. }) && !flow.agreed_holds && !flow.storage_changed);
+    assert!(!e.contains(&Effect::PrepareInstall));
+    let (flow, e) = steps(App::Installer, vec![Event::Started, seen(ipad6(), UsbMode::Installed), Event::StorageRead(Some(installed_layout()))]);
+    assert!(!e.iter().any(|e| matches!(e, Effect::ReadStorage(_))) && flow.storage.is_none() && !flow.reading_storage);
+    let State::Found { device, mode, .. } = &flow.state else { panic!() };
+    assert_eq!(rules::found(App::Installer, &flow.options, device, *mode, false).next, rules::Next::LinuxRunning);
+    // MakeRoom from the account's storage is the terminal's too.
+    let (flow, _) = step(App::Installer, with_install_system(), Event::EnvReady { layout: installed_layout() });
+    let (flow, e) = step(App::Installer, flow, Event::MakeRoom);
+    assert!(e.is_empty() && matches!(flow.state, State::CreateAccount { .. }));
+}
+
+/// Nothing but the two ways sets `whole_ipad`: every event a frontend can
+/// send without an approval, on every screen of an install up to the
+/// install system and with an agreement pending, leaves it unset.
+#[test]
+fn nothing_else_takes_the_whole_disk() {
+    let ios_only = disk(128, vec![], None);
+    let there = disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1));
+    let found = settling(on(ipad6(), "16.5"), UsbMode::Normal);
+    let linux = steps_in(App::Installer, settling(ipad6(), UsbMode::Installed), vec![Event::StorageRead(Some(there.clone()))]).0;
+    let skipped = steps_in(App::Installer, found.clone(), vec![Event::Skip, Event::ConfirmSkip]).0;
+    let placed = steps_in(App::Installer, linux.clone(), vec![Event::Skip, Event::ConfirmSkip]).0;
+    let screens = vec![
+        found.clone(),
+        linux,
+        skipped.clone(),
+        into_dfu(skipped).0,
+        placed.clone(),
+        steps_in(App::Installer, placed, vec![Event::Continue, Event::Detached { id: ipad6().id }, dfu(ipad6())]).0,
+    ];
+    let unapproved = [
+        Event::Continue,
+        Event::Skip,
+        Event::ConfirmSkip,
+        Event::MakeRoom,
+        Event::Approve(true),
+        Event::UseWholeIpad,
+        Event::ApproveWholeIpad(true),
+        Event::AskWholeIpad(true),
+        Event::Retry,
+        Event::Cancel,
+        Event::EditAccount(account()),
+        Event::StorageRead(Some(ios_only.clone())),
+        Event::EnvReady { layout: there.clone() },
+        Event::EnvReady { layout: disk(96, vec![], None) },
+        Event::EnvReady { layout: disk(0, vec![], None) },
+    ];
+    for screen in &screens {
+        for first in &unapproved {
+            for second in &unapproved {
+                // (Asked, then approved, then used is the approval itself.)
+                let (flow, _) = steps_in(App::Installer, screen.clone(), vec![first.clone(), second.clone(), Event::EnvReady { layout: there.clone() }, Event::Continue]);
+                assert!(!flow.whole_ipad, "{:?} then {first:?}, {second:?}", screen.state);
+            }
+        }
+    }
+}
+
+#[test]
+fn room_is_made_from_the_storage_the_install_system_read() {
+    // "r" on the account's storage: out of the install system for the split,
+    // as from "not prepared".
+    let (flow, _) = steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Normal), vec![Event::Skip, Event::ConfirmSkip]);
+    let (flow, _) = into_dfu(flow);
+    let (flow, _) = steps_in(App::Installer, flow, vec![seen(ipad6(), UsbMode::Install), Event::EnvReady { layout: disk(96, vec![], None) }]);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }));
+    let (flow, e) = step(App::Installer, flow, Event::MakeRoom);
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Split, seen: Some(UsbMode::Install), .. }), "{:?}", flow.state);
+    assert!(e.is_empty() && flow.agreed.is_none() && !flow.agreed_holds);
+}
+
+#[test]
+fn a_device_the_install_takes_whole_keeps_its_own_approval() {
+    // Its own system goes in any case, after a backup, and that is always
+    // asked for (11.8f): nothing agreed before stands in for it.
+    let there = disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1));
+    let stick = Device { whole_device: true, ..ipad6() };
+    let (flow, _) = steps_in(App::Installer, settling(stick.clone(), UsbMode::Installed), vec![Event::StorageRead(Some(there.clone())), Event::Skip, Event::ConfirmSkip]);
+    assert!(flow.agreed.is_none(), "{:?}", flow.state);
+    assert!(!settling(stick.clone(), UsbMode::Installed).erase_offered(App::Installer));
+    // Nor into a disk file.
+    let file = Flow { disk_install: true, ..settling(ipad6(), UsbMode::Installed) };
+    let (flow, _) = steps_in(App::Installer, file, vec![Event::StorageRead(Some(there.clone())), Event::Skip, Event::ConfirmSkip]);
+    assert!(flow.agreed.is_none());
+    // An agreement that got there all the same approves nothing.
+    let mut flow = steps_in(App::Installer, settling(ipad6(), UsbMode::Installed), vec![Event::StorageRead(Some(there.clone())), Event::Skip, Event::ConfirmSkip, Event::Continue, Event::Detached { id: ipad6().id }, dfu(ipad6())]).0;
+    assert!(flow.agreed.is_some());
+    flow.disk_install = true;
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: there });
+    assert!(!flow.agreed_holds && !writes(&e) && matches!(flow.state, State::CreateAccount { erase_approved: false, .. }), "{:?}", flow.state);
 }
