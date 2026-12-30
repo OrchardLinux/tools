@@ -1,12 +1,13 @@
 //! Copies the phone's own firmware files (a recipe's `unit` section) from
 //! its iOS volumes over the install system's `Read` request, before the plan
-//! changes anything: the APFS reader runs here, on raw blocks of the phone's
-//! APFS partitions, which the install system reads and sends unchanged.
-use orchard_boards::data::apfs::Container;
+//! changes anything: the APFS and HFS+ readers run here, on raw blocks of the
+//! phone's partitions, which the install system reads and sends unchanged.
+use orchard_boards::data::apfs::{Container, DirEntry, EntryKind};
 use orchard_boards::install_plan::Layout;
-use orchard_boards::unit_firmware::{self, Unit};
+use orchard_boards::unit_firmware::{self, Unit, Volumes};
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
+use orchard_formats::hfs;
 
 /// Reads `bytes` bytes at `offset` of partition `number`, at most
 /// `orchard_usb::install::READ_MAX` at a time.
@@ -38,6 +39,55 @@ impl Source for Partition<'_, '_> {
     }
 }
 
+impl hfs::Disk for Partition<'_, '_> {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&mut self, offset: u64, len: usize) -> orchard_formats::Result<Vec<u8>> {
+        self.fetch(offset, len).map_err(|e| {
+            orchard_cache::note!("unit copy: partition {}: {e}", self.number);
+            orchard_formats::Error("the install system did not read the partition")
+        })
+    }
+}
+
+/// An iOS before APFS: each partition is one HFS+ volume, and a recipe names
+/// it by the partition's name (`System`).
+struct HfsVolume<'a, 'b> {
+    name: &'a str,
+    volume: hfs::Volume<Partition<'a, 'b>>,
+}
+
+impl HfsVolume<'_, '_> {
+    fn named(&self, volume: &str) -> Result<()> {
+        if volume == self.name {
+            return Ok(());
+        }
+        Err(Error::new(Code::NotFound, format!("{} is not the volume {volume}", self.name)))
+    }
+}
+
+impl Volumes for HfsVolume<'_, '_> {
+    fn list(&mut self, volume: &str, path: &str) -> Result<Vec<DirEntry>> {
+        self.named(volume)?;
+        let kind = |listed| match listed {
+            hfs::Listed::Folder => EntryKind::Directory,
+            hfs::Listed::File => EntryKind::File,
+            hfs::Listed::Symlink => EntryKind::Symlink,
+        };
+        Ok(self.volume.list(path)?.into_iter().map(|(name, listed)| DirEntry { name, inode: 0, kind: kind(listed) }).collect())
+    }
+
+    fn read(&mut self, volume: &str, path: &str, limit: u64) -> Result<Vec<u8>> {
+        self.named(volume)?;
+        if self.volume.file_size(path)? > limit {
+            return Err(Error::new(Code::TooLarge, format!("{path} is larger than {limit} bytes")));
+        }
+        Ok(self.volume.read(path)?)
+    }
+}
+
 /// What was copied from iOS, and what was not.
 #[derive(Debug, Default)]
 pub struct Copied {
@@ -47,7 +97,8 @@ pub struct Copied {
 }
 
 /// The unit outputs: each directory's made from the files of the first APFS
-/// partition that holds every one of them, or left out as a whole.
+/// partition that holds every one of them, or of the HFS+ partition its inputs
+/// name, or left out as a whole.
 pub fn copy(layout: &Layout, unit: &Unit, read: &mut ReadBlocks<'_>) -> Result<Copied> {
     let mut copied = Copied::default();
     let mut wanted: Vec<(String, Unit, Vec<String>)> =
@@ -80,8 +131,29 @@ pub fn copy(layout: &Layout, unit: &Unit, read: &mut ReadBlocks<'_>) -> Result<C
             }
         }
     }
+    for p in layout.partitions.iter().filter(|p| p.fs.as_deref() != Some("apfs")) {
+        for (dir, group, mut why) in std::mem::take(&mut wanted) {
+            if !group.inputs.values().any(|input| input.volume == p.name) {
+                wanted.push((dir, group, why));
+                continue;
+            }
+            any = true;
+            let source = Partition { number: p.number, size: p.blocks * layout.disk.sector, read: &mut *read };
+            let made = hfs::Volume::open(source, 0)
+                .map_err(Error::from)
+                .and_then(|volume| unit_firmware::read_inputs(&group, &mut HfsVolume { name: &p.name, volume }))
+                .and_then(|inputs| unit_firmware::build(&group, &inputs));
+            match made {
+                Ok(files) => copied.files.extend(files),
+                Err(e) => {
+                    why.push(format!("partition {}: {e}", p.number));
+                    wanted.push((dir, group, why));
+                }
+            }
+        }
+    }
     if !any {
-        return Err(Error::new(Code::NotFound, "the disk has no APFS partition"));
+        return Err(Error::new(Code::NotFound, "the disk has no APFS partition, and none these files are on"));
     }
     copied.missing = wanted.into_iter().map(|(dir, _, why)| (dir, why.join("; "))).collect();
     Ok(copied)
@@ -90,6 +162,7 @@ pub fn copy(layout: &Layout, unit: &Unit, read: &mut ReadBlocks<'_>) -> Result<C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orchard_formats::hfs_write;
     use serde_json::json;
 
     fn layout(partitions: serde_json::Value) -> Layout {
@@ -129,6 +202,39 @@ mod tests {
         assert_eq!(dir, "lib/firmware");
         assert!(why.contains("partition 1"), "{why}");
         assert!(!asked.is_empty() && asked.iter().all(|&(n, _, b)| n == 1 && b <= orchard_usb::install::READ_MAX));
+    }
+
+    /// An iOS before APFS: System is HFS+, found by its partition's name.
+    #[test]
+    fn copies_from_the_hfs_partition_the_recipe_names() {
+        let meta = |mode| hfs::Meta { mode, ..hfs::Meta::default() };
+        let folder = |path: &str| hfs::Entry { path: path.into(), meta: meta(0o40755), kind: hfs::Kind::Folder };
+        let entries = [
+            folder("/"),
+            folder("/fw"),
+            hfs::Entry { path: "/fw/rpm.mbn".into(), meta: meta(0o100644), kind: hfs::Kind::File(b"modem".to_vec()) },
+        ];
+        let options = hfs_write::Options { name: "Test".into(), block_size: 4096, created: 1, modified: 2, finder: [0; 32], min_size: 0, slack: 0 };
+        let image = hfs_write::write(&entries, &options).unwrap();
+        let unit = unit_firmware::parse(
+            r#"{"unit": {"inputs": {"r": {"volume": "System", "path": "fw/rpm.mbn"}},
+                "outputs": [{"destination": "lib/firmware/r", "steps": [{"step": "copy@1", "input": "r"}]}]}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let mut system = part(1, None);
+        system["name"] = json!("System");
+        system["blocks"] = json!(image.len().div_ceil(4096));
+        let layout = layout(json!([system, part(2, None)]));
+        let copied = copy(&layout, &unit, &mut |number, offset, bytes| {
+            assert_eq!(number, 1);
+            let mut out = image[offset as usize..].iter().copied().take(bytes).collect::<Vec<_>>();
+            out.resize(bytes, 0);
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(copied.files, [("lib/firmware/r".to_owned(), b"modem".to_vec())]);
+        assert!(copied.missing.is_empty());
     }
 
     #[test]

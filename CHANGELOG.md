@@ -18,6 +18,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   `dev` and `nightly` tags move with every dev build). It said it could not
   reach GitHub, although the network worked, and built from the copy it
   had fetched before; it now takes the newest `main`.
+- An install can copy a phone's own firmware from an iOS before APFS (the
+  iPhone 5's modem files), where the board's recipe lists it.
 - Run logs and the logs of the tools Orchard runs no longer contain your
   Apple ID, its password or the code Apple sends, nor the password and PIN
   you choose for the installed system or iOS's root password. They are
