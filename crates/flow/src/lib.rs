@@ -4044,6 +4044,18 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
             }
             Err((flow, event))
         }
+        // The split this run confirmed is done: the room it made is where
+        // the system goes, agreed with the split itself. Bound as every
+        // agreement: to the device, and to the room as made (the own
+        // system at the size it was resized to, nothing erased).
+        Event::SplitFinished { ok: true } if flow.options.settles_storage && app == App::Installer && !flow.options.only_room => {
+            if let (State::Splitting { device, omarchy_gb, .. }, Some(confirmed)) = (&flow.state, flow.split_approval.as_deref()) {
+                if let Some(total) = confirmed.layout.as_ref().filter(|_| confirmed.device == device.id).map(|l| l.total_gb) {
+                    flow.agreed = Some(Agreement { device: device.id.clone(), agreed: Agreed::Made { ipados_gb: total.saturating_sub(*omarchy_gb) } });
+                }
+            }
+            Err((flow, event))
+        }
         // "Erase iPadOS", asked and approved over Found: agreed for this
         // device, as it was named (with what a running Linux listed, or
         // the own system alone). The round begins as after Skip; where
@@ -4098,7 +4110,7 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
                     flow.agreed_holds = true;
                     flow.state = State::CreateAccount { device, account, env: None, erase_approved: true, slow: false };
                 }
-                Agreed::Beside if holds => flow.agreed_holds = true,
+                Agreed::Beside | Agreed::Made { .. } if holds => flow.agreed_holds = true,
                 // Not the storage that was named. Its own system gone
                 // already (a run before this one) changes nothing for
                 // anyone; neither does "beside" where something is in the
@@ -4106,6 +4118,8 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
                 Agreed::Whole(_) => flow.storage_changed = layout.ipados_gb > 0,
                 Agreed::As(_) => flow.storage_changed = true,
                 Agreed::Beside => {}
+                // The room isn't as this run made it: said, and asked.
+                Agreed::Made { .. } => flow.storage_changed = true,
             }
             Err((flow, event))
         }
@@ -4372,6 +4386,8 @@ fn settle_storage(app: App, flow: &mut Flow, effects: &mut Vec<Effect>) {
             why.installs() && device.id == agreement.device
         }
         (State::CreateAccount { device, env: None, .. }, Some(agreement)) => device.id == agreement.device,
+        // The room just made, until the round for the install begins.
+        (State::SplitDone { device, .. }, Some(agreement)) => device.id == agreement.device && matches!(agreement.agreed, agreed::Agreed::Made { .. }),
         _ => false,
     };
     if !on_the_way {

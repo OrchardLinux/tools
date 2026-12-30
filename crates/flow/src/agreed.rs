@@ -14,6 +14,10 @@ pub enum Agreed {
     As(Place),
     /// The device's own system goes, with everything named.
     Whole(Whole),
+    /// The room this run made beside the device's own system, which was
+    /// resized to this many GB: the system goes into it, and nothing is
+    /// erased for it.
+    Made { ipados_gb: u32 },
 }
 
 /// A place for the system on a storage that was read: what the install
@@ -125,6 +129,9 @@ impl Agreed {
     pub fn holds(&self, layout: &Layout) -> bool {
         match self {
             Agreed::Beside => layout.erased().is_empty(),
+            // The room as it was made: the own system at the size it was
+            // resized to, and nothing that would go.
+            Agreed::Made { ipados_gb } => layout.erased().is_empty() && ipados_gb.abs_diff(layout.ipados_gb) <= 1,
             Agreed::As(then) => match Agreed::place(layout) {
                 Some(Agreed::As(now)) => same(&then.erased, &now.erased) && then.ipados_gb.abs_diff(now.ipados_gb) <= 1 && then.bytes.abs_diff(now.bytes) <= 1_000_000_000,
                 _ => false,
@@ -176,6 +183,11 @@ mod tests {
         // Nothing says where it goes: everything after iOS would go.
         assert!(!agreed.holds(&layout(96, vec![part("BOOT", 1), part("Debian", 31)], None)));
         assert!(Agreed::place(&layout(128, vec![], None)).is_none());
+        // The room this run made: the own system at the size it was given.
+        let made = Agreed::Made { ipados_gb: 64 };
+        assert!(made.holds(&layout(64, vec![], None)) && made.holds(&layout(63, vec![], None)));
+        assert!(!made.holds(&layout(96, vec![], None)), "another size than was made");
+        assert!(!made.holds(&layout(64, vec![part("Debian", 64)], None)), "something would go");
         // Beside: only where nothing is erased.
         assert!(!Agreed::Beside.holds(&then));
         assert!(Agreed::Beside.holds(&layout(96, vec![part("BOOT", 1), part("Debian", 31)], goes(31_000_000_000, None))));

@@ -6969,3 +6969,49 @@ fn a_round_from_the_install_system_is_the_buttons_run_on_the_command_line() {
     let (flow, _) = step(app, not_prepared(Options::default()), Event::Continue);
     assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Install), by_hand: false, awaits_start: false, .. }) && !flow.hand_waits());
 }
+
+// ---- The room a run made ----
+
+#[test]
+fn room_made_in_this_run_is_agreed_as_made() {
+    use agreed::Agreed;
+    let app = App::Installer;
+    let settles = |flow: Flow| Flow { options: Options { settles_storage: true, ..flow.options.clone() }, ..flow };
+    let resized = |flow: Flow| steps_in(app, flow, vec![Event::SetIpadosBytes(63_500_000_000), Event::Approve(true), Event::Continue, Event::SplitFinished { ok: true }]).0;
+    let done = resized(settles(split_flow(fresh())));
+    assert!(matches!(done.state, State::SplitDone { .. }));
+    assert_eq!(done.agreed.as_ref().map(|a| (&a.device, &a.agreed)), Some((&ipad6().id, &Agreed::Made { ipados_gb: 64 })));
+    // On to the install: the room as made is not asked again.
+    let (flow, _) = steps_in(app, done.clone(), vec![Event::Continue, Event::Detached { id: ipad6().id }, dfu(ipad6())]);
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }) && flow.agreed.is_some(), "{:?}", flow.state);
+    let made = Layout { ipados_gb: 63, ..disk(64, vec![], None) };
+    let (held, _) = step(app, flow.clone(), Event::EnvRead { device: ipad6().id, layout: made.clone() });
+    assert!(held.agreed_holds && !held.storage_changed && held.agreed.is_none());
+    assert!(matches!(held.state, State::CreateAccount { env: Some(_), erase_approved: false, .. }));
+    assert!(held.write_waiting || held.approval.as_deref().and_then(|a| a.place.as_ref()) == Some(&made));
+    // Another storage than was made (another size, something that would
+    // go): said, asked, and nothing of it approved.
+    for other in [disk(96, vec![], None), disk(64, vec![part("BOOT", 1), part("Debian", 63)], Some(1))] {
+        let (asked, e) = step(app, flow.clone(), Event::EnvRead { device: ipad6().id, layout: other });
+        assert!(!asked.agreed_holds && asked.storage_changed && asked.agreed.is_none(), "{:?}", asked.state);
+        assert!(!matches!(asked.state, State::CreateAccount { erase_approved: true, .. }) && !e.contains(&Effect::StartInstall(account())));
+    }
+    // For another device never; gone with any way back.
+    let (other, _) = step(app, flow.clone(), Event::EnvRead { device: ipad7().id, layout: made });
+    assert!(other == flow);
+    let (back, _) = steps_in(app, done.clone(), vec![Event::Detached { id: ipad6().id }, dfu(ipad6())]);
+    assert!(matches!(back.state, State::CreateAccount { .. }) && back.agreed.is_some(), "DFU mode by hand goes on to the install");
+    let (back, _) = steps_in(app, back, vec![Event::Timeout, Event::Retry]);
+    assert!(matches!(back.state, State::Found { .. }) && back.agreed.is_none(), "start over: {:?}", back.state);
+    let _ = done;
+    // A storage that was so already is the room as made, too.
+    let (same, _) = steps_in(app, settles(split_flow(split_before())), vec![Event::SetIpadosBytes(64 * GB), Event::Approve(true), Event::Continue, Event::Continue, Event::SplitUnchanged, Event::SplitFinished { ok: true }]);
+    assert_eq!(same.agreed.as_ref().map(|a| &a.agreed), Some(&Agreed::Made { ipados_gb: 64 }));
+    // A split this run didn't confirm (found running), a run that only
+    // makes room, and the window agree on nothing.
+    let (reopened, _) = steps_in(app, settles(Flow::new()), vec![Event::Started, Event::SplitRunning { device: ipad6(), omarchy_gb: 32 }, Event::SplitFinished { ok: true }]);
+    assert!(matches!(reopened.state, State::SplitDone { .. }) && reopened.agreed.is_none());
+    let room = Flow { options: Options { settles_storage: true, only_room: true, ..Options::default() }, ..split_flow(fresh()) };
+    assert!(resized(room).agreed.is_none());
+    assert!(resized(split_flow(fresh())).agreed.is_none());
+}
