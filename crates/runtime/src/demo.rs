@@ -407,7 +407,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     let listed = !one_app && !asks_system && system.is_some();
     // (The iPad 6 and the Apple TV 4K start their ramdisk through Pongo.)
     let through_pongo = Some(vec!["j71b".to_owned(), "j105a".to_owned()]);
-    let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ramdisk_through_pongo: through_pongo, ..Flow::new() };
+    let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ramdisk_through_pongo: through_pongo, touch_id_boards: Some(vec!["j71b".to_owned()]), ..Flow::new() };
     // The Options as the run was started with, as the driver hands them on.
     flow.options = given.clone();
     RAMDISK_ROUTE.with(|route| route.set(given.recommend_named));

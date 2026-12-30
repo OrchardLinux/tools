@@ -7050,3 +7050,18 @@ fn a_release_for_a_system_no_longer_chosen_is_dropped() {
     let (flow, _) = steps_in(app, Flow::new(), vec![Event::Started, Event::Space(needs(8)), Event::Release(release("Omarchy A", "0.6.4"))]);
     assert!(flow.release.is_some() && flow.space.minimum_gb() == 8);
 }
+
+// ---- Touch ID's calibration ----
+
+#[test]
+fn the_flow_knows_whether_touch_ids_calibration_goes_with_the_own_system() {
+    let found = |boards: Option<Vec<String>>, device: Device| steps_in(App::Installer, Flow { touch_id_boards: boards, ..Flow::new() }, vec![Event::Started, seen(device, UsbMode::Normal)]).0;
+    let told = Some(vec!["j71b".to_owned(), "n71".to_owned()]);
+    assert!(found(told.clone(), ipad6()).touch_id_calibrated());
+    assert!(!found(told.clone(), xr()).touch_id_calibrated(), "no Touch ID to calibrate");
+    assert!(!found(None, ipad6()).touch_id_calibrated(), "not told");
+    // The board's, whatever the mode and the screen; nothing without a device.
+    let (flow, _) = steps_in(App::Installer, found(told.clone(), ipad6()), vec![Event::Skip, Event::ConfirmSkip, dfu(ipad6())]);
+    assert!(matches!(flow.state, State::CreateAccount { .. }) && flow.touch_id_calibrated());
+    assert!(!Flow { touch_id_boards: told, ..Flow::new() }.touch_id_calibrated());
+}

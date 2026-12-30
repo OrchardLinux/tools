@@ -1118,6 +1118,8 @@ impl<O: Observer> Driver<O> {
         start.download_boards = crate::download_boards(&catalog);
         // The boards whose ramdisk start takes any device (through Pongo).
         start.ramdisk_through_pongo = Some(crate::ramdisk_through_pongo(&catalog));
+        // The boards whose Touch ID calibration goes with their own system.
+        start.touch_id_boards = Some(crate::touch_id_boards(&catalog));
         // The iPad's copy of a split's record is read whenever it is found
         // running iPadOS (split_check); the launcher's flow ignores it.
         start.split_checks = true;
