@@ -18,37 +18,37 @@ struct Pin {
 }
 
 /// Orchard's external worker for entry and firmware key acquisition,
-/// orchard-worker-v0.1.6: sizes and checksums from the release's
+/// orchard-worker-v0.1.7: sizes and checksums from the release's
 /// `SHA256SUMS`.
-const RELEASE: &str = "https://github.com/OrchardLinux/gaster/releases/download/orchard-worker-v0.1.6";
+const RELEASE: &str = "https://github.com/OrchardLinux/gaster/releases/download/orchard-worker-v0.1.7";
 const PINS: &[Pin] = &[
     Pin {
         os: "macos",
         arch: "aarch64",
         asset: "gaster-worker-macos-aarch64",
-        size: 91056,
-        hash: "0b9e0b14249dfd2008fb0caf5918ab1ad006839a26ed3b0fb3278bbd268acd3a",
+        size: 91072,
+        hash: "05cc339c93b4c9530a0e9c92c9bd3bfb688413523ff8ee1df0d71306db033df2",
     },
     Pin {
         os: "macos",
         arch: "x86_64",
         asset: "gaster-worker-macos-x86_64",
-        size: 62160,
-        hash: "a9220735c3bab0c4433bc130010a18696363e2545f2f5b989e00b5d49b16875d",
+        size: 62192,
+        hash: "be26eb4994173e761f9f600285510c5bbb37eaf19064d6d5de3feb2d0b3c65d4",
     },
     Pin {
         os: "linux",
         arch: "aarch64",
         asset: "gaster-worker-linux-aarch64",
-        size: 40440,
-        hash: "59ebd2753cb0243a6fdddd60683abf5929e25cbadacb1684ffb516695a61fa9c",
+        size: 40480,
+        hash: "7da619fc2d1815b48887a1472ba3f146b0250b596104f9fd262216b4e41ad70a",
     },
     Pin {
         os: "linux",
         arch: "x86_64",
         asset: "gaster-worker-linux-x86_64",
-        size: 47496,
-        hash: "4df8bdd4e4d4a457bb948c52b1667a958eef7c0d09482629604d71c0b804117d",
+        size: 47528,
+        hash: "d5d450522051b548a0a230f89e5f7ff4ff5163e20c8c45ee8d85e75180ed96f7",
     },
 ];
 
