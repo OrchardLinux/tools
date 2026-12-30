@@ -703,7 +703,8 @@ pub mod tests {
     }
 
     pub fn device() -> Device {
-        let mut device = orchard_runtime::demo::device();
+        // (Not the played case's device: another test may play one now.)
+        let mut device = orchard_runtime::demo::the_ipad();
         device.os = OsVersion::Exact(orchard_flow::Version(16, 5, 0));
         device
     }

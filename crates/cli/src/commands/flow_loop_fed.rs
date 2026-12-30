@@ -98,7 +98,7 @@ fn started() -> Flow {
 
 /// The ramdisk's resize under way.
 fn resizing() -> Flow {
-    let mut device = orchard_runtime::demo::device();
+    let mut device = orchard_runtime::demo::the_ipad();
     device.os = orchard_flow::OsVersion::Exact(orchard_flow::Version(16, 5, 0));
     device.routes.access.insert(0, orchard_flow::Access { named: false, helper: Helper::Ramdisk, versions: vec![(orchard_flow::Version(12, 0, 0), None)] });
     let mut flow = started();
@@ -148,7 +148,7 @@ fn a_cancel_that_was_taken_says_so() {
 /// is still there or not.
 #[test]
 fn the_iphone_5_back_in_ios_ends_with_why_the_install_failed() {
-    let mut device = orchard_runtime::demo::device();
+    let mut device = orchard_runtime::demo::the_ipad();
     device.board = "n42".into();
     let mut failed = started();
     failed.install_problem = Some("the write stopped at 41%".into());
@@ -180,7 +180,7 @@ fn leaving_tells_the_flow_once() {
 /// device: here the app being put on the device.
 #[test]
 fn esc_leaves_a_step_that_waits_for_something_else_than_a_device() {
-    let device = orchard_runtime::demo::device();
+    let device = orchard_runtime::demo::the_ipad();
     let mut putting = started();
     putting.at = Some((device.id.clone(), UsbMode::Normal));
     putting.state = State::HelperInstalling { device };
@@ -204,7 +204,7 @@ fn a_script_with_no_device_is_told_so() {
     assert_eq!((e.code, e.message.as_str()), (Code::NoDevice, "no iPhone or iPad is connected"));
     assert!(took > Duration::from_secs(3) && took < Duration::from_secs(8), "{took:?}");
     // One that comes within that moment is taken.
-    let device = orchard_runtime::demo::device();
+    let device = orchard_runtime::demo::the_ipad();
     let mut several = connect.clone();
     several.state = State::Several { devices: vec![orchard_flow::Seen { device: device.clone(), mode: UsbMode::Normal }, orchard_flow::Seen { device: orchard_flow::Device { id: orchard_flow::DeviceId("beef".into()), ..device }, mode: UsbMode::Normal }] };
     // Several: a script names one.

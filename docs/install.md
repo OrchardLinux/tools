@@ -236,12 +236,21 @@ orchard --json install NAME --yes --no-ssh \
 - **A device that needs a board of its own to start** (iPhone XR and the
   other A12 devices): the run says so, and later waits for the
   device in pwned DFU mode, which you bring it into with that board.
-- **More than one iPhone or iPad is connected**: nothing goes on until only
-  one is. `--ecid` or `--location` names the one a run is for, and
+- **More than one iPhone or iPad is connected**: at a terminal the run asks
+  once which one ("Device"), with what each runs. It says "Reading the
+  connected devices" until each has said which one it is, for six seconds
+  at most; one that stays silent (locked, not trusted) is listed greyed.
+  The other devices can stay plugged in: only a start that takes the first
+  device it finds (palera1n, checkra1n as the start, the ramdisk through
+  Pongo) asks for them to be unplugged, at that moment and by name. A
+  device plugged in later never takes the run from the one it is for.
+  Without a terminal nothing goes on until only one is connected.
+  `--ecid` or `--location` names the one a run is for, and
   `--device BOARD` the attached device of that board (`orchard install
   --disk --device tank`: the Fire TV Stick, whatever else is connected);
-  then no other is found or started, but two connected still stop it
+  then no other is found or started
   ([devices.md](devices.md#one-device-for-install-and-launch)).
+  `--demo=devices` plays two devices.
 - **Another orchard works on the device**: it is shown as in use, and the
   run goes on when that has finished ([devices.md](devices.md#session)).
 - `--wait SECONDS` ends the run with exit status 3 when no device shows up

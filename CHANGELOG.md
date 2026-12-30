@@ -46,6 +46,16 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   shown as bars, the disk file is a key under it (`d`), beside install,
   resize and erase, which always stand in the same order, greyed where they
   can't be taken.
+- With more than one device connected, `orchard install`, `launch`, `dfu
+  enter` and `resize` ask once which one, in one list with what each runs
+  ("iPad Air  iPadOS 12.5.5", "iPhone 4s  Omarchy A"). The run no longer
+  takes the first device it identifies and throws its questions away when
+  the second one answers: it says "Reading the connected devices" until
+  each has said which one it is, for six seconds at most (one that stays
+  silent is listed greyed). After the pick the other device can stay
+  plugged in; only a start that takes any device (palera1n, checkra1n as
+  the start, the ramdisk through Pongo) asks to unplug it, by its name. A
+  device plugged in later never takes the run from the one it is for.
 - Where the install system can't read the device's storage (an iPhone 4s),
   the run no longer ends with "Something went wrong while writing it": the
   storage question comes back with only the disk file to take, and the

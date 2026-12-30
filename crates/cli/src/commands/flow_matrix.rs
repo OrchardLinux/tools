@@ -10,7 +10,7 @@ fn opts() -> Options {
 }
 
 fn dev() -> Device {
-    let mut device = orchard_runtime::demo::device();
+    let mut device = orchard_runtime::demo::the_ipad();
     device.os = OsVersion::Exact(orchard_flow::Version(16, 5, 0));
     device
 }

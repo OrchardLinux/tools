@@ -1026,6 +1026,7 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
         settles_storage: true,
         leaves_recovery: true,
         reconnects: true,
+        picks_device: true,
         ..chosen.unwrap_or_else(|| given.options.clone())
     };
     let secret = |path: &Option<std::path::PathBuf>| path.as_ref().map(install::read_secret).transpose().map(|read| read.filter(|text| !text.is_empty()));
@@ -1160,6 +1161,7 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
             settles_storage: true,
             leaves_recovery: true,
             reconnects: true,
+            picks_device: true,
             ..chosen.unwrap_or_default()
         };
         let mut driver = install::driver_options(App::Launcher, global, args.index.as_deref().map(install::index_for), None, boot, args.busy_cpu, args.m1n1.as_deref(), None, None, None, options);
@@ -1263,7 +1265,7 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
 /// The launcher's flow up to DFU mode, where nothing is started, in a
 /// frame that is there already.
 pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, demo: bool) -> Ended {
-    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, quiet_fetches: true, ..Default::default() };
+    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, picks_device: true, quiet_fetches: true, ..Default::default() };
     let driver = install::driver_options(orchard_flow::App::Launcher, global, None, None, None, false, None, None, None, None, options);
     let program = Program { app: orchard_flow::App::Launcher, answers: flow_view::Answers::default(), ends: flow_view::EndsAt::Dfu, demo, ready: 0 };
     play(ui, &program, driver, wait).0
@@ -1313,7 +1315,7 @@ mod tests {
         let mut options = driver::Options::new(app);
         options.asks_system = true;
         options.cache = std::env::temp_dir().join(format!("orchard-flow-loop-{}", std::process::id()));
-        options.flow_options = orchard_flow::Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
+        options.flow_options = orchard_flow::Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, picks_device: true, quiet_fetches: true, ..Default::default() };
         (program, options)
     }
 
@@ -1437,6 +1439,27 @@ mod tests {
                 "│  ○ Skip this step                 only if this iPhone ha…",
             ]
         );
+    }
+
+    /// `--demo=devices`: two devices on USB, the second known three
+    /// seconds after the first. Nothing is said or asked of the first
+    /// meanwhile; then the one question, with both, and no warning.
+    #[test]
+    fn two_devices_are_asked_about_once_and_the_first_is_not_taken_meanwhile() {
+        let script = [("ORCHARD_DEMO_SECOND", "1")];
+        // Picked: the run is the iPad's, and the phone is never mentioned
+        // on the way to the install by the patched iBSS.
+        let steps: Vec<(&str, &str)> = [("Reading the connected devices", ""), ("◆  Device", DOWN), ("● iPad", "\r")].into_iter().chain(TO_DFU).chain([("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("effect:BootInstallEnv", "")]).collect();
+        let played = plays_as(terminal(), &script, &steps);
+        eprintln!("{}", played.shown.join("\n"));
+        let shown = played.shown.join("\n");
+        assert!(shown.contains("◇  Device\n│  iPad"), "{shown}");
+        // Nothing was read or chosen for the phone before the question
+        // (the iPad's system comes after its pick).
+        assert!(!played.effects.iter().any(|e| matches!(e, Effect::ReadStorage(_))), "{:#?}", played.effects);
+        for never in ["More than one device", "ipados", "linux", "iPhone 4s", "Unplug"] {
+            assert!(!shown.contains(never), "{never}: {shown}");
+        }
     }
 
     /// The stick's program: the board named, as `--demo=firetv` has it.

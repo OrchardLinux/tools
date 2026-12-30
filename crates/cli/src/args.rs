@@ -464,6 +464,8 @@ pub enum DemoInstall {
     Lost,
     /// An iPhone 5: 32-bit, started from its own iOS
     Phone32,
+    /// Two devices connected, the second known three seconds later
+    Devices,
     /// An iPhone 4s whose storage can't be read: a disk file instead
     Unreadable,
     /// A Fire TV Stick: all of its storage

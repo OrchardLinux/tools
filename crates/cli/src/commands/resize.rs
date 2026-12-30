@@ -351,6 +351,7 @@ fn by_flow(global: &Global, args: &Args, ramdisk: bool, started: Instant) -> Res
         asks_passcode_history: true,
         leaves_recovery: true,
         reconnects: true,
+        picks_device: true,
         quiet_fetches: true,
         ..Default::default()
     };
