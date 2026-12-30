@@ -337,6 +337,7 @@ fn by_flow(global: &Global, args: &Args, ramdisk: bool, started: Instant) -> Res
         asks_passcode_history: true,
         leaves_recovery: true,
         reconnects: true,
+        quiet_fetches: true,
         ..Default::default()
     };
     let driver = super::install::driver_options(App::Installer, global, None, None, None, false, None, None, None, None, options);

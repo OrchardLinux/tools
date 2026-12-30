@@ -177,6 +177,8 @@ pub enum StepId {
     IosVersion,
     Usbmuxd,
     DiskExists,
+    /// A file the step waits for couldn't be fetched: once more, or leave.
+    FetchFailed,
     DfuWay,
     DfuList,
     DfuFailed,
@@ -543,7 +545,7 @@ impl Cx<'_> {
 pub fn view(flow: &Flow, program: &Program, local: &Local) -> Step {
     let cx = Cx { flow, program, local };
     let mut step = match stops(&cx) {
-        Some(end) => Step::ends(end),
+        Some(step) => step,
         None => screen(&cx),
     };
     step_device::around(&cx, &mut step);
@@ -552,17 +554,31 @@ pub fn view(flow: &Flow, program: &Program, local: &Local) -> Step {
 
 /// What ends a run whatever the state: a download that failed for good,
 /// the device held by another orchard.
-fn stops(cx: &Cx) -> Option<End> {
+fn stops(cx: &Cx) -> Option<Step> {
     let flow = cx.flow;
-    if let Some((asset, cause, why)) = flow.failed_asset() {
-        let (title, text) = cause.copy(&asset.what());
-        let code = if cause == orchard_flow::Cause::Network { Code::Network } else { Code::Io };
-        return Some(End::Failed(Error::new(code, format!("{title}. {text}")).hint(format!("{asset:?}: {why}"))));
+    // A file the present step waits for: once more, or the run ends with
+    // it. One that nothing waits for is the flow's to fetch again.
+    if let Some((error, title, text)) = fetch_failed(cx) {
+        // Nobody answers: it ends the run.
+        if cx.program.answers.script || cx.yes() {
+            return Some(Step::ends(End::Failed(error)));
+        }
+        let key = format!("fetch failed {}", error.hint.as_deref().unwrap_or_default());
+        return Some(Step::new(StepId::FetchFailed, key).ask(Ask::Pick { title: title.to_owned(), told: vec![text], names: vec!["Try again".into(), "Leave".into()] }));
     }
     let refusal = flow.lock_refused.as_ref()?;
     let (said, hint) = refusal.split_once('\n').unwrap_or((refusal, ""));
     let error = Error::new(Code::Locked, said);
-    Some(End::Failed(if hint.is_empty() { error } else { error.hint(hint) }))
+    Some(Step::ends(End::Failed(if hint.is_empty() { error } else { error.hint(hint) })))
+}
+
+/// The file that failed and that the present step waits for: how the run
+/// ends with it, and what is said of it.
+fn fetch_failed(cx: &Cx) -> Option<(Error, &'static str, String)> {
+    let (asset, cause, why) = cx.flow.waited_failure()?;
+    let (title, text) = cause.copy(&asset.what());
+    let code = if cause == orchard_flow::Cause::Network { Code::Network } else { Code::Io };
+    Some((Error::new(code, format!("{title}. {text}")).hint(format!("{asset:?}: {why}")), title, text))
 }
 
 fn screen(cx: &Cx) -> Step {
@@ -602,6 +618,11 @@ pub fn act(flow: &Flow, program: &Program, local: &Local, step: &Step, answer: A
         return Act::default();
     }
     match step.id {
+        FetchFailed => match (answer, fetch_failed(&cx)) {
+            (Answer::Row(0), _) => Act::send([Event::RetryAssets]),
+            (_, Some((error, ..))) => Act::ends(self::End::Failed(error)),
+            (_, None) => Act::default(),
+        },
         Connect | Device | Usbmuxd | DiskExists | Wait | End => step_device::act(&cx, step, answer),
         System | Version => step_system::act(&cx, step, answer),
         Wish | SkipConfirm | EraseOwn | Route | PasscodeHistory | IosVersion => step_found::act(&cx, step, answer),
@@ -777,14 +798,37 @@ pub mod tests {
     }
 
     #[test]
-    fn a_failed_download_and_a_held_device_end_the_run() {
+    fn a_held_device_ends_the_run() {
         let mut held = flow(State::Connect);
         held.lock_refused = Some("the device is in use by orchard load\nWait for it".into());
         let Some(End::Failed(e)) = view(&held, &program(App::Installer), &Local::default()).end else { panic!() };
         assert_eq!((e.code, e.message.as_str(), e.hint.as_deref()), (Code::Locked, "the device is in use by orchard load", Some("Wait for it")));
-        let mut failed = flow(State::Connect);
-        failed.assets.set(Asset::RootImage, orchard_flow::AssetState::Failed(orchard_flow::Cause::Network, "timed out".into()));
-        let Some(End::Failed(e)) = view(&failed, &program(App::Installer), &Local::default()).end else { panic!() };
+    }
+
+    /// A file that couldn't be fetched ends nothing while no step waits
+    /// for it. Where one does, it is said, with "Try again" and leaving;
+    /// with nobody to answer it ends the run as it did.
+    #[test]
+    fn a_failed_download_is_said_where_a_step_waits_for_it() {
+        let lost = orchard_flow::AssetState::Failed(orchard_flow::Cause::Network, "timed out".into());
+        let mut ahead = flow(State::Connect);
+        ahead.assets.set(Asset::RootImage, lost.clone());
+        let shown = view(&ahead, &program(App::Installer), &Local::default());
+        assert!(shown.end.is_none() && shown.id == StepId::Connect, "{shown:?}");
+        let mut waited = flow(State::Installing { device: device(), percent: 0, link: orchard_flow::Link::Up, streamed: false, step: None });
+        waited.assets.set(Asset::RootImage, lost);
+        let shown = view(&waited, &program(App::Installer), &Local::default());
+        let Ask::Pick { title, names, .. } = &shown.ask else { panic!("{shown:?}") };
+        assert_eq!((title.clone(), names.as_slice()), ("A download didn't work".to_owned(), ["Try again".to_owned(), "Leave".to_owned()].as_slice()));
+        let again = act(&waited, &program(App::Installer), &Local::default(), &shown, Answer::Row(0));
+        assert_eq!((again.send, again.end.is_none()), (vec![Event::RetryAssets], true));
+        for answer in [Answer::Row(1), Answer::Left] {
+            let Some(End::Failed(e)) = act(&waited, &program(App::Installer), &Local::default(), &shown, answer).end else { panic!() };
+            assert_eq!(e.code, Code::Network);
+        }
+        let mut unattended = program(App::Installer);
+        unattended.answers.yes = true;
+        let Some(End::Failed(e)) = view(&waited, &unattended, &Local::default()).end else { panic!() };
         assert_eq!(e.code, Code::Network);
     }
 }

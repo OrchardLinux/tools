@@ -976,6 +976,8 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
     };
     // How this program asks: each of these is the terminal's, not a choice.
     let options = orchard_flow::Options {
+        // A file nothing waits for is fetched again without a word.
+        quiet_fetches: true,
         wait_for_start: true,
         from_proxy: true,
         restart_linux: true,
@@ -1097,6 +1099,8 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         };
         // The terminal's ways of asking, and for an install in the same run.
         let options = orchard_flow::Options {
+            // A file nothing waits for is fetched again without a word.
+            quiet_fetches: true,
             wait_for_start: true,
             restart_linux: install::restarts_linux(args),
             asks_linux_password: true,
@@ -1197,7 +1201,7 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
 /// The launcher's flow up to DFU mode, where nothing is started, in a
 /// frame that is there already.
 pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, demo: bool) -> Ended {
-    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, ..Default::default() };
+    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, quiet_fetches: true, ..Default::default() };
     let driver = install::driver_options(orchard_flow::App::Launcher, global, None, None, None, false, None, None, None, None, options);
     let program = Program { app: orchard_flow::App::Launcher, answers: flow_view::Answers::default(), ends: flow_view::EndsAt::Dfu, demo, ready: 0 };
     play(ui, &program, driver, wait).0
@@ -1247,7 +1251,7 @@ mod tests {
         let mut options = driver::Options::new(app);
         options.asks_system = true;
         options.cache = std::env::temp_dir().join(format!("orchard-flow-loop-{}", std::process::id()));
-        options.flow_options = orchard_flow::Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, ..Default::default() };
+        options.flow_options = orchard_flow::Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
         (program, options)
     }
 
@@ -1527,7 +1531,7 @@ mod room_tests {
     fn dfu_enter_ends_in_dfu_mode_and_starts_nothing() {
         let (mut program, mut options) = program_of(App::Launcher);
         program.ends = flow_view::EndsAt::Dfu;
-        options.flow_options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, ..Default::default() };
+        options.flow_options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
         let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("end:iPad is in DFU mode", "")];
         let played = plays_as((program, options), &[], &steps);
         assert!(played.done && played.starts == 1, "{:#?}", played.shown);
@@ -1544,7 +1548,7 @@ mod room_tests {
         let (mut program, mut options) = program_of(App::Installer);
         program.ends = flow_view::EndsAt::Room;
         options.asks_system = false;
-        options.flow_options = orchard_flow::Options { only_room: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, leaves_recovery: true, ..Default::default() };
+        options.flow_options = orchard_flow::Options { only_room: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
         let steps = [("◆  Access method", "\r"), ("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Enter apply", "64"), ("64 GB  −64 GB", "\r"), ("Resize iPadOS to 64 GB?", "\r"), ("end:restarting into iPadOS", "")];
         let played = plays_as((program, options), &[], &steps);
         assert!(played.done && played.starts == 1, "{:#?}", played.shown);
