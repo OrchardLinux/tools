@@ -357,30 +357,37 @@ fn choose_route(found: &Found, ui: &Ui) -> Result<&'static str> {
     // where it does; one in our ramdisk goes on there.
     let Some(device) = found.device.as_ref().filter(|_| found.ramdisk.is_none()) else { return Ok("ramdisk") };
     orchard_flow::set_device_model(device.model);
+    ask_route(ui, device, found.ios.is_some()).map(|helper| route_names(helper).1)
+}
+
+/// How `device` is resized: asked where more than one way fits it, the same
+/// question in `orchard resize` and in an install. `runs`: its own system
+/// runs and says its version.
+pub(super) fn ask_route(ui: &Ui, device: &orchard_flow::Device, runs: bool) -> Result<orchard_flow::Helper> {
     let mut choices = route_choices(device);
-    if found.ios.is_none() {
+    if !runs {
         // An app is put on a running iOS only.
         choices.retain(|h| needs(*h) == "DFU");
     }
     let Some(first) = choices.first() else {
-        return Err(Error::new(Code::Unsupported, format!("nothing resizes this {} with the iOS it runs", device.name)));
+        return Err(Error::new(Code::Unsupported, format!("nothing resizes this {} with the {} it runs", device.name, orchard_flow::device_os())));
     };
     if choices.len() == 1 || !ui.asks() {
         ui.say(&format!("Access by {}", route_names(*first).0));
-        return Ok(route_names(*first).1);
+        return Ok(*first);
     }
     // One in DFU or recovery mode doesn't say which iOS it has: the person
     // sees which one each method is for.
     let hint = |helper: orchard_flow::Helper| {
         let versions = device.routes.access.iter().find(|a| a.helper == helper).map(|a| a.versions.as_slice()).unwrap_or_default();
-        found.ios.is_none().then(|| works_on(versions)).flatten().unwrap_or_else(|| needs(helper).to_owned())
+        (!runs).then(|| works_on(versions)).flatten().unwrap_or_else(|| needs(helper).to_owned())
     };
     let rows: Vec<(String, String)> = choices
         .iter()
         .enumerate()
         .map(|(i, h)| (format!("{}{}", route_names(*h).0, if i == 0 { RECOMMENDED } else { "" }), hint(*h)))
         .collect();
-    ui.choose("Access method", &rows).map(|index| route_names(choices[index]).1).ok_or_else(left)
+    ui.choose("Access method", &rows).map(|index| choices[index]).ok_or_else(left)
 }
 
 #[derive(Serialize)]

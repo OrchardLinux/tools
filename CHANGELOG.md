@@ -19,7 +19,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   devices the storage comes first, so making room takes two rounds into DFU
   mode instead of three. It shows the boot partition, the new system and what
   stays or is erased, and asks for the password, the PIN and SSH one after
-  the other, with Esc to go back. How to sign in and start the system again
+  the other, with Esc to go back. Where more than one access method can make
+  room, it asks which, as `orchard resize` does. How to sign in and start the system again
   stands below the finished steps.
   Without a terminal and with `--json` it runs as before.
 - A system names its channels as it likes: the installers show its own names

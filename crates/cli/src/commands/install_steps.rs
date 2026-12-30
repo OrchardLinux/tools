@@ -810,12 +810,10 @@ fn leave(ui: &Ui, unit: &Unit) -> Error {
     Error::new(Code::Refused, SAID)
 }
 
-/// The way to make room: the one named, else the first that fits.
-fn helper_for(ui: &Ui, unit: &Unit, args: &InstallArgs, device: &Device) -> Result<Helper> {
-    if args.demo.is_some() {
-        return Ok(args.access_route().and_then(install::access_helper).unwrap_or(Helper::Ramdisk));
-    }
-    let mut choices = resize::route_choices(device);
+/// The way to make room: the one named, else the one chosen among those that
+/// fit, as `orchard resize` asks for it. `runs`: the device's own system runs.
+fn helper_for(ui: &Ui, unit: &Unit, args: &InstallArgs, device: &Device, runs: bool) -> Result<Helper> {
+    let choices = resize::route_choices(device);
     if let Some(helper) = args.access_route().and_then(install::access_helper) {
         if choices.contains(&helper) {
             return Ok(helper);
@@ -826,11 +824,13 @@ fn helper_for(ui: &Ui, unit: &Unit, args: &InstallArgs, device: &Device) -> Resu
         }
         ui.warn(&format!("{name} doesn't work on this {} with its {}, so another way is taken.", unit.word(), unit.os));
     }
-    // An app is put on a running iOS only.
-    if unit.found.as_ref().is_none_or(|found| found.ios.is_none()) && choices.iter().any(|helper| !helper.is_app()) {
-        choices.retain(|helper| !helper.is_app());
+    if args.yes {
+        // An app is put on a running system only.
+        if let Some(first) = choices.iter().find(|helper| runs || !helper.is_app()) {
+            return Ok(*first);
+        }
     }
-    choices.first().copied().ok_or_else(|| Error::new(Code::Unsupported, format!("nothing resizes this {} with the {} it runs", brief(&device.name), unit.os)))
+    resize::ask_route(ui, device, runs)
 }
 
 /// Makes the room, by the ramdisk or by an app on the device; it restarts
@@ -850,7 +850,13 @@ fn make_room(ui: &Ui, unit: &mut Unit, start: &Start, (name, space): (&str, Spac
         unit.device = Some(seen.device);
     }
     let device = unit.device.clone().expect("known by now");
-    let helper = helper_for(ui, unit, args, &device)?;
+    // Asked for once more from the install system, it doesn't run any more.
+    let runs = way != Way::Buttons
+        && match args.demo {
+            Some(case) => case != DemoInstall::Existing,
+            None => unit.found.as_ref().is_some_and(|found| found.ios.is_some()),
+        };
+    let helper = helper_for(ui, unit, args, &device, runs)?;
     // Everything on it can go instead, where it starts without its own.
     let whole = orchard_flow::rules::whole_ipad(&device) && !args.no_split;
     let erases = |layout: &Layout| -> Option<Vec<String>> {
@@ -1110,6 +1116,8 @@ fn pretend_unit(ui: &Ui, global: &Global, case: DemoInstall) -> Unit {
     let mut device = orchard_runtime::demo::device();
     if !device.arm {
         device.os = OsVersion::Exact(Version(16, 5, 0));
+        // As the data has it for this iPad; the app's demo goes without.
+        device.routes.access.push(orchard_flow::Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(12, 0, 0), None)] });
     }
     orchard_flow::set_device_model(device.model);
     let name = brief(&device.name).to_owned();
