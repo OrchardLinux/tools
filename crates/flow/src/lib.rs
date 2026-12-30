@@ -1336,6 +1336,14 @@ pub enum Event {
     /// [`Event::IpadosReady`], taken only if it is the device the flow is
     /// about. What the companion's worker sends.
     IpadosRead { device: DeviceId, layout: Layout },
+    /// A device in iOS on USB doesn't say which one it is, as a locked one
+    /// (the runtime asked it and got no answer), or None: no such device
+    /// any more (it answered, left, or changed its mode). Never one in
+    /// another mode, one another orchard holds, or one that answers.
+    Silent(Option<SilentAt>),
+    /// The reconnect by software of the device at this port is over
+    /// ([`Effect::Reconnect`]); `back`: usbmuxd has it again.
+    ReconnectEnded { port: String, back: bool },
     /// Something the helper on this device said (how far its split is,
     /// that it ended, that its connection is back): the event, taken only
     /// if that is the device the flow is about, or it is about none yet.
@@ -1438,6 +1446,11 @@ pub enum Effect {
     /// Read the storage of the running Linux of ours on this device
     /// ([`Event::StorageRead`]).
     ReadStorage(DeviceId),
+    /// Reconnect the silent device at this port without a hand on the
+    /// cable: its hub switches the port off and on, or it is reset where
+    /// no hub can ([`Event::ReconnectEnded`]). For that device alone, and
+    /// only while it is still silent in iOS and nobody else's.
+    Reconnect { port: String },
     /// Continue an interrupted split at exactly this container size (the
     /// approved one, or the size now), if the storage is still the one it was
     /// approved on (`splittable_bytes`); otherwise the companion refuses it.
@@ -1577,6 +1590,10 @@ pub struct Flow {
     /// device it finds (set by the runtime from the catalog); None: not
     /// told, and every board's is taken to ([`Flow::takes_any_device`]).
     pub ramdisk_through_pongo: Option<Vec<String>>,
+    /// A device in iOS that doesn't say which one it is, for a program that
+    /// reconnects such a device ([`Options::reconnects`]): what is being
+    /// done about it or asked of the person ([`Silent`], [`silent_text`]).
+    pub silent: Option<SilentDevice>,
     /// The boards whose Touch ID keeps its own calibration in the device's
     /// own system (set by the runtime from the catalog: the chip and the
     /// home button say so): erasing that system takes it along
@@ -1780,6 +1797,62 @@ pub struct Flow {
     /// form, which opens with it: nobody answers twice, and the command
     /// line, which asks once, goes on with it.
     pub answered: Option<(Device, Account)>,
+}
+
+/// A device in iOS on USB that doesn't say which one it is, as the runtime
+/// sees it ([`Event::Silent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilentAt {
+    /// Where it is on USB.
+    pub port: String,
+    /// What USB calls it ("iPhone", "iPad"), where it says.
+    pub product: Option<String>,
+    /// This computer's usbmuxd answers and doesn't have it, and didn't a
+    /// moment before either: it gave up on the device (as the Mac's does
+    /// on one that stays locked for some minutes), and no unlocking is
+    /// heard before it is plugged in again.
+    pub dropped: bool,
+}
+
+/// What is done about a silent device, or asked of the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silent {
+    /// It is being reconnected by software.
+    Reconnecting,
+    /// "Unlock your iPad and tap Trust."
+    Unlock,
+    /// The reconnect didn't bring it back: "Unlock your iPad, then unplug
+    /// the cable at the iPad and plug it back in."
+    Replug,
+}
+
+/// The silent device the flow knows of ([`Flow::silent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilentDevice {
+    pub port: String,
+    pub product: Option<String>,
+    pub what: Silent,
+    /// A reconnect was tried since usbmuxd last gave up on it: once each
+    /// time it is given up on, not again while it stays so.
+    pub tried: bool,
+}
+
+impl SilentDevice {
+    /// The device's word: "iPhone", "iPod", else "iPad".
+    pub fn word(&self) -> &str {
+        self.product.as_deref().map(str::trim).filter(|p| matches!(*p, "iPhone" | "iPod")).unwrap_or("iPad")
+    }
+
+    /// What the person is told (None while it is reconnected: nothing to
+    /// do), and the line that waits under it.
+    pub fn text(&self) -> (Option<String>, String) {
+        let word = self.word();
+        match self.what {
+            Silent::Reconnecting => (None, format!("Reconnecting your {word}")),
+            Silent::Unlock => (Some(format!("Unlock your {word} and tap **Trust**.")), format!("Waiting for your {word}")),
+            Silent::Replug => (Some(format!("Unlock your {word}, then unplug the cable at the {word} and plug it back in.")), format!("Waiting for your {word}")),
+        }
+    }
 }
 
 /// The password a running Linux of ours asks for before this computer may
@@ -2467,7 +2540,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -4025,6 +4098,43 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
             }
             Ok((flow, Vec::new()))
         }
+        // A device in iOS that doesn't say which one it is. For a program
+        // that reconnects such a device, while the flow works on none: one
+        // usbmuxd gave up on is reconnected by software, once each time it
+        // is given up on; else, and after it, the person unlocks it; where
+        // the reconnect didn't bring it back, they replug it.
+        Event::Silent(at) => {
+            let asks = flow.options.reconnects && flow.lock_refused.is_none() && matches!(flow.state, State::Connect | State::Several { .. });
+            let Some(at) = at.filter(|_| asks) else {
+                flow.silent = None;
+                return Ok((flow, Vec::new()));
+            };
+            let mut out = Vec::new();
+            let before = flow.silent.take().filter(|known| known.port == at.port);
+            let (was, tried) = before.map_or((Silent::Unlock, false), |known| (known.what, known.tried));
+            let (what, tried) = match (at.dropped, was, tried) {
+                // Under way: its end says what comes next.
+                (_, Silent::Reconnecting, _) => (Silent::Reconnecting, true),
+                (true, _, false) => {
+                    out.push(Effect::Reconnect { port: at.port.clone() });
+                    (Silent::Reconnecting, true)
+                }
+                // Tried, and still given up on: not again.
+                (true, was, true) => (was, true),
+                // usbmuxd has it: it only has to be unlocked. The next
+                // time it is given up on is tried again.
+                (false, _, _) => (Silent::Unlock, false),
+            };
+            flow.silent = Some(SilentDevice { port: at.port, product: at.product, what, tried });
+            Ok((flow, out))
+        }
+        Event::ReconnectEnded { port, back } => {
+            if let Some(known) = flow.silent.as_mut().filter(|known| known.port == port && known.what == Silent::Reconnecting) {
+                // Back: unlocked, it answers. Not back: only the plug does it.
+                (known.what, known.tried) = if back { (Silent::Unlock, false) } else { (Silent::Replug, true) };
+            }
+            Ok((flow, Vec::new()))
+        }
         // A release that names the choice it was read for: only the one
         // that still stands.
         Event::ReleaseOf { system, space, release } => {
@@ -4445,6 +4555,10 @@ fn settle_storage(app: App, flow: &mut Flow, effects: &mut Vec<Effect>) {
         flow.agreed = None;
     }
     // The install system started again reads the storage again.
+    // A silent device is one the flow works on none beside.
+    if !matches!(flow.state, State::Connect | State::Several { .. }) {
+        flow.silent = None;
+    }
     let restarted = effects.iter().any(|e| matches!(e, Effect::BootInstallEnv(_)));
     if restarted || !matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. }) {
         flow.agreed_holds = false;

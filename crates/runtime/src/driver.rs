@@ -373,6 +373,7 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         linux_at: Default::default(),
         cache: options.cache.clone(),
         app_options: flow_options,
+        held_elsewhere: Vec::new(),
         approval: None,
         split_approval: None,
         orchard_pinned: options.orchard_pinned,
@@ -556,6 +557,9 @@ struct Driver<O: Observer> {
     /// The Options as they start; the environment's switches count until
     /// the user changes one.
     app_options: orchard_flow::Options,
+    /// The ports other work holds, as last looked: nothing there is
+    /// reconnected.
+    held_elsewhere: Vec<String>,
     /// What the install worker was last handed (`Flow::approval`).
     approval: Option<orchard_flow::agreed::Approval>,
     /// What the companion's worker was last handed (`Flow::split_approval`).
@@ -713,6 +717,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::InstallHelperAgain(_)
                     | Effect::RemoveHelper(_)
                     | Effect::EnterKdfu { .. }
+                    | Effect::Reconnect { .. }
             );
             if acts_on_device && refused {
                 self.observer.problem(&format!("device lock: skipped {effect:?}"));
@@ -809,6 +814,33 @@ impl<O: Observer> Driver<O> {
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
+                // The silent device at this port, reconnected without a hand
+                // on the cable. Looked at again first: only while it is
+                // still there in iOS, unlisted, and nobody else's.
+                Effect::Reconnect { port } => {
+                    let (events, held) = (self.events.clone(), self.held_elsewhere.contains(&port));
+                    std::thread::spawn(move || {
+                        use crate::silent::{self, Usb};
+                        let usb = silent::Host;
+                        let device = usb.at(&port);
+                        let back = match silent::may_reconnect(&usb, device.as_ref(), held) {
+                            true => {
+                                let device = device.expect("checked");
+                                let since = Instant::now();
+                                let (how, back) = silent::reconnect(&usb, &device, silent::BACK_WITHIN);
+                                orchard_cache::note!("{} usbmuxd gave up on the device at {port}: {how}; {} after {:.1} s", crate::install::stamp(), if back { "back" } else { "not back" }, since.elapsed().as_secs_f32());
+                                back
+                            }
+                            // No longer silent, gone, or someone else's:
+                            // nothing is done, and nothing is to replug.
+                            false => {
+                                orchard_cache::note!("{} the device at {port} is not reconnected: it is no longer silent in iOS, or other work holds it", crate::install::stamp());
+                                true
+                            }
+                        };
+                        let _ = events.send(Event::ReconnectEnded { port, back });
+                    });
+                }
                 // The storage of a running Linux of ours, as it lists it:
                 // read only, over the sign-in its restart uses. One that
                 // can't be read is said as such, and nothing is known of it.
@@ -1086,6 +1118,10 @@ impl<O: Observer> Driver<O> {
         let mut asking = std::collections::BTreeSet::new();
         let mut unresponsive = false;
         let unresponsive_after = unresponsive_after();
+        // The silent device the flow was last told of, and since when
+        // usbmuxd has been without it.
+        let mut silent_told: Option<orchard_flow::SilentAt> = None;
+        let mut given_up = crate::silent::GivenUp::default();
         // Since when each device in normal mode has been plugged in, and
         // which of them failed to answer: a device that was just plugged in
         // fails the first questions while usbmuxd and iPadOS set up, which
@@ -1285,6 +1321,24 @@ impl<O: Observer> Driver<O> {
                         if silent != unresponsive {
                             unresponsive = silent;
                             flow = self.feed(flow, Event::Unresponsive(silent));
+                        }
+                        // For a program that reconnects such a device: the
+                        // one in iOS that was asked and didn't answer (not
+                        // our ramdisk, not one this Mac holds back, not one
+                        // other work holds), and whether usbmuxd gave up on
+                        // it. The flow decides what is done about it.
+                        if flow.options.reconnects {
+                            let elsewhere: Vec<String> = self.held.elsewhere().map(str::to_owned).collect();
+                            let quiet = devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && !d.approval_pending && !elsewhere.contains(&d.location)).find(|d| {
+                                d.identity.udid.as_ref().is_some_and(|u| plugged.contains(u) && !watcher.knows(u) && failed.contains(u) && !self.in_ramdisk(u))
+                            });
+                            let now = quiet.map(|d| orchard_flow::SilentAt { port: d.location.clone(), product: d.product.clone(), dropped: given_up.on(&crate::silent::Host, d, Instant::now()) });
+                            given_up.keep(&now.iter().map(|at| at.port.as_str()).collect::<Vec<_>>());
+                            self.held_elsewhere = elsewhere;
+                            if now != silent_told {
+                                silent_told = now.clone();
+                                flow = self.feed(flow, Event::Silent(now));
+                            }
                         }
                         // usbmuxd: udev starts it when a device running iOS
                         // arrives, so it is asked once one has been there for

@@ -151,6 +151,14 @@ pub struct Options {
     /// the command line, whose run ends there. Off, Quit leaves it as it
     /// is (the window). The program's; SetOptions keeps it.
     pub leaves_recovery: bool,
+    /// A device in iOS that doesn't say which one it is (locked when it
+    /// was plugged in) and that this computer's usbmuxd gave up on is
+    /// reconnected by software, so that nobody has to unplug it
+    /// (`Flow::silent`, [`crate::Effect::Reconnect`]), and the person is
+    /// asked to unlock it, or to replug it where that didn't bring it
+    /// back. Off, such a device is only said not to respond, as in the
+    /// window. The program's; SetOptions keeps it.
+    pub reconnects: bool,
 }
 
 impl Options {
@@ -165,12 +173,13 @@ impl Options {
         self.asks_passcode_history = before.asks_passcode_history;
         self.settles_storage = before.settles_storage;
         self.leaves_recovery = before.leaves_recovery;
+        self.reconnects = before.reconnects;
     }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false, reconnects: false }
     }
 }
 

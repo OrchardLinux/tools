@@ -134,7 +134,17 @@ pub fn around(cx: &Cx, step: &mut Step) {
     if flow.boot_stalled {
         step.notices.push(Said { key: "stalled".into(), what: What::Warn(says(REPLUG)) });
     }
-    if flow.unresponsive && flow.usbmuxd.is_none() {
+    // A device in iOS that doesn't say which one it is (locked when it was
+    // plugged in): the flow reconnects it by software where usbmuxd gave up
+    // on it, and says what is asked of the person, to unlock it or, where
+    // that didn't bring it back, to replug it (`Flow::silent`).
+    if let Some(silent) = &flow.silent {
+        let (asked, waits) = silent.text();
+        if let Some(asked) = asked {
+            step.notices.push(Said { key: format!("silent {:?}", silent.what), what: What::Warn(asked) });
+        }
+        step.live = Some(super::flow_view::Live::Now(waits));
+    } else if flow.unresponsive && flow.usbmuxd.is_none() {
         step.notices.push(Said { key: "unresponsive".into(), what: What::Warn(orchard_runtime::usbmux::unresponsive_text_for(false).to_owned()) });
     }
     if matches!(flow.split_check, Some(SplitCheck::Locked)) && matches!(flow.state, State::Found { .. }) {
@@ -242,4 +252,33 @@ pub fn leave(cx: &Cx) -> Act {
         _ => "Nothing was changed".to_owned(),
     };
     Act { send: vec![Event::Quit], end: Some(End::Left(line)), ..Act::default() }
+}
+
+#[cfg(test)]
+mod silent_tests {
+    use super::super::flow_view::{self, tests::program, Live, Local, What};
+    use orchard_flow::{App, Flow, Silent, SilentDevice};
+
+    /// A device that doesn't say which one it is: what the flow says of
+    /// it, in the words the terminal always had.
+    #[test]
+    fn a_silent_device_is_said_as_the_flow_has_it() {
+        let shown = |what: Silent, product: &str| {
+            let mut flow = Flow::new();
+            flow.options.wait_for_start = true;
+            flow.silent = Some(SilentDevice { port: "0x1".into(), product: Some(product.into()), what, tried: false });
+            // (Not the general "isn't responding", which is the window's.)
+            flow.unresponsive = true;
+            let step = flow_view::view(&flow, &program(App::Installer), &Local::default());
+            let warned: Vec<String> = step.notices.iter().filter_map(|said| if let What::Warn(text) = &said.what { Some(text.clone()) } else { None }).collect();
+            let live = match step.live {
+                Some(Live::Now(text)) => text,
+                other => panic!("{other:?}"),
+            };
+            (warned, live)
+        };
+        assert_eq!(shown(Silent::Unlock, "iPad"), (vec!["Unlock your iPad and tap **Trust**.".to_owned()], "Waiting for your iPad".to_owned()));
+        assert_eq!(shown(Silent::Reconnecting, "iPhone"), (vec![], "Reconnecting your iPhone".to_owned()));
+        assert_eq!(shown(Silent::Replug, "iPhone"), (vec!["Unlock your iPhone, then unplug the cable at the iPhone and plug it back in.".to_owned()], "Waiting for your iPhone".to_owned()));
+    }
 }

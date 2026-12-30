@@ -964,6 +964,7 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
         asks_passcode_history: true,
         settles_storage: true,
         leaves_recovery: true,
+        reconnects: true,
         ..chosen.unwrap_or_else(|| given.options.clone())
     };
     let secret = |path: &Option<std::path::PathBuf>| path.as_ref().map(install::read_secret).transpose().map(|read| read.filter(|text| !text.is_empty()));
@@ -1083,6 +1084,7 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
             asks_passcode_history: true,
             settles_storage: true,
             leaves_recovery: true,
+            reconnects: true,
             ..chosen.unwrap_or_default()
         };
         let mut driver = install::driver_options(App::Launcher, global, args.index.as_deref().map(install::index_for), None, boot, args.busy_cpu, args.m1n1.as_deref(), None, None, None, options);
@@ -1172,7 +1174,7 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
 /// The launcher's flow up to DFU mode, where nothing is started, in a
 /// frame that is there already.
 pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, demo: bool) -> Ended {
-    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, ..Default::default() };
+    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, ..Default::default() };
     let driver = install::driver_options(orchard_flow::App::Launcher, global, None, None, None, false, None, None, None, None, options);
     let program = Program { app: orchard_flow::App::Launcher, answers: flow_view::Answers::default(), ends: flow_view::EndsAt::Dfu, demo, ready: 0 };
     play(ui, &program, driver, wait).0

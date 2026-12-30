@@ -7441,3 +7441,60 @@ fn nothing_is_resized_or_erased_by_a_split_that_was_not_confirmed() {
         "{resized} resized ({in_gb} in whole GB, {with_parts} with partitions going, {after_snapshot} after their snapshot), {refused} refused, {cancelled} cancelled, {kept} approvals kept through a refresh"
     );
 }
+
+// ---- A device in iOS that doesn't answer ----
+
+#[test]
+fn a_silent_device_is_reconnected_once_each_time_it_is_given_up_on() {
+    let app = App::Installer;
+    let asks = || steps_in(app, Flow { options: Options { reconnects: true, ..Options::default() }, ..Flow::new() }, vec![Event::Started]).0;
+    let at = |dropped: bool| Event::Silent(Some(SilentAt { port: "0x1100000".into(), product: Some("iPhone".into()), dropped }));
+    let said = |flow: &Flow| flow.silent.as_ref().map(|s| (s.what, s.text()));
+    // Locked when it was plugged in, and usbmuxd has it: asked to unlock.
+    let (flow, e) = step(app, asks(), at(false));
+    assert!(e.is_empty());
+    assert_eq!(said(&flow), Some((Silent::Unlock, (Some("Unlock your iPhone and tap **Trust**.".into()), "Waiting for your iPhone".into()))));
+    // usbmuxd gave up on it: reconnected by software first, nothing asked yet.
+    let (flow, e) = step(app, flow, at(true));
+    assert_eq!(e, vec![Effect::Reconnect { port: "0x1100000".into() }]);
+    assert_eq!(said(&flow), Some((Silent::Reconnecting, (None, "Reconnecting your iPhone".into()))));
+    // Once: seen again while that runs, nothing more goes out.
+    let (flow, e) = steps_in(app, flow, vec![at(true), at(false), at(true)]);
+    assert!(e.is_empty() && flow.silent.as_ref().is_some_and(|s| s.what == Silent::Reconnecting));
+    // It is back: unlock it. The next time it is given up on is tried again.
+    let (back, _) = step(app, flow.clone(), Event::ReconnectEnded { port: "0x1100000".into(), back: true });
+    assert_eq!(said(&back).map(|s| s.0), Some(Silent::Unlock));
+    let (again, e) = steps_in(app, back.clone(), vec![at(false), at(true)]);
+    assert_eq!(e, vec![Effect::Reconnect { port: "0x1100000".into() }]);
+    assert_eq!(said(&again).map(|s| s.0), Some(Silent::Reconnecting));
+    // Not back: unlock and replug, and no second try while it stays so.
+    let (lost, _) = step(app, flow, Event::ReconnectEnded { port: "0x1100000".into(), back: false });
+    assert_eq!(said(&lost), Some((Silent::Replug, (Some("Unlock your iPhone, then unplug the cable at the iPhone and plug it back in.".into()), "Waiting for your iPhone".into()))));
+    let (lost, e) = steps_in(app, lost, vec![at(true), at(true)]);
+    assert!(e.is_empty() && said(&lost).map(|s| s.0) == Some(Silent::Replug));
+    // Replugged, usbmuxd has it again: unlock; given up on later: tried anew.
+    let (lost, e) = steps_in(app, lost, vec![at(false), at(true)]);
+    assert_eq!((e, said(&lost).map(|s| s.0)), (vec![Effect::Reconnect { port: "0x1100000".into() }], Some(Silent::Reconnecting)));
+    // It answers, or left: nothing is said of it any more, and a late end
+    // of a reconnect says nothing.
+    let (gone, _) = steps_in(app, back, vec![Event::Silent(None), Event::ReconnectEnded { port: "0x1100000".into(), back: false }]);
+    assert!(gone.silent.is_none());
+    // Another port's end is not this one's; another device at another port starts anew.
+    let (other, e) = steps_in(app, again, vec![Event::ReconnectEnded { port: "0x2".into(), back: false }]);
+    assert!(e.is_empty() && said(&other).map(|s| s.0) == Some(Silent::Reconnecting));
+    let (other, e) = step(app, other, Event::Silent(Some(SilentAt { port: "0x2".into(), product: None, dropped: true })));
+    assert_eq!(e, vec![Effect::Reconnect { port: "0x2".into() }]);
+    assert_eq!(other.silent.as_ref().map(|s| s.word()), Some("iPad"));
+    // Never while the flow works on a device, nor while another orchard holds it.
+    let (found, e) = steps_in(app, asks(), vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), at(true)]);
+    assert!(e.iter().all(|e| matches!(e, Effect::Fetch(_))) && found.silent.is_none());
+    let (held, e) = steps_in(app, asks(), vec![Event::LockRefused(Some("held".into())), at(true)]);
+    assert!(e.is_empty() && held.silent.is_none());
+    let (found, _) = steps_in(app, asks(), vec![at(false), seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+    assert!(found.silent.is_none(), "it answered");
+    // A program that doesn't ask for it (the window): nothing of it.
+    let (window, e) = steps(app, vec![Event::Started, at(true), Event::ReconnectEnded { port: "0x1100000".into(), back: false }]);
+    assert!(e.iter().all(|e| matches!(e, Effect::Fetch(_))) && window.silent.is_none(), "{e:?}");
+    let (kept, _) = step(app, asks(), Event::SetOptions(Options::default()));
+    assert!(kept.options.reconnects, "the program's, whatever the Options say");
+}

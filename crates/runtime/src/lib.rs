@@ -56,6 +56,7 @@ pub mod usbmux;
 pub mod usbmuxd_fix;
 pub mod using;
 pub mod replug;
+pub mod silent;
 pub mod resize_app;
 pub mod restore_firmware;
 pub use orchard_boards::release;
