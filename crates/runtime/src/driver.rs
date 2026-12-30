@@ -955,8 +955,12 @@ impl<O: Observer> Driver<O> {
         // is not yet "not responding".
         let mut plugged_since: std::collections::BTreeMap<String, Instant> = std::collections::BTreeMap::new();
         let mut failed = std::collections::BTreeSet::new();
-        // The devices the flow was last told about (Event::Others).
+        // The devices the flow was last told about (Event::Others), and
+        // those beside the run's own (Event::Beside).
         let mut others_told: Vec<orchard_flow::Other> = Vec::new();
+        let mut beside_told: Vec<orchard_flow::Other> = Vec::new();
+        // The device picked among several that the run was narrowed to.
+        let mut chosen: Option<orchard_flow::DeviceId> = None;
         // Sightings in normal or recovery mode wait a moment: a device passes
         // through them on its way to DFU, and screens shouldn't flicker.
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
@@ -1061,6 +1065,21 @@ impl<O: Observer> Driver<O> {
                                         self.observer.problem(&format!("lockdown: {e} (retrying)"));
                                     }
                                 }
+                            }
+                        }
+                        // One of several was picked: the run is for it from
+                        // here on, as for a device named at the start, by
+                        // its ECID, or (one that tells none) by its port.
+                        if flow.chosen != chosen {
+                            chosen = flow.chosen.clone();
+                            if let Some(id) = &chosen {
+                                let mut only = self.only.take().unwrap_or_default();
+                                match id.0.contains('-') {
+                                    false => only.ecid = Some(id.0.clone()),
+                                    true => only.location = watcher.location(id).map(str::to_owned),
+                                }
+                                named_at = watcher.location(id).map(str::to_owned);
+                                self.only = Some(only);
                             }
                         }
                         // A fixed port is known before lockdown supplies an ECID.
@@ -1225,6 +1244,9 @@ impl<O: Observer> Driver<O> {
                         if said != flow.lock_refused {
                             flow = self.feed(flow, Event::LockRefused(said));
                         }
+                        // The Apple devices beside the run's own, where it is
+                        // named or chosen.
+                        let beside_usb: Vec<orchard_usb::Device> = if self.only.is_some() { unnamed.clone() } else { Vec::new() };
                         let (named, taken): (Vec<_>, Vec<_>) = named
                             .into_iter()
                             .partition(|d| !look.in_use.iter().any(|(port, _)| *port == d.location));
@@ -1308,6 +1330,21 @@ impl<O: Observer> Driver<O> {
                             if others != others_told {
                                 others_told = others.clone();
                                 flow = self.feed(flow, Event::Others(others));
+                            }
+                            // The devices beside a named or chosen one, once
+                            // it is there: they never stop the flow as such
+                            // (above), only a start by a tool that takes the
+                            // first device it finds, which the flow knows.
+                            let beside = if (target.is_some() || named_there) && !beside_usb.is_empty() {
+                                let mut shown = beside_usb.clone();
+                                shown.extend(named.iter().cloned());
+                                listed_devices(&catalog, &watcher, &shown, flow.state.device())
+                            } else {
+                                Vec::new()
+                            };
+                            if beside != beside_told {
+                                beside_told = beside.clone();
+                                flow = self.feed(flow, Event::Beside(beside));
                             }
                         }
                         let mut ready = Vec::new();

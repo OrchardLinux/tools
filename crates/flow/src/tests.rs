@@ -4885,3 +4885,149 @@ fn nothing_changes_for_the_one_app() {
     assert!(!e.contains(&Effect::FetchSystems) && matches!(old.state, State::Found { .. }));
     assert!(!old.system_open());
 }
+
+// ---- One device of several, and the devices beside it ----
+
+fn beside_ipad() -> Vec<Other> {
+    vec![Other { name: "iPad (6th generation)".into(), mode: "dfu".into(), held_by: None }, iphone()]
+}
+
+#[test]
+fn one_of_several_is_picked_and_the_others_stay_plugged_in() {
+    let app = App::Installer;
+    let listed = vec![Other { name: "iPad (6th generation)".into(), mode: "ipados".into(), held_by: None }, Other { name: "iPad (7th generation)".into(), mode: "dfu".into(), held_by: None }];
+    let (flow, _) = steps(app, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal), dfu(ipad7()), Event::Others(listed.clone())]);
+    assert!(matches!(&flow.state, State::Several { devices } if devices.len() == 2), "{:?}", flow.state);
+    assert!(flow.refusing());
+    // One that isn't among them picks nothing.
+    let (flow, e) = step(app, flow, Event::ChooseDevice(ipad8().id));
+    assert!(e.is_empty() && matches!(flow.state, State::Several { .. }) && flow.chosen.is_none());
+    // The second: found in its mode, with its board's files on their way,
+    // and nothing in the way of going on.
+    let (flow, e) = step(app, flow, Event::ChooseDevice(ipad7().id));
+    assert!(matches!(&flow.state, State::Found { device, mode: UsbMode::Dfu, .. } if device.id == ipad7().id), "{:?}", flow.state);
+    assert_eq!(flow.chosen, Some(ipad7().id));
+    assert_eq!(flow.ctx().at, Some(UsbMode::Dfu));
+    assert!(e.is_empty() && *flow.assets.get(Asset::PlatformLayer) == AssetState::Fetching, "its board's files are on their way: {e:?}");
+    assert!(flow.others.is_empty() && flow.beside == listed);
+    assert!(!flow.refusing() && flow.in_the_way().is_empty());
+    assert_eq!(view_flow(app, &flow).1, ScreenKind::Found);
+    // Skipped: its install system starts by iBSS, with the other still there.
+    let (flow, e) = steps_in(app, flow, vec![Event::Beside(listed), Event::Skip, Event::ConfirmSkip]);
+    assert!(e.contains(&Effect::BootInstallEnv(ipad7().id)), "{e:?}");
+    assert!(!flow.refusing());
+    // Nothing to pick anywhere else.
+    let (flow, e) = step(app, flow, Event::ChooseDevice(ipad6().id));
+    assert!(e.is_empty() && matches!(flow.state, State::CreateAccount { .. }));
+    assert_eq!(flow.chosen, Some(ipad7().id));
+    // On the terminal the system comes after the device is picked.
+    let (flow, _) = asking(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), dfu(ipad7()), Event::ChooseDevice(ipad6().id)]);
+    assert!(matches!(&flow.state, State::ChooseSystem { device, .. } if device.id == ipad6().id), "{:?}", flow.state);
+}
+
+/// A run for one device, named or chosen, with others plugged in: they are
+/// in the way of the tools that take the first device they find (palera1n
+/// and checkra1n as boot routes, palera1n's and the ramdisk's start of the
+/// helper), from the round into DFU mode on, and never of the ibss route.
+#[test]
+fn devices_beside_it_refuse_palera1n_and_not_ibss() {
+    let app = App::Installer;
+    let round = |why| State::DfuAgain { device: ipad6(), why, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let with = |state: State, start: Option<Start>, helper: Option<Helper>| {
+        let mut flow = Flow { state, beside: beside_ipad(), ..Flow::new() };
+        flow.options.start = start;
+        flow.options.helper = helper;
+        flow
+    };
+    // The install system's start: iBSS (the iPad's default) is addressed.
+    for (start, refuses) in [(None, false), (Some(Start::Ibss), false), (Some(Start::Palera1n), true), (Some(Start::Checkra1n), true)] {
+        for state in [round(Again::Install), round(Again::Retry), State::CreateAccount { device: ipad6(), account: Account::default(), env: None, erase_approved: false, slow: false }] {
+            let flow = with(state, start, None);
+            assert_eq!(flow.refusing(), refuses, "{start:?} in {:?}", flow.state);
+            assert_eq!(flow.in_the_way().len(), if refuses { 2 } else { 0 });
+        }
+        assert_eq!(with(State::Launching { device: ipad6() }, start, None).refusing(), refuses, "the launcher, {start:?}");
+    }
+    // The helper's start: palera1n's and the ramdisk's take any device,
+    // checkra1n's waits by itself, an app is put on the device by its name.
+    let ipad = || {
+        let mut d = on(ipad6(), "16.5");
+        d.routes.access.push(Access { named: true, helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] });
+        d.routes.access[2].versions = vec![(v("12.0"), None)];
+        d
+    };
+    let prepare = || State::DfuAgain { device: ipad(), why: Again::Prepare, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    for (helper, refuses) in [(Helper::Palera1n, true), (Helper::Ramdisk, true), (Helper::Checkra1n, false), (Helper::Dopamine, false)] {
+        assert_eq!(with(prepare(), Some(Start::Ibss), Some(helper)).refusing(), refuses, "{helper:?}");
+        if helper != Helper::Dopamine {
+            assert_eq!(with(State::WaitingForIpados { device: ipad(), slow: false }, Some(Start::Ibss), Some(helper)).refusing(), refuses, "{helper:?}, starting");
+        }
+    }
+    // Not before the round: nothing of theirs runs on Found, and the
+    // questions there are answered with the others plugged in.
+    for state in [State::Connect, State::Found { device: ipad(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, State::SplitDone { device: ipad(), omarchy_gb: 32 }] {
+        assert!(!with(state, Some(Start::Palera1n), Some(Helper::Palera1n)).refusing());
+    }
+    // Continue on Found goes into the round, and stops there.
+    let found = with(State::Found { device: ipad(), mode: UsbMode::Recovery, confirm_skip: false, restart: false }, None, Some(Helper::Palera1n));
+    let (flow, _) = step(app, Flow { at: Some((ipad6().id, UsbMode::Recovery)), ..found }, Event::Continue);
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Prepare, .. }) && flow.refusing(), "{:?}", flow.state);
+    assert_eq!(view_flow(app, &flow).1, ScreenKind::Several);
+    // A guided run behind that screen never restarts the device: Start does nothing.
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert!(e.is_empty() && matches!(&flow.state, State::DfuAgain { recovery: Some(run), .. } if !run.phase.running()), "{:?}", flow.state);
+    // They are gone: on with it.
+    let (flow, _) = step(app, flow, Event::Beside(Vec::new()));
+    assert!(!flow.refusing());
+    let (flow, _) = step(app, flow, Event::Continue);
+    assert!(matches!(&flow.state, State::DfuAgain { recovery: Some(run), .. } if run.phase.running()), "{:?}", flow.state);
+    // One that comes while the run counts down, before its restart: back to Start.
+    let (flow, _) = step(app, flow, Event::Beside(beside_ipad()));
+    assert!(matches!(&flow.state, State::DfuAgain { recovery: Some(run), .. } if !run.phase.running()), "{:?}", flow.state);
+    // With the ibss route's install the same run goes on untouched.
+    let install = with(State::DfuAgain { device: ipad6(), why: Again::Install, seen: Some(UsbMode::Recovery), recovery: Some(recovery::Run { device: ipad6(), phase: recovery::Phase::GetReady }), again: false, awaits_start: false, by_hand: false, started: false }, None, None);
+    let (flow, _) = step(app, Flow { beside: Vec::new(), ..install }, Event::Beside(beside_ipad()));
+    assert!(matches!(&flow.state, State::DfuAgain { recovery: Some(run), .. } if run.phase.running()), "{:?}", flow.state);
+}
+
+/// As `another_device_holds_the_start_until_it_is_gone`, for a device that
+/// was named or chosen: the others are beside it.
+#[test]
+fn a_held_start_goes_when_they_are_gone() {
+    let app = App::Installer;
+    let mut flow = Flow::new();
+    flow.options.start = Some(Start::Palera1n);
+    flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let (flow, _) = step(app, flow, Event::Beside(beside_ipad()));
+    assert!(flow.refusing());
+    assert_eq!(view_flow(app, &flow).1, ScreenKind::Several);
+    assert_eq!(flow.in_the_way(), beside_ipad());
+    // The iPad arrives in DFU: the install system's start waits.
+    let (flow, effects) = step(app, flow, dfu(ipad6()));
+    assert!(!effects.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{effects:?}");
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }) && flow.refusing());
+    assert_eq!(flow.held.len(), 1);
+    // Fewer, not none: it still waits.
+    let (flow, effects) = step(app, flow, Event::Beside(vec![iphone()]));
+    assert!(effects.is_empty() && flow.held.len() == 1 && flow.refusing(), "{effects:?}");
+    // The iPhone is unplugged: the start goes.
+    let (flow, effects) = step(app, flow, Event::Beside(Vec::new()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{effects:?}");
+    assert!(!flow.refusing() && flow.held.is_empty());
+    // By the ibss route nothing waits at all.
+    let mut flow = Flow::new();
+    flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let (flow, effects) = steps_in(app, flow, vec![Event::Beside(beside_ipad()), dfu(ipad6())]);
+    assert!(effects.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{effects:?}");
+    assert!(!flow.refusing() && flow.held.is_empty());
+    // The helper's start is held the same way, and released.
+    let mut flow = Flow::new();
+    flow.options.helper = Some(Helper::Palera1n);
+    flow.state = State::DfuAgain { device: on(ipad6(), "16.5"), why: Again::Prepare, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let (flow, effects) = steps_in(app, flow, vec![Event::Beside(beside_ipad()), dfu(ipad6()), Event::AssetReady(Asset::Palera1n), Event::AssetReady(Asset::Overlay)]);
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }) && flow.refusing(), "{:?}", flow.state);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))), "{effects:?}");
+    let (flow, effects) = step(app, flow, Event::Beside(Vec::new()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))), "{effects:?}");
+    assert!(!flow.refusing());
+}

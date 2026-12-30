@@ -2508,10 +2508,10 @@ impl Shared {
         // Other Apple devices on USB: nothing goes on until they're gone, then
         // the current step is shown again.
         if flow.refusing() && returning_iphone(&flow.state).is_none() {
-            if flow.others != self.others_said {
-                self.others_said = flow.others.clone();
+            if flow.in_the_way() != self.others_said {
+                self.others_said = flow.in_the_way().to_vec();
                 out.term.live(None);
-                let devices: Vec<_> = flow.others.iter().map(|o| json!({"name": o.name, "mode": o.mode})).collect();
+                let devices: Vec<_> = flow.in_the_way().iter().map(|o| json!({"name": o.name, "mode": o.mode})).collect();
                 // With a device named (--ecid, --location) and not there,
                 // what is connected is only not it.
                 let absent = self.named.is_some() && flow.state.device().is_none();
@@ -2529,7 +2529,7 @@ impl Shared {
                     (None, Some(named)) if absent => format!("The device {named} names is not among these"),
                     _ => orchard_flow::SEVERAL_TITLE.to_owned(),
                 });
-                for other in &flow.others {
+                for other in flow.in_the_way() {
                     out.sub(format!("{} · {}", other.name, other.mode));
                 }
                 if let Some(said) = &in_use {

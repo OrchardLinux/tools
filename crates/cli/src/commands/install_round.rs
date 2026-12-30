@@ -377,12 +377,12 @@ impl Round {
             self.send(Event::Continue);
         }
         // The tool that starts it takes any device: only one may be there.
-        let others = if flow.refusing() { flow.others.len() } else { 0 };
+        let others = if flow.refusing() { flow.in_the_way().len() } else { 0 };
         if others != self.told.others {
             self.told.others = others;
             self.told.state = None;
             if others > 0 {
-                let names: Vec<String> = flow.others.iter().map(|other| format!("{} · {}", other.name, other.mode)).collect();
+                let names: Vec<String> = flow.in_the_way().iter().map(|other| format!("{} · {}", other.name, other.mode)).collect();
                 let in_use = flow.in_use();
                 ui.warn(&format!("{}\n{}", in_use.as_ref().map_or(orchard_flow::SEVERAL_TITLE, |said| said.title), names.join("\n")));
                 match in_use {

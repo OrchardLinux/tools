@@ -1147,6 +1147,12 @@ pub enum Event {
     /// being installed on (or several before one is chosen); empty once
     /// there aren't.
     Others(Vec<Other>),
+    /// The device at this place of "more than one device" is the one to
+    /// work on: the others may stay plugged in ([`Flow::chosen`]).
+    ChooseDevice(DeviceId),
+    /// The Apple devices on USB beside the run's own, which is named or
+    /// was chosen, and that one with them; empty once there are none.
+    Beside(Vec<Other>),
     UsbAccessDenied,
     UsbAccessGranted,
     // Work
@@ -1497,6 +1503,14 @@ pub struct Flow {
     /// Every Apple device on USB while more than the one being installed on
     /// is (the installer refuses to go on); empty otherwise.
     pub others: Vec<Other>,
+    /// The device picked among several ([`Event::ChooseDevice`]): the run
+    /// is for it from then on, as for one named when it started; the
+    /// runtime tells the flow of no other.
+    pub chosen: Option<DeviceId>,
+    /// The Apple devices on USB beside the run's own, named or chosen
+    /// ([`Event::Beside`]). They are in the way only of a tool that takes
+    /// the first device it finds ([`Flow::takes_any_device`]).
+    pub beside: Vec<Other>,
     /// Starts of the device held back while other devices are on USB; they
     /// go once those are gone, if the flow still waits for them.
     pub held: Vec<Effect>,
@@ -1827,7 +1841,7 @@ impl Flow {
     /// installed system starting.
     pub fn refusing(&self) -> bool {
         use State::*;
-        !self.others.is_empty()
+        !self.in_the_way().is_empty()
             && matches!(
                 self.state,
                 Connect
@@ -1848,6 +1862,50 @@ impl Flow {
                     | ChooseEntry { .. }
                     | NothingInstalled { .. }
             )
+    }
+
+    /// The devices that keep the app from going on, as its screen lists
+    /// them: every Apple device on USB while the run is for none of them
+    /// in particular; for a device named or chosen, the ones beside it
+    /// while the tool that starts it next takes the first device it finds.
+    pub fn in_the_way(&self) -> &[Other] {
+        if !self.others.is_empty() {
+            &self.others
+        } else if self.takes_any_device() {
+            &self.beside
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether the start of the install system (or, in the launcher, of an
+    /// installed one) is addressed to the device itself: the ibss route
+    /// (gaster's worker matches the ECID, chip and board, and everything
+    /// after it goes to the device's port), and a boot ROM's download mode,
+    /// taken by the device's own session.
+    fn own_start(&self) -> bool {
+        self.state.device().is_some_and(|d| rules::start(&self.options, d, false) == Some(Start::Ibss) || d.model.download_mode())
+    }
+
+    /// Whether the helper's start is addressed to the device itself:
+    /// checkra1n's start of iOS, which waits by itself for the devices
+    /// checkra1n could take (access_checkra1n::start_ios).
+    fn own_helper(&self) -> bool {
+        self.helper() == Some(Helper::Checkra1n)
+    }
+
+    /// Whether the tool that starts the device next, or is starting it,
+    /// takes the first device it finds instead of this one: palera1n and
+    /// checkra1n as boot routes, and palera1n's and the ramdisk's start of
+    /// the helper. From the round into DFU mode until the start is over;
+    /// before that nothing of theirs runs.
+    pub fn takes_any_device(&self) -> bool {
+        match &self.state {
+            State::WaitingForIpados { .. } => !self.own_helper(),
+            State::DfuAgain { why, .. } if !why.installs() => !self.own_helper() && !self.helper().is_some_and(Helper::is_app),
+            State::DfuAgain { .. } | State::WaitPwned { .. } | State::CreateAccount { env: None, .. } | State::Launching { .. } => !self.own_start(),
+            _ => false,
+        }
     }
 
     /// Whether a held start of the device still applies: the flow still
@@ -2084,7 +2142,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2881,19 +2939,26 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Event::Continue if flow.refusing() => return (flow, out),
         Event::Others(others) => {
             flow.others = others;
-            // A guided run not yet past the restart goes back to Start: the
-            // installer never restarts a device with others on USB.
-            if !flow.others.is_empty() {
-                let (without, run) = flow.state.clone().take_recovery();
-                if let Some(run) = run.filter(|r| r.phase.running() && !r.phase.restarting()) {
-                    flow.state = without.with_recovery(recovery::Run { phase: recovery::Phase::ready(), ..run });
-                }
-            }
-            if flow.others.is_empty() {
-                let held = std::mem::take(&mut flow.held);
-                route(&mut flow, held, &mut out);
-            }
+            others_changed(&mut flow, &mut out);
             return (flow, out);
+        }
+        Event::Beside(beside) => {
+            flow.beside = beside;
+            others_changed(&mut flow, &mut out);
+            return (flow, out);
+        }
+        // One of several is the one: found as if it were alone. The rest
+        // are beside it until the runtime says who is.
+        Event::ChooseDevice(ref id) => {
+            let picked = match &flow.state {
+                State::Several { devices } => devices.iter().find(|s| s.device.id == *id).cloned(),
+                _ => None,
+            };
+            let Some(Seen { device, mode }) = picked else { return (flow, out) };
+            flow.chosen = Some(device.id.clone());
+            flow.beside = std::mem::take(&mut flow.others);
+            flow.at = Some((device.id.clone(), mode));
+            flow.state = found(device, mode).0;
         }
         Event::AssetReady(asset) => {
             flow.assets.set(asset, AssetState::Ready);
@@ -3663,6 +3728,23 @@ fn split_checked(app: App, mut flow: Flow, check: SplitCheck) -> (Flow, Vec<Effe
     (flow, out)
 }
 
+/// The devices on USB besides the flow's changed ([`Event::Others`],
+/// [`Event::Beside`]). A guided run not yet past its restart goes back to
+/// Start while they keep the app from going on: the installer never
+/// restarts a device behind "more than one device". With none left in the
+/// way, the starts held for them go.
+fn others_changed(flow: &mut Flow, out: &mut Vec<Effect>) {
+    if flow.refusing() {
+        let (without, run) = flow.state.clone().take_recovery();
+        if let Some(run) = run.filter(|r| r.phase.running() && !r.phase.restarting()) {
+            flow.state = without.with_recovery(recovery::Run { phase: recovery::Phase::ready(), ..run });
+        }
+    }
+    // (Held again by `route` while any device is still beside it.)
+    let held = std::mem::take(&mut flow.held);
+    route(flow, held, out);
+}
+
 /// Sends the effects of a step, holding back what must wait: a boot of iPadOS
 /// before its overlay is built, a write before its files are in, and any
 /// start of the device while other Apple devices are on USB.
@@ -3676,8 +3758,10 @@ fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
     // checkra1n as boot routes take the first device they find, and wait.
     // A boot ROM's download mode is taken by the device's own session too
     // (the mediatek-brom route goes by its ME_ID), and leaves soon.
-    let own_start = flow.state.device().is_some_and(|d| rules::start(&flow.options, d, false) == Some(Start::Ibss) || d.model.download_mode());
-    let own_helper = flow.helper() == Some(Helper::Checkra1n);
+    let (own_start, own_helper) = (flow.own_start(), flow.own_helper());
+    // Devices beside a named or chosen one are as much in the way of
+    // those tools as any others.
+    let alone = flow.others.is_empty() && flow.beside.is_empty();
     for effect in effects {
         let addressed = match effect {
             Effect::BootIpadosWithOverlay(_) => own_helper,
@@ -3685,7 +3769,7 @@ fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
             _ => false,
         };
         match effect {
-            Effect::BootIpadosWithOverlay(_) | Effect::BootInstallEnv(_) | Effect::ListEntries(_) if !flow.others.is_empty() && !addressed => {
+            Effect::BootIpadosWithOverlay(_) | Effect::BootInstallEnv(_) | Effect::ListEntries(_) if !alone && !addressed => {
                 if matches!(effect, Effect::BootIpadosWithOverlay(_)) {
                     out.extend(fetch(flow.assets.start(&[Asset::Overlay])));
                 }
