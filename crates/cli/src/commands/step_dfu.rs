@@ -155,6 +155,10 @@ fn round(cx: &Cx) -> Step {
         let done = counted.countdown(sequence, cx.local.seconds).map_or(0., |(_, done)| done);
         let mut step = Step::new(StepId::DfuList, "dfu buttons").ask(Ask::Steps { title: TITLE.into(), rows: list, at: (!cord).then_some(counted.row), done, note: None, enter: flow.hand_waits(), numbered: false });
         (step.waits, step.passed, step.clock) = (!counted.running(), Some(if cord { "Ready" } else { REACHED }.into()), Some(format!("hand {}", counted.row)));
+        // The restart went out and it stayed up: the buttons from here.
+        if flow.linux_stayed {
+            step = step.notice("linux stayed", format!("{name} didn't restart."));
+        }
         if let Some(refusal) = flow.linux_refusal {
             step = step.notice("linux refused", orchard_flow::linux_refusal_text(refusal, &name));
         }
