@@ -1351,6 +1351,13 @@ impl Executor {
         if let Some(platform) = &self.platform {
             rel.set_platform(platform.clone());
         }
+        // A root for some boards is never written to another: its platforms
+        // cover no other board.
+        if !rel.boards.is_empty() {
+            for platform in &mut rel.platforms {
+                platform.boards.retain(|b| rel.boards.contains(b));
+            }
+        }
         // Asked for, they win over a release's own too.
         if let Some((_, tools)) = self.install_tools.as_ref().filter(|(for_arm, _)| *for_arm == arm) {
             rel.install_tools = Some(tools.clone());

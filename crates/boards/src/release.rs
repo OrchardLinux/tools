@@ -74,9 +74,18 @@ pub struct Release {
     /// The root's architecture (`aarch64`, `armv7`), where the manifest
     /// names it.
     pub architecture: Option<String>,
+    /// The boards the root is for (`boards`), where it isn't for every board
+    /// of its architecture: an image with one device's own kernel and
+    /// drivers. Empty: every board.
+    pub boards: Vec<String>,
 }
 
 impl Release {
+    /// Whether the root is for `board`, as far as `boards` says.
+    pub fn has_board(&self, board: &str) -> bool {
+        self.boards.is_empty() || self.boards.iter().any(|b| b == board)
+    }
+
     /// The least root partition: the declared minimum, or 10 GB in all.
     pub fn root_floor(&self) -> u64 {
         crate::install_plan::root_floor(self.minimum_bytes)
@@ -244,6 +253,16 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
         .and_then(|a| serde_json::to_value(a).ok());
     let account_pin = account.as_ref().and_then(|a| a.get("pin")).and_then(serde_json::Value::as_bool).unwrap_or(true);
     let cmdline = doc.get("cmdline").and_then(toml::Value::as_str).map(str::to_owned);
+    let boards = match doc.get("boards") {
+        None => Vec::new(),
+        Some(value) => {
+            let named: Option<Vec<String>> = value.as_array().map(|a| a.iter().filter_map(|b| b.as_str().map(str::to_owned)).collect());
+            match named {
+                Some(named) if !named.is_empty() && named.len() == value.as_array().map_or(0, Vec::len) => named,
+                _ => return Err(Error::new(Code::Format, "boards must be a list of board names")),
+            }
+        }
+    };
     let ready = match doc.get("install").and_then(|i| i.get("ready")) {
         None => None,
         Some(value) => {
@@ -306,6 +325,7 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
         board_data: doc.get("board_data").and_then(toml::Value::as_table).map(receipt).transpose()?,
         platforms,
         architecture: doc.get("architecture").and_then(toml::Value::as_str).map(str::to_owned),
+        boards,
     })
 }
 
@@ -336,6 +356,18 @@ mod tests {
 
     /// A release that is only its root: the installer takes the rest from
     /// the chosen Orchard.
+    #[test]
+    fn a_release_may_be_for_some_boards_only() {
+        let some = release().replacen("[install.account]", "\"boards\" = [\"n41\"]\n[install.account]", 1);
+        let rel = parse_release(&some, "https://x/").unwrap();
+        assert!(rel.has_board("n41") && !rel.has_board("n42"));
+        assert!(parse_release(&release(), "https://x/").unwrap().has_board("n42"));
+        for bad in ["\"boards\" = []", "\"boards\" = \"n41\"", "\"boards\" = [\"n41\", 5]"] {
+            let text = release().replacen("[install.account]", &format!("{bad}\n[install.account]"), 1);
+            assert!(parse_release(&text, "https://x/").is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_release_may_be_just_its_root() {
         let text = format!(
