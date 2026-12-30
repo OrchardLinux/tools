@@ -195,8 +195,9 @@ fn marks(cx: &Cx, disk: &Storage, layout: &Layout, bytes: u64, removing: bool) -
         events.push(Event::MarkSnapshot(removing));
     }
     events.extend([Event::Approve(true), Event::Continue]);
-    // Partitions after it: the flow asks once more for them.
-    if !layout.outside.is_empty() && !removing {
+    // Partitions after it: the flow asks once more for them, also where
+    // the snapshot goes first.
+    if !layout.outside.is_empty() {
         events.push(Event::Continue);
     }
     let _ = cx;

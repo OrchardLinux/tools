@@ -226,3 +226,24 @@ fn the_storage_screen_takes_from_the_flags_only_what_they_name() {
         assert_eq!(approved.iter().any(|thing| thing.starts_with("Debian")), partition, "{approved:?}");
     }
 }
+
+/// A size marked on the storage screen that needs the snapshot gone, with
+/// a Linux partition after iOS: the flow asks once more for the partition
+/// before it removes anything, and the answer covers both.
+#[test]
+fn a_marked_size_with_the_snapshot_and_a_linux_after_it_starts() {
+    let program = Program { app: App::Installer, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 };
+    let flow = splitting(held(true), false);
+    let local = Local { account: AccountAt::Done, ..Local::default() };
+    let asked = view(&flow, &program, &local);
+    assert_eq!(asked.id, StepId::Split, "{asked:?}");
+    let marked = Marked { size: super::super::split_bar::Chosen { bytes: 34 * GB, ..Default::default() }, removing: true };
+    let act = act(&flow, &program, &local, &asked, Answer::Marked(marked));
+    let (flow, effects) = sent(flow, &act.send);
+    assert!(matches!(effects[..], [Effect::RemoveSnapshot { .. }]), "{effects:?}");
+    // What turns now has something running behind it.
+    assert!(flow.snapshot_busy());
+    let after = view(&flow, &program, &settle(&act.local.unwrap(), &flow));
+    assert_eq!((after.key.as_str(), &after.ask), ("snapshot", &Ask::Nothing));
+    assert!(after.live.is_some());
+}
