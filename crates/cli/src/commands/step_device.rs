@@ -256,6 +256,10 @@ pub fn leave(cx: &Cx) -> Act {
         State::DfuAgain { why, .. } => cx.local.account != super::flow_view::AccountAt::NotYet && why.installs() && cx.at() != Some(UsbMode::Normal),
         _ => false,
     };
+    // A launch or a resize left with the device in DFU mode: nothing
+    // restarts it from there but its buttons, as after an install's.
+    let own = cx.program.app == orchard_flow::App::Launcher || cx.program.ends == super::flow_view::EndsAt::Room;
+    let away = away || (own && matches!(cx.at(), Some(UsbMode::Dfu | UsbMode::PwnedDfu)));
     // Out of the ramdisk the device restarts into its own system (an app
     // runs in it already).
     let helped = matches!(flow.state, State::WaitingForIpados { .. } | State::ChooseSplit { .. } | State::SplitDone { .. }) && flow.helper() == Some(orchard_flow::Helper::Ramdisk);
