@@ -23,6 +23,8 @@ pub use view::{view, view_flow, view_with, DeviceView, Glyph, Screen, ScreenKind
 mod tests;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod review_tests;
 
 /// Which app runs the flow. They share Connect; the installer prepares and
 /// installs, the launcher lists and starts.
@@ -2745,8 +2747,11 @@ impl Flow {
     /// in pwned DFU mode where the round installs or starts a system.
     /// Elsewhere the round goes through recovery mode or the buttons first.
     pub fn tries_again(&self, program: App) -> bool {
-        let _ = program;
-        false
+        match &self.state {
+            State::DfuAgain { seen: Some(UsbMode::Dfu), recovery: None, .. } => true,
+            State::DfuAgain { seen: Some(UsbMode::PwnedDfu), recovery: None, why, .. } => self.app_for(program) == App::Launcher || why.installs(),
+            _ => false,
+        }
     }
 
     /// The file that failed and that the present step waits for, with its
@@ -5672,6 +5677,12 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         },
         // Still in DFU mode after a start that didn't work: Start tries again.
         (S::DfuAgain { device, why, seen: Some(UsbMode::Dfu), recovery: None, .. }, E::Continue) => reached_dfu(app, ctx, device, why),
+        // Left in pwned DFU mode by a start that got in and failed later:
+        // Start goes on from there, where the round installs or starts a
+        // system (never the helper, as when it is seen there).
+        (S::DfuAgain { device, why, seen: Some(UsbMode::PwnedDfu), recovery: None, .. }, E::Continue) if app == App::Launcher || why.installs() => {
+            reached_dfu(app, ctx, device, why)
+        }
         (S::WaitPwned { device: d, why, .. }, E::Attached { device, mode: UsbMode::PwnedDfu }) if d.id == device.id => reached_dfu(app, ctx, carried(&d, device), why),
         // iOS again after it had left: that try didn't work.
         (S::WaitPwned { device: d, why, failed, left, restarting }, E::Attached { device, mode: UsbMode::Normal }) if d.id == device.id => {
