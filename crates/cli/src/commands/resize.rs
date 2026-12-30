@@ -290,6 +290,7 @@ fn demo_case(case: crate::args::DemoResize) {
         Snapshot => std::env::set_var("ORCHARD_DEMO_SNAPSHOT", "1"),
         Linux => std::env::set_var("ORCHARD_DEMO_EXISTING", "1"),
         Full => std::env::set_var("ORCHARD_DEMO_SMALL", "1"),
+        Interrupted => std::env::set_var("ORCHARD_DEMO_SPLIT", "interrupted"),
     }
 }
 

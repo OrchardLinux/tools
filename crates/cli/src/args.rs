@@ -428,6 +428,8 @@ pub enum DemoResize {
     Linux,
     /// Hardly any room: its own system can't get much smaller
     Full,
+    /// It restarts while its storage is resized: the resize is continued
+    Interrupted,
 }
 
 /// What the pretend device of `orchard launch --demo` has installed.

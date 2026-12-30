@@ -392,6 +392,40 @@ fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution], termi
     Some(orchard_flow::ReleaseInfo { name: system.name.clone(), version, account_user: Some("tablet".into()), account_pin: true, ready: terminal, ..Default::default() })
 }
 
+/// ORCHARD_DEMO_SPLIT=interrupted: whether this resize is the one a
+/// restart interrupts (the first that shrinks, once in a run).
+fn split_interrupts(before: u64, target: u64) -> bool {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    before > target && std::env::var("ORCHARD_DEMO_SPLIT").as_deref() == Ok("interrupted") && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How far a resize from `before` to `target` had got when the device
+/// restarted: a fifth of the way.
+fn interrupted_at(before: u64, target: u64) -> u64 {
+    before - before.saturating_sub(target) / 5
+}
+
+/// A resize that a restart interrupts, with the seconds after its start:
+/// its first steps, the device off USB, back in its own system with no
+/// helper, and what its copy of the split's record says then: running
+/// when it was written, at the size approved, a fifth of the way there.
+/// The flow asks to go on, takes the round into DFU mode for the helper,
+/// and continues at that size (Effect::ContinueSplit).
+fn interrupted(before: u64, target: u64, total: u64) -> Vec<(f32, Event)> {
+    let at = interrupted_at(before, target);
+    let mut script: Vec<(f32, Event)> = (0..=10u64)
+        .map(|i| {
+            let measured = before - (before - at) * i / 10;
+            (0.1 * i as f32, Event::SplitProgress(orchard_flow::SplitProgress { before_bytes: before, target_bytes: target, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None }))
+        })
+        .collect();
+    let record = orchard_flow::SplitRecord { running: true, interrupted: false, approved_apfs_bytes: target, splittable_bytes: total, apfs_bytes: at, step: Some((2, 10, before, at)), restarts: 0, route: None };
+    script.push((1.5, Event::Detached { id: ipad().id }));
+    script.push((5., attached(UsbMode::Normal)));
+    script.push((5.5, Event::SplitChecked(orchard_flow::SplitCheck::Interrupted(record))));
+    script
+}
+
 /// Where the demo's locked device is on USB.
 const LOCKED_AT: &str = "demo";
 
@@ -633,7 +667,13 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     let layout = ipados_layout();
                     let (before, total) = (layout.bytes().ipados, layout.bytes().total);
                     *omarchy_gb = (total.saturating_sub(ipados_bytes) / 1_000_000_000) as u32;
-                    if ipados_bytes == before && layout.outside.is_empty() {
+                    // ORCHARD_DEMO_SPLIT=interrupted: the device restarts a
+                    // fifth of the way in, once ([`interrupted`]).
+                    if split_interrupts(before, ipados_bytes) {
+                        for (after, event) in interrupted(before, ipados_bytes, total) {
+                            due.push((at(after), event));
+                        }
+                    } else if ipados_bytes == before && layout.outside.is_empty() {
                         due.push((at(0.5), Event::SplitUnchanged));
                         due.push((at(0.6), Event::SplitFinished { ok: true }));
                     } else {
@@ -653,6 +693,20 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     for (after, event) in reconnected(locked_how.as_deref().unwrap_or("dropped"), &port) {
                         due.push((at(after), event));
                     }
+                }
+                // An interrupted resize goes on, at the size approved: from
+                // where it had got to its end.
+                Effect::ContinueSplit { apfs_bytes, splittable_bytes } => {
+                    let from = interrupted_at(u64::from(ipados_layout().ipados_gb) * 1_000_000_000, apfs_bytes);
+                    *omarchy_gb = (splittable_bytes.saturating_sub(apfs_bytes) / 1_000_000_000) as u32;
+                    SPLIT.store(true, std::sync::atomic::Ordering::Relaxed);
+                    RESIZED.store(apfs_bytes, std::sync::atomic::Ordering::Relaxed);
+                    for i in 0..=30u64 {
+                        let measured = from - from.saturating_sub(apfs_bytes) * i / 30;
+                        let progress = orchard_flow::SplitProgress { before_bytes: from, target_bytes: apfs_bytes, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None };
+                        due.push((at(0.1 * i as f32), Event::SplitProgress(progress)));
+                    }
+                    due.push((at(3.2), Event::SplitFinished { ok: true }));
                 }
                 // The running Debian lists its storage: the disk
                 // ORCHARD_DEMO_ENV names (none: it can't be read).
@@ -893,6 +947,45 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
 #[cfg(test)]
 mod terminal_tests {
     use super::*;
+
+    /// A resize interrupted by a restart, played through the flow: it asks
+    /// to go on, and continues at the size approved once the helper is
+    /// back, to its end.
+    #[test]
+    fn an_interrupted_resize_is_continued_at_the_size_approved() {
+        const GB: u64 = 1_000_000_000;
+        let options = Options { wait_for_start: false, recommend_named: true, only_room: true, ..Options::default() };
+        let id = ipad().id;
+        let layout = ipados_layout();
+        let mut device = seen(UsbMode::Dfu);
+        device.routes.access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(12, 0, 0), None)] });
+        let mut flow = Flow { options, ..Flow::new() };
+        let mut effects = Vec::new();
+        let mut feed = |flow: Flow, events: Vec<Event>, effects: &mut Vec<Effect>| {
+            events.into_iter().fold(flow, |flow, event| {
+                let (next, more) = step(App::Installer, flow, event);
+                effects.extend(more);
+                next
+            })
+        };
+        flow = feed(flow, vec![Event::Started, Event::Attached { device: device.clone(), mode: UsbMode::Dfu }, Event::Continue, Event::IpadosReady { layout: layout.clone() }], &mut effects);
+        flow = feed(flow, vec![Event::SetIpadosBytes(64 * GB), Event::Approve(true), Event::Continue], &mut effects);
+        assert!(effects.contains(&Effect::Resize { ipados_bytes: 64 * GB }));
+        // The restart, as the script plays it.
+        let script = interrupted(128 * GB, 64 * GB, 128 * GB);
+        assert!(script.windows(2).all(|pair| pair[0].0 <= pair[1].0), "in order");
+        flow = feed(flow, script.into_iter().map(|(_, event)| event).collect(), &mut effects);
+        let State::SplitInterrupted { record, .. } = &flow.state else { panic!("{:?}", flow.state) };
+        assert_eq!((record.approved_apfs_bytes, record.apfs_bytes), (64 * GB, interrupted_at(128 * GB, 64 * GB)));
+        // Go on: the round into DFU mode, the helper again, and the resize
+        // continues without a question.
+        effects.clear();
+        flow = feed(flow, vec![Event::Continue, Event::Detached { id: id.clone() }, Event::Attached { device, mode: UsbMode::Dfu }, attached(UsbMode::Normal), Event::IpadosReady { layout }], &mut effects);
+        assert!(matches!(flow.state, State::Splitting { .. }), "{:?}", flow.state);
+        assert!(effects.contains(&Effect::ContinueSplit { apfs_bytes: 64 * GB, splittable_bytes: 128 * GB }), "{effects:?}");
+        let flow = feed(flow, vec![Event::SplitFinished { ok: true }], &mut effects);
+        assert!(matches!(flow.state, State::SplitDone { .. }));
+    }
 
     /// The locked device's script, played through the flow of a program
     /// that reconnects such a device: what is asked of the person in each
