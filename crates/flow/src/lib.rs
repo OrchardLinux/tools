@@ -354,6 +354,18 @@ impl Layout {
         // The disk's own size is a few blocks short of whole GB.
         ((exact.total + 50_000_000).saturating_sub(smallest_ipados(exact.floor)) / 1_000_000_000) as u32
     }
+    /// The smallest size iPadOS can be resized to, in bytes: what it can't
+    /// go below now and room to run in ([`smallest_ipados`]); the size it
+    /// has always fits. `removing`: its system snapshot goes first. The
+    /// floor with a snapshot is where the snapshot's blocks lie and says
+    /// nothing of the size without it; what is used without it does, and
+    /// the device is asked again once it is gone.
+    pub fn least_ipados(&self, removing: bool) -> u64 {
+        let exact = self.bytes();
+        let held = self.snapshot.as_ref().and_then(|s| s.frees_gb).map_or(0, |gb| u64::from(gb) * GB);
+        let needs = if removing { exact.used.saturating_sub(held) } else { exact.floor };
+        smallest_ipados(needs).min(exact.ipados)
+    }
     /// What the split screens show about the system snapshot, whatever the
     /// room, whenever the companion reports one: remove it now, or (iPadOS
     /// runs from it) restart without it and remove it then, or (neither) why
@@ -1144,9 +1156,13 @@ pub enum Event {
     /// restarts without it), and the size approved holds if it still fits.
     MarkSnapshot(bool),
     /// Stop the resize under way (the command line's second Ctrl-C). Only
-    /// the ramdisk route can; the storage is as it was, or as far as the
-    /// resize got, and the split screen says which ([`Event::SplitRefused`]).
+    /// the ramdisk route can: APFS puts iPadOS back as it was and the
+    /// device restarts, said as a split that stopped
+    /// ([`Event::SplitRefused`]); where it can't, the resize goes on
+    /// ([`Event::SplitCancelFailed`]).
     CancelSplit,
+    /// The resize couldn't be cancelled, with why: it goes on on the device.
+    SplitCancelFailed(String),
     /// The answer to "Was a passcode set since the last restore?" on the
     /// A11 (`Flow::confirming_a11`): false, never: the round goes on;
     /// true, or not sure: nothing is started.
@@ -1471,6 +1487,12 @@ pub struct Flow {
     /// The storage was split exactly so already ([`Event::SplitUnchanged`]):
     /// nothing was resized. Until the next split.
     pub split_unchanged: bool,
+    /// The size marked while the snapshot was marked to go was the
+    /// smallest there is: the device's own smallest takes its place once
+    /// the snapshot is gone, where the two are within a GB.
+    pub split_smallest: bool,
+    /// The resize under way is being cancelled ([`Event::CancelSplit`]).
+    pub split_cancelling: bool,
     /// "Was a passcode set since the last restore?" is open over Found, on
     /// the A11 ([`Options::asks_passcode_history`]).
     pub confirming_a11: bool,
@@ -2222,7 +2244,7 @@ impl Flow {
             (Some((_, mode)), None) => Some(*mode),
             _ => None,
         };
-        Ctx { options: self.options.clone(), at, space: self.space, disk: self.disk_install }
+        Ctx { options: self.options.clone(), at, space: self.space, disk: self.disk_install, split_bytes: self.split_bytes }
     }
 
     /// On the split screen: the split chosen against the space the system
@@ -2324,7 +2346,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, confirming_a11: false, a11_confirmed: None, storage: None, reading_storage: false, agreed: None, agreed_holds: false, storage_changed: false, ramdisk_through_pongo: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, storage: None, reading_storage: false, agreed: None, agreed_holds: false, storage_changed: false, ramdisk_through_pongo: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2415,6 +2437,12 @@ pub enum Stuck {
     /// Allow clicked on this Mac ([`ALLOW_ACCESSORY`]).
     Allow,
 }
+
+/// What a cancelled resize says ([`Event::SplitRefused`] after
+/// [`Event::CancelSplit`]): the runtime's words for it, in every program.
+pub const SPLIT_CANCELLED: &str = "the resize was cancelled: iPadOS is as it was, and your iPad restarts";
+/// The resize couldn't be cancelled: no ramdisk of this computer's was found.
+pub const SPLIT_CANCEL_LOST: &str = "your iPad wasn't found to cancel the resize: it goes on by itself";
 
 /// What to do where [`Flow::start_lost`] holds.
 pub const START_LOST: &str = "Your iPad is taking longer than usual. Unplug the cable at the iPad, wait 5 seconds, plug it back in.";
@@ -3392,6 +3420,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 flow.renaming_snapshot = false;
                 flow.snapshot_approved = false;
                 flow.snapshot_problem = Some(reason);
+                flow.split_after_snapshot = None;
             }
             return (flow, out);
         }
@@ -3579,6 +3608,71 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.confirming_split = false;
             return step(app, flow, Event::Approve(false));
         }
+        // Nothing starts while the snapshot is on its way out.
+        Event::Continue if matches!(flow.state, State::ChooseSplit { .. }) && flow.snapshot_busy() => return (flow, out),
+        // The marked snapshot goes first: removed now, or (iPadOS runs from
+        // it) renamed for the restart without it. The size approved waits
+        // for the storage as it is without it.
+        Event::Continue if flow.snapshot_marked && matches!(&flow.state, State::ChooseSplit { layout, approved: true, .. } if layout.offers_snapshot_removal()) => {
+            let State::ChooseSplit { layout, omarchy_gb, .. } = &flow.state else { unreachable!() };
+            let exact = layout.bytes();
+            let bytes = flow.split_bytes.unwrap_or_else(|| exact.total.saturating_sub(u64::from(*omarchy_gb) * GB));
+            if !split_fits(layout, bytes, true, &flow.options, &flow.space) {
+                return (flow, out);
+            }
+            let Some((snapshot, offer)) = layout.snapshot_offer() else { unreachable!() };
+            flow.split_smallest = bytes == layout.least_ipados(true);
+            flow.split_after_snapshot = Some(bytes);
+            flow.snapshot_problem = None;
+            match offer {
+                SnapshotOffer::Remove => {
+                    out.push(Effect::RemoveSnapshot { name: snapshot.name.clone() });
+                    flow.removing_snapshot = true;
+                }
+                _ => {
+                    out.push(Effect::RenameSnapshot { name: snapshot.name.clone() });
+                    flow.renaming_snapshot = true;
+                    flow.snapshot_approved = true;
+                }
+            }
+            return (flow, out);
+        }
+        Event::SetIpadosBytes(bytes) => {
+            if let State::ChooseSplit { layout, omarchy_gb, .. } = &mut flow.state {
+                let exact = layout.bytes();
+                let bytes = bytes.min(exact.total);
+                // (The disk's own size is a few blocks short of whole GB.)
+                *omarchy_gb = ((exact.total + 50_000_000).saturating_sub(bytes) / GB) as u32;
+                flow.split_bytes = Some(bytes);
+                flow.split_problem = None;
+            }
+            return (flow, out);
+        }
+        Event::MarkSnapshot(marked) => {
+            if let State::ChooseSplit { layout, .. } = &flow.state {
+                flow.snapshot_marked = marked && layout.offers_snapshot_removal() && !flow.snapshot_busy();
+            }
+            return (flow, out);
+        }
+        // Only a resize under way can be cancelled, and once.
+        Event::CancelSplit => {
+            if matches!(flow.state, State::Splitting { .. }) && !flow.split_cancelling {
+                flow.split_cancelling = true;
+                out.push(Effect::CancelSplit);
+            }
+            return (flow, out);
+        }
+        Event::SplitCancelFailed(why) => {
+            if matches!(flow.state, State::Splitting { .. }) {
+                flow.split_cancelling = false;
+                flow.split_problem = Some(why);
+            }
+            return (flow, out);
+        }
+        Event::SplitUnchanged => {
+            flow.split_unchanged = matches!(flow.state, State::Splitting { .. });
+            return (flow, out);
+        }
         Event::AssetFailed(asset, cause, reason) => {
             flow.assets.set(asset, AssetState::Failed(cause, reason));
             return (flow, out);
@@ -3610,6 +3704,17 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     if matches!(event, Event::SetOmarchySize(_) | Event::Approve(_)) && matches!(flow.state, State::ChooseSplit { .. }) {
         flow.split_problem = None;
     }
+    // A size in whole GB (the window's slider) takes the mark's place.
+    if matches!(event, Event::SetOmarchySize(_)) {
+        flow.split_bytes = None;
+    }
+    // What the split screen showed after iPadOS when a size was approved
+    // with the snapshot marked: only that goes without being asked again.
+    let named_outside = match &flow.state {
+        State::ChooseSplit { layout, .. } if flow.split_after_snapshot.is_some() => Some(layout.outside.clone()),
+        _ => None,
+    };
+    let was_splitting = matches!(flow.state, State::Splitting { .. });
     // Where the device is: the one the state is about, or any while it has none.
     match &event {
         // A board described before USB shows it (5.23) has no id yet.
@@ -3743,6 +3848,49 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 flow.snapshot_approved = false;
             }
         }
+    }
+    // The size approved with the snapshot marked lives as long as the
+    // approval to remove it: on the split's way.
+    if !matches!(flow.state, State::ChooseSplit { .. } | State::DfuAgain { why: Again::Prepare | Again::RetryPrepare, .. } | State::WaitingForIpados { .. }) {
+        flow.split_after_snapshot = None;
+    }
+    if flow.split_after_snapshot.is_none() {
+        flow.split_smallest = false;
+    }
+    // A layout read anew starts at its own suggestion, nothing marked.
+    if fresh_layout || !matches!(flow.state, State::ChooseSplit { .. }) {
+        flow.split_bytes = None;
+        flow.snapshot_marked = false;
+    }
+    // The snapshot is gone: the resize at the size approved with it, if
+    // iPadOS can still be that small and what goes with it is what was
+    // named; else the size is asked again.
+    if fresh_layout && !flow.snapshot_busy() {
+        if let (Some(bytes), State::ChooseSplit { device, layout, .. }) = (flow.split_after_snapshot, flow.state.clone()) {
+            if layout.snapshot.is_none() {
+                flow.split_after_snapshot = None;
+                let least = layout.least_ipados(false);
+                let bytes = if flow.split_smallest && least.abs_diff(bytes) <= GB { least } else { bytes };
+                flow.split_smallest = false;
+                if bytes < least {
+                    flow.split_problem = Some(for_model(device.model, &format!("iPadOS needs {} GB without its snapshot too: choose its size again.", in_gb(least))));
+                } else if named_outside.as_ref() == Some(&layout.outside) && split_fits(&layout, bytes, false, &flow.options, &flow.space) {
+                    let omarchy_gb = ((layout.bytes().total + 50_000_000).saturating_sub(bytes) / GB) as u32;
+                    flow.state = State::Splitting { device, omarchy_gb, link: Link::Up, reopened: false, progress: None };
+                    out.push(Effect::Resize { ipados_bytes: bytes });
+                }
+            } else if !layout.offers_snapshot_removal() {
+                // It stays after all: nothing to wait for.
+                flow.split_after_snapshot = None;
+            }
+        }
+    }
+    // What a split said of itself belongs to it.
+    if !matches!(flow.state, State::Splitting { .. }) {
+        flow.split_cancelling = false;
+    }
+    if !matches!(flow.state, State::Splitting { .. } | State::SplitDone { .. }) || (!was_splitting && matches!(flow.state, State::Splitting { .. })) {
+        flow.split_unchanged = false;
     }
     // A held boot only counts while the flow still waits for it.
     if !matches!(flow.state, State::WaitingForIpados { .. }) {
@@ -4169,6 +4317,9 @@ pub struct Ctx {
     /// An install into a disk file ([`Flow::disk_install`]): nothing of the
     /// device's own is erased.
     pub disk: bool,
+    /// The size iPadOS is resized to, where the split screen set it in
+    /// bytes ([`Flow::split_bytes`]).
+    pub split_bytes: Option<u64>,
 }
 
 /// [`update_with`] with the Options as they start and the device off USB.
@@ -4438,6 +4589,15 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // "Check again": the companion reads the storage anew (IpadosReady).
         (state @ S::ChooseSplit { .. }, E::Retry) => (state, vec![Effect::RefreshLayout]),
         (S::ChooseSplit { device, layout, omarchy_gb, .. }, E::Approve(approved)) => (S::ChooseSplit { device, layout, omarchy_gb, approved }, none()),
+        // The size marked in bytes: iPadOS is resized to exactly that, where
+        // it can be that small and the system has its room.
+        (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, E::Continue) if ctx.split_bytes.is_some() => {
+            let bytes = ctx.split_bytes.expect("checked");
+            if !split_fits(&layout, bytes, false, &ctx.options, &ctx.space) {
+                return (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, none());
+            }
+            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false, progress: None }, vec![Effect::Resize { ipados_bytes: bytes }])
+        }
         (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, E::Continue)
             // Below the release's recommendation it goes on too: the screens
             // ask first (Flow::space_check); only below its minimum not.
@@ -5043,6 +5203,22 @@ fn install_from_dfu(device: Device) -> (State, Vec<Effect>) {
         },
         vec![Effect::BootInstallEnv(id)],
     )
+}
+
+/// Whether iPadOS can be resized to `bytes` on `layout`: not below its
+/// smallest size (`removing`: without its snapshot, which goes first), not
+/// above the storage, and with the least room the system needs after it
+/// (none where the run only makes room).
+fn split_fits(layout: &Layout, bytes: u64, removing: bool, options: &Options, space: &Space) -> bool {
+    let total = layout.bytes().total;
+    let needs = if options.only_room { 0 } else { u64::from(space.minimum_gb()) * GB };
+    bytes >= layout.least_ipados(removing) && bytes <= total && bytes + needs <= total
+}
+
+/// A size in GB as the screens say it: "16", "5.3".
+fn in_gb(bytes: u64) -> String {
+    let gb = (bytes + GB / 2) / GB;
+    if (gb * GB).abs_diff(bytes) <= GB / 20 { gb.to_string() } else { format!("{:.1}", bytes as f64 / GB as f64) }
 }
 
 /// The split the slider opens at: the existing one if the storage was split

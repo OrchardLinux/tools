@@ -1446,6 +1446,7 @@ mod tests {
             (Asset::Chain, false, true, false, true),
             (Asset::Palera1n, false, false, true, false),
             (Asset::Overlay, false, false, false, false),
+            (Asset::Ramdisk, false, true, true, true),
         ];
         assert_eq!(table.len(), orchard_flow::assets::ALL.len());
         for (asset, by_system, by_orchard, by_route, by_board) in table {

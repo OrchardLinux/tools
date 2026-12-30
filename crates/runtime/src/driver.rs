@@ -660,6 +660,8 @@ impl<O: Observer> Driver<O> {
                 Effect::BootInstallEnv(_)
                     | Effect::BootIpadosWithOverlay(_)
                     | Effect::StartSplit { .. }
+                    | Effect::Resize { .. }
+                    | Effect::CancelSplit
                     | Effect::PrepareInstall
                     | Effect::StartInstall(_)
                     | Effect::RestartStream
@@ -769,6 +771,26 @@ impl<O: Observer> Driver<O> {
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
+                Effect::Resize { ipados_bytes } => drop(self.companion_jobs.send(CompanionJob::Resize { ipados: ipados_bytes })),
+                // Only our program in the ramdisk can give a shrink up: APFS
+                // puts the container back and the device restarts into iOS.
+                // Any other helper's goes on by itself.
+                Effect::CancelSplit => {
+                    let ecid = next.state.device().filter(|d| self.ramdisks.contains_key(&d.id)).map(|d| d.id.0.clone());
+                    let (cache, events) = (self.cache.clone(), self.events.clone());
+                    std::thread::spawn(move || {
+                        let cancelled = match ecid {
+                            Some(ecid) => crate::ramdisk_access::cancel(std::path::Path::new(crate::usbmux::SOCKET), &cache, &ecid, Duration::from_secs(90)),
+                            None => Ok(false),
+                        };
+                        orchard_cache::note!("{} cancel the resize: {cancelled:?}", crate::install::stamp());
+                        let _ = events.send(match cancelled {
+                            Ok(true) => Event::SplitRefused(orchard_flow::SPLIT_CANCELLED.into()),
+                            Ok(false) => Event::SplitCancelFailed(orchard_flow::SPLIT_CANCEL_LOST.into()),
+                            Err(e) => Event::SplitCancelFailed(e.to_string()),
+                        });
+                    });
+                }
                 Effect::ContinueSplit { apfs_bytes, splittable_bytes } => {
                     drop(self.companion_jobs.send(CompanionJob::ContinueSplit { apfs_bytes, splittable_bytes }))
                 }

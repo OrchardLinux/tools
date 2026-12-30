@@ -125,6 +125,10 @@ fn earlier_system(gb: u32) -> Vec<Partition> {
     ]
 }
 
+/// The size iPadOS was resized to in this demo, in bytes
+/// ([`Effect::Resize`]); 0: not resized.
+static RESIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What iPadOS reports before the split: 128 GB, 41 GB used.
 /// ORCHARD_DEMO_EXISTING=1: an earlier system of 32 GB is there, so the
 /// split asks before it erases it.
@@ -204,6 +208,15 @@ pub fn storage() -> Option<Layout> {
 /// about erasing by itself; the earlier system where the split was skipped,
 /// so the install asks.
 fn env_layout(omarchy_gb: u32) -> Layout {
+    // The room a resize in bytes made in this demo is what the install
+    // system finds, whatever the disk the demo began with.
+    let resized = RESIZED.load(std::sync::atomic::Ordering::Relaxed);
+    if resized > 0 {
+        let total = u64::from(ipados_layout().total_gb) * 1_000_000_000;
+        let room = total.saturating_sub(resized);
+        let goes = (room > orchard_flow::BOOT_BYTES).then(|| orchard_flow::Goes { bytes: room - orchard_flow::BOOT_BYTES, replaces: None, boot: None });
+        return Layout { total_gb: (total / 1_000_000_000) as u32, ipados_gb: (resized / 1_000_000_000) as u32, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes, outside_bytes: room, stays: vec![] };
+    }
     if let Some(disk) = std::env::var("ORCHARD_DEMO_ENV").ok().as_deref().and_then(env_disk) {
         return disk;
     }
@@ -322,9 +335,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     // (driver::start_named), so its flow has it at once.
     let listed = !one_app && !asks_system && system.is_some();
     let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ..Flow::new() };
-    flow.options.wait_for_start = given.wait_for_start;
+    // What is the program's in the Options, as the driver hands it on.
+    flow.options.keep_program(&given);
     flow.options.stop_in_dfu = given.stop_in_dfu;
-    flow.options.asks_linux_password = given.asks_linux_password;
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -480,6 +493,43 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 Effect::RemoveSnapshot { .. } => {
                     SNAPSHOT_GONE.store(true, std::sync::atomic::Ordering::Relaxed);
                     due.push((at(4.), Event::IpadosReady { layout: ipados_layout() }));
+                }
+                // A resize to a size in bytes (the terminal's storage screen):
+                // the shrink in fifty steps over five seconds, then done.
+                // The size it has: nothing to do, said at once.
+                Effect::Resize { ipados_bytes } => {
+                    let layout = ipados_layout();
+                    let (before, total) = (layout.bytes().ipados, layout.bytes().total);
+                    *omarchy_gb = (total.saturating_sub(ipados_bytes) / 1_000_000_000) as u32;
+                    if ipados_bytes == before && layout.outside.is_empty() {
+                        due.push((at(0.5), Event::SplitUnchanged));
+                        due.push((at(0.6), Event::SplitFinished { ok: true }));
+                    } else {
+                        SPLIT.store(true, std::sync::atomic::Ordering::Relaxed);
+                        RESIZED.store(ipados_bytes, std::sync::atomic::Ordering::Relaxed);
+                        for i in 0..=50u64 {
+                            let measured = if before > ipados_bytes { before - (before - ipados_bytes) * i / 50 } else { ipados_bytes };
+                            let progress = orchard_flow::SplitProgress { before_bytes: before, target_bytes: ipados_bytes, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None };
+                            due.push((at(0.1 * i as f32), Event::SplitProgress(progress)));
+                        }
+                        due.push((at(5.2), Event::SplitFinished { ok: true }));
+                    }
+                }
+                // Cancelled: nothing more of the shrink comes, iPadOS is as
+                // it was, and the device restarts into it.
+                Effect::CancelSplit => {
+                    due.retain(|(_, event)| !matches!(event, Event::SplitProgress(_) | Event::SplitFinished { .. } | Event::SplitUnchanged));
+                    SPLIT.store(false, std::sync::atomic::Ordering::Relaxed);
+                    RESIZED.store(0, std::sync::atomic::Ordering::Relaxed);
+                    due.push((at(1.5), Event::SplitRefused(orchard_flow::SPLIT_CANCELLED.into())));
+                    due.push((at(2.), Event::Detached { id: ipad().id }));
+                    due.push((at(6.), attached(UsbMode::Normal)));
+                }
+                // Out of the temporary iPadOS or the ramdisk for the round
+                // into DFU mode: off USB, then its own system.
+                Effect::RestartIpad if matches!(next.state, orchard_flow::State::DfuAgain { seen: None, .. }) => {
+                    due.push((at(1.), Event::Detached { id: ipad().id }));
+                    due.push((at(5.), attached(UsbMode::Normal)));
                 }
                 Effect::StartSplit { omarchy_gb: gb } => {
                     *omarchy_gb = gb;

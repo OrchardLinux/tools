@@ -5220,3 +5220,203 @@ fn a_linux_that_refuses_or_is_not_asked_leaves_the_round_to_the_buttons() {
     let (flow, _) = steps(App::Installer, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::LinuxNeedsPassword { user: None }, Event::LinuxRefused(LinuxRefusal::SignIn, "no".into())]);
     assert!(flow.linux_password.is_none() && flow.linux_refusal.is_none() && matches!(flow.state, State::Found { .. }));
 }
+
+// ---- The split in bytes (the terminal's storage screen) ----
+
+const GB: u64 = 1_000_000_000;
+
+/// The split screen of a flow, with the companion there.
+fn split_flow(layout: Layout) -> Flow {
+    steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout }]).0
+}
+
+#[test]
+fn a_size_in_bytes_is_resized_to_exactly_that() {
+    let bytes = 63_500_000_000;
+    let (flow, e) = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetIpadosBytes(bytes), Event::Approve(true), Event::Continue]);
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: bytes }], "no StartSplit in whole GB");
+    assert!(matches!(flow.state, State::Splitting { omarchy_gb: 64, .. }), "{:?}", flow.state);
+    // The whole GB follow the mark, for every rule on them.
+    let (flow, _) = step(App::Installer, split_flow(fresh()), Event::SetIpadosBytes(100 * GB));
+    assert!(matches!(flow.state, State::ChooseSplit { omarchy_gb: 28, .. }));
+    assert_eq!(flow.space_check().map(|c| c.chosen_gb), Some(28));
+    // Below what iPadOS needs (41 GB used, and room to run in): nothing.
+    let (flow, e) = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetIpadosBytes(41 * GB), Event::Approve(true), Event::Continue]);
+    assert!(e.is_empty() && matches!(flow.state, State::ChooseSplit { .. }));
+    // Less than the system needs (10 GB): nothing, unless the run only makes room.
+    let events = vec![Event::SetIpadosBytes(125 * GB), Event::Approve(true), Event::Continue];
+    let (flow, e) = steps_in(App::Installer, split_flow(fresh()), events.clone());
+    assert!(e.is_empty() && matches!(flow.state, State::ChooseSplit { .. }));
+    let mut room = split_flow(fresh());
+    room.options.only_room = true;
+    let (_, e) = steps_in(App::Installer, room.clone(), events);
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 125 * GB }]);
+    // ... where the smallest iOS size is still checked.
+    let (_, e) = steps_in(App::Installer, room, vec![Event::SetIpadosBytes(41 * GB), Event::Approve(true), Event::Continue]);
+    assert!(e.is_empty());
+    // The size it has always fits, however full it is.
+    let full = Layout { ipados_gb: 64, ipados_used_gb: 64, ..split_before() };
+    let (_, e) = steps_in(App::Installer, split_flow(full), vec![Event::SetIpadosBytes(64 * GB), Event::Approve(true), Event::Continue, Event::Continue]);
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 64 * GB }]);
+    // Partitions that go are confirmed first, as in whole GB.
+    let (flow, e) = steps_in(App::Installer, split_flow(split_before()), vec![Event::SetIpadosBytes(60 * GB), Event::Approve(true), Event::Continue]);
+    assert!(flow.confirming_split && e.is_empty());
+    let (_, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 60 * GB }]);
+    // Not without the companion, nor unapproved.
+    let (_, e) = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetIpadosBytes(bytes), Event::Continue]);
+    assert!(e.is_empty());
+    let (_, e) = steps_in(App::Installer, split_flow(fresh()), vec![Event::CompanionLost, Event::SetIpadosBytes(bytes), Event::Approve(true), Event::Continue]);
+    assert!(e.is_empty());
+}
+
+#[test]
+fn gb_frontends_split_as_before() {
+    // The window's slider, never a size in bytes.
+    let (flow, e) = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetOmarchySize(40), Event::Approve(true), Event::Continue]);
+    assert_eq!(e, vec![Effect::StartSplit { omarchy_gb: 40 }]);
+    assert_eq!(flow.split_bytes, None);
+    // A slider moved after a mark in bytes takes over again.
+    let (_, e) = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetIpadosBytes(63_500_000_000), Event::SetOmarchySize(40), Event::Approve(true), Event::Continue]);
+    assert_eq!(e, vec![Effect::StartSplit { omarchy_gb: 40 }]);
+    // A new layout starts at its own suggestion, in whole GB.
+    let (flow, _) = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetIpadosBytes(63_500_000_000), Event::IpadosReady { layout: fresh() }]);
+    assert_eq!(flow.split_bytes, None);
+    assert!(matches!(flow.state, State::ChooseSplit { omarchy_gb: 64, approved: false, .. }));
+    // The mark is the split screen's alone.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::SetIpadosBytes(5), Event::MarkSnapshot(true)]);
+    assert!(flow.split_bytes.is_none() && !flow.snapshot_marked);
+}
+
+/// 64 GB, 20 GB used, 19 GB of them held by a snapshot that can go.
+fn held_layout() -> Layout {
+    Layout {
+        total_gb: 64,
+        ipados_gb: 64,
+        ipados_used_gb: 20,
+        ipados_floor_gb: 45,
+        exact: None,
+        snapshot: Some(HeldSnapshot { name: "com.apple.os.update-AB".into(), frees_gb: Some(19), removable: true, runs_from: false, reason: None }),
+        outside: vec![],
+        goes: None,
+        outside_bytes: 0,
+        stays: vec![],
+    }
+}
+
+#[test]
+fn the_marked_snapshot_goes_first_and_the_size_holds() {
+    let l = held_layout();
+    assert_eq!((l.least_ipados(false), l.least_ipados(true)), (45 * GB + HEADROOM_BYTES, GB + HEADROOM_BYTES));
+    // 30 GB for iOS: below what it keeps with the snapshot, fine without.
+    let marked = vec![Event::MarkSnapshot(true), Event::SetIpadosBytes(30 * GB), Event::Approve(true), Event::Continue];
+    let (flow, e) = steps_in(App::Installer, split_flow(l.clone()), marked.clone());
+    assert_eq!(e, vec![Effect::RemoveSnapshot { name: "com.apple.os.update-AB".into() }]);
+    assert!(flow.removing_snapshot && matches!(flow.state, State::ChooseSplit { .. }));
+    assert_eq!(flow.split_after_snapshot, Some(30 * GB));
+    // Once at a time.
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(e.is_empty());
+    // It is gone: the resize starts at the size approved, without asking.
+    let freed = Layout { ipados_floor_gb: 0, ipados_used_gb: 1, snapshot: None, ..l.clone() };
+    let (after, e) = step(App::Installer, flow.clone(), Event::IpadosReady { layout: freed.clone() });
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 30 * GB }]);
+    assert!(matches!(after.state, State::Splitting { omarchy_gb: 34, .. }), "{:?}", after.state);
+    assert!(after.split_after_snapshot.is_none() && !after.snapshot_marked);
+    // Unmarked, the same size is below what it keeps: nothing.
+    let (_, e) = steps_in(App::Installer, split_flow(l.clone()), vec![Event::SetIpadosBytes(30 * GB), Event::Approve(true), Event::Continue]);
+    assert!(e.is_empty());
+    // The smallest size marked is the device's own word once it is gone.
+    let smallest = vec![Event::MarkSnapshot(true), Event::SetIpadosBytes(l.least_ipados(true)), Event::Approve(true), Event::Continue];
+    let (flow, _) = steps_in(App::Installer, split_flow(l.clone()), smallest);
+    let measured = Layout { exact: Some(Exact { total: 64 * GB, ipados: 64 * GB, used: GB, floor: GB + 300_000_000 }), ..freed.clone() };
+    let (_, e) = step(App::Installer, flow, Event::IpadosReady { layout: measured });
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: GB + 300_000_000 + HEADROOM_BYTES }]);
+    // A refusal: nothing is resized, the box says why, the size is asked again.
+    let (flow, _) = steps_in(App::Installer, split_flow(l.clone()), marked.clone());
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::SnapshotRefused("it is in use".into()), Event::IpadosReady { layout: l.clone() }]);
+    assert!(e.is_empty() && flow.split_after_snapshot.is_none());
+    assert!(matches!(flow.state, State::ChooseSplit { approved: false, .. }));
+    // Partitions approved with it go without a second question, if they
+    // are the ones that were there.
+    let with_parts = Layout { ipados_gb: 50, outside: vec![Partition { name: "Debian".into(), filesystem: "ext4".into(), gb: 14 }], ..l.clone() };
+    let typed = vec![Event::MarkSnapshot(true), Event::SetIpadosBytes(30 * GB), Event::Approve(true), Event::Continue, Event::Continue];
+    let (flow, e) = steps_in(App::Installer, split_flow(with_parts.clone()), typed.clone());
+    assert_eq!(e, vec![Effect::RemoveSnapshot { name: "com.apple.os.update-AB".into() }]);
+    let (_, e) = step(App::Installer, flow.clone(), Event::IpadosReady { layout: Layout { ipados_gb: 50, outside: with_parts.outside.clone(), ..freed.clone() } });
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 30 * GB }]);
+    // Another partition than was named: asked again, nothing resized.
+    let other = Layout { ipados_gb: 50, outside: vec![Partition { name: "Fedora".into(), filesystem: "ext4".into(), gb: 14 }], ..freed.clone() };
+    let (flow, e) = step(App::Installer, flow, Event::IpadosReady { layout: other });
+    assert!(e.is_empty() && matches!(flow.state, State::ChooseSplit { approved: false, .. }) && flow.split_after_snapshot.is_none());
+    // One iOS runs from: renamed, restarted, removed, and then the size.
+    let running = Layout { snapshot: Some(HeldSnapshot { removable: false, runs_from: true, ..l.snapshot.clone().unwrap() }), ..l.clone() };
+    let (flow, e) = steps_in(App::Installer, split_flow(running), marked);
+    assert_eq!(e, vec![Effect::RenameSnapshot { name: "com.apple.os.update-AB".into() }]);
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::SnapshotRenamed, dfu(ipad6())]);
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }), "{:?}", flow.state);
+    assert_eq!(flow.split_after_snapshot, Some(30 * GB));
+    let (flow, e) = step(App::Installer, flow, Event::IpadosReady { layout: l.clone() });
+    assert_eq!(e, vec![Effect::RemoveSnapshot { name: "com.apple.os.update-AB".into() }]);
+    let (_, e) = step(App::Installer, flow, Event::IpadosReady { layout: freed });
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 30 * GB }]);
+}
+
+#[test]
+fn a_size_that_no_longer_fits_is_asked_again() {
+    let marked = vec![Event::MarkSnapshot(true), Event::SetIpadosBytes(10 * GB), Event::Approve(true), Event::Continue];
+    let (flow, _) = steps_in(App::Installer, split_flow(held_layout()), marked);
+    // Without its snapshot iOS still keeps 24 GB.
+    let still = Layout { ipados_floor_gb: 24, ipados_used_gb: 20, snapshot: None, ..held_layout() };
+    let (flow, e) = step(App::Installer, flow, Event::IpadosReady { layout: still });
+    assert!(e.is_empty(), "{e:?}");
+    assert!(matches!(flow.state, State::ChooseSplit { approved: false, .. }));
+    assert_eq!(flow.split_problem.as_deref(), Some("iPadOS needs 24.5 GB without its snapshot too: choose its size again."));
+    assert!(flow.split_after_snapshot.is_none() && flow.split_bytes.is_none());
+    // The next mark is a new try.
+    let (flow, _) = step(App::Installer, flow, Event::SetIpadosBytes(30 * GB));
+    assert!(flow.split_problem.is_none());
+    // Left behind with the split's way.
+    let (flow, _) = steps_in(App::Installer, split_flow(held_layout()), vec![Event::MarkSnapshot(true), Event::SetIpadosBytes(30 * GB), Event::Approve(true), Event::Continue, dfu(ipad6())]);
+    assert!(matches!(flow.state, State::Found { .. }) && flow.split_after_snapshot.is_none() && !flow.snapshot_marked);
+}
+
+#[test]
+fn cancel_goes_out_only_while_it_splits() {
+    let splitting = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetIpadosBytes(60 * GB), Event::Approve(true), Event::Continue]).0;
+    let (flow, e) = step(App::Installer, splitting.clone(), Event::CancelSplit);
+    assert_eq!(e, vec![Effect::CancelSplit]);
+    assert!(flow.split_cancelling && matches!(flow.state, State::Splitting { .. }));
+    // Once.
+    let (flow, e) = step(App::Installer, flow, Event::CancelSplit);
+    assert!(e.is_empty());
+    // It couldn't be: the resize goes on, and the screen says so.
+    let (went_on, _) = step(App::Installer, flow.clone(), Event::SplitCancelFailed("your iPad wasn't found".into()));
+    assert!(!went_on.split_cancelling && matches!(went_on.state, State::Splitting { .. }));
+    assert_eq!(went_on.split_problem.as_deref(), Some("your iPad wasn't found"));
+    // It was: as a split that stopped, with why.
+    let (stopped, _) = step(App::Installer, flow, Event::SplitRefused("the resize was cancelled".into()));
+    assert!(matches!(stopped.state, State::WaitingForIpados { .. }) && !stopped.split_cancelling);
+    assert_eq!(stopped.split_problem.as_deref(), Some("the resize was cancelled"));
+    // Anywhere else nothing goes out.
+    for flow in [split_flow(fresh()), steps_in(App::Installer, splitting, vec![Event::SplitFinished { ok: true }]).0, Flow::new()] {
+        let (flow, e) = step(App::Installer, flow, Event::CancelSplit);
+        assert!(e.is_empty() && !flow.split_cancelling, "{:?}", flow.state);
+    }
+}
+
+#[test]
+fn a_storage_that_was_so_already_says_so() {
+    let splitting = steps_in(App::Installer, split_flow(split_before()), vec![Event::SetIpadosBytes(64 * GB), Event::Approve(true), Event::Continue, Event::Continue]).0;
+    assert!(!splitting.split_unchanged);
+    let (flow, _) = steps_in(App::Installer, splitting.clone(), vec![Event::SplitUnchanged, Event::SplitFinished { ok: true }]);
+    assert!(matches!(flow.state, State::SplitDone { .. }) && flow.split_unchanged);
+    // One that was resized doesn't.
+    let (flow, _) = step(App::Installer, splitting, Event::SplitFinished { ok: true });
+    assert!(!flow.split_unchanged);
+    // It belongs to that split: the next one starts without it.
+    let again = steps_in(App::Installer, split_flow(split_before()), vec![Event::SetIpadosBytes(64 * GB), Event::Approve(true), Event::Continue, Event::Continue, Event::SplitUnchanged, Event::SplitFinished { ok: true }, Event::Continue]).0;
+    assert!(!again.split_unchanged, "{:?}", again.state);
+    let (flow, _) = step(App::Installer, Flow::new(), Event::SplitUnchanged);
+    assert!(!flow.split_unchanged);
+}
