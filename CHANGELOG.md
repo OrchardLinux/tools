@@ -31,6 +31,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   asks for `erase` after naming what goes.
 - What an install lists as erased is now only what it replaces, in scripts
   and in the app too. Other systems were listed although they always stayed.
+- On the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s) `orchard resize` and the
+  resize in an install start Apple's restore system without checkra1n and
+  Pongo, as on the A8 and A9, and another connected device no longer stops
+  them. This start crashed on the A7 before (#393).
+- A start that lost the USB connection after the first bootloader goes on from
+  there after a replug and a new start, without DFU mode again.
 - `orchard dfu enter` goes step by step in the look of `orchard resize`. From
   a running Linux it asks for the system's password and restarts it into
   recovery mode, where it used to give up; when the system doesn't answer over

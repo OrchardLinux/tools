@@ -21,10 +21,8 @@ use std::time::{Duration, Instant};
 
 /// The chips whose ramdisk boot goes through Pongo. The A10, A10X and A11:
 /// their Secure Enclave refuses a start from DFU mode, and Pongo brings it up
-/// first. The A7: started by the patched iBSS and iBEC, Apple's restore
-/// kernel panics at launchd (libSystem.B.dylib's code signature is refused:
-/// j86m and j71, iOS 12.5.x, #393); through Pongo it runs (j71).
-const THROUGH_PONGO: [&str; 4] = ["s5l8960x", "t8010", "t8011", A11];
+/// first.
+const THROUGH_PONGO: [&str; 3] = ["t8010", "t8011", A11];
 
 /// The A11: taken only once its owner has answered for the passcode
 /// ([`confirm_a11`]), and only through Pongo.
@@ -412,9 +410,8 @@ mod tests {
     }
 
     #[test]
-    fn the_a7_goes_through_pongo_and_the_a8_and_a9_through_the_patched_ibss() {
-        assert!(super::fits("s5l8960x") && super::THROUGH_PONGO.contains(&"s5l8960x"));
-        for soc in ["t7000", "t7001", "s8000", "s8001", "s8003"] {
+    fn the_a7_to_a9_go_through_the_patched_ibss() {
+        for soc in ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003"] {
             assert!(super::fits(soc) && !super::THROUGH_PONGO.contains(&soc));
         }
     }

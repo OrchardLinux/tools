@@ -12,7 +12,7 @@ The route taken when none is named on A7 to A10X with iOS 12 or later
 | Chips | Start | State |
 | --- | --- | --- |
 | A10, A10X | through Pongo | The parts ran by hand on an iPad 6 (iPadOS 17.7.11), with a shrink. This code as a whole has not run on a device. |
-| A7 | through Pongo (checkra1n) | An iPad Air (iPad4,1), freshly restored to iOS 12.5.8, was resized by `orchard resize --ramdisk` from a Mac, its system snapshot removed first; iOS started again. Through the patched iBSS and iBEC, Apple's restore kernel panics at launchd (#393). |
+| A7 | patched iBSS and iBEC | An iPad Air (iPad4,1) with iOS 12.5.5 was started this way and made larger by `orchard resize`; the shrinks on it, one with its system snapshot removed, ran through Pongo (checkra1n). The A7's manifest names no trust cache: it goes with the A8's, and the iBEC is patched to take a second manifest; without that the kernel gets the installed system's trust cache and panics at launchd (#393). The patch fits the iBEC of every A7 model (iOS 12.5.8). |
 | A8, A9 | patched iBSS and iBEC | Run with `orchard resize --ramdisk`, iOS starting again after the resize: iPhone 6s (A9; smaller, and larger again up to the whole disk), iPad Air 2 (A8X), and an iPhone 6 Plus (A8) on iOS 12 with snapshot removal. |
 | A11 | through Pongo | An iPhone 8 (iOS 16.7.16) was resized, with no passcode ever set since its restore. With one set once and removed, the data volume stays locked and iOS comes back unchanged. `orchard resize --ramdisk` asks first. Never started by the patched iBSS: that way one iPhone 8 lost its iOS. |
 | A12 and later | | Not offered. |
