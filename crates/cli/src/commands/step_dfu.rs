@@ -123,7 +123,12 @@ fn round(cx: &Cx) -> Step {
             Some(user) => format!("Password for {user} on {name}"),
             None => format!("Password on {name}"),
         };
-        return Step::new(StepId::LinuxPassword, "linux password").ask(Ask::Line { title, secret: true, problem: asked.problem.clone(), stays: true, busy: asked.busy });
+        // The running Linux checks it: that turns, with the line typed
+        // closed above it. One that isn't taken is asked again, with why.
+        if asked.busy {
+            return Step::waiting("linux password checks", "Checking the password");
+        }
+        return Step::new(StepId::LinuxPassword, "linux password").ask(Ask::Line { title, secret: true, problem: asked.problem.clone(), stays: true, busy: false });
     }
     // Through recovery mode: the flow restarts the device and lights the rows.
     if let Some(run) = recovery {
