@@ -533,6 +533,9 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         // pwned DFU mode (Options::from_proxy). A 64-bit board's only: the
         // 32-bit m1n1 starts Linux only from what is packed behind it.
         UsbMode::M1n1 if app == App::Installer && options.from_proxy && !device.arm => FoundView { can_make_room: true, can_erase: erase, board_notice: false, ..acting(Next::Install, OptionsFor::Start) },
+        // Waiting in m1n1's proxy, where an earlier start ended: the
+        // launcher reads what is installed from there and starts it.
+        UsbMode::M1n1 if app == App::Launcher && options.from_proxy && !options.stop_in_dfu => FoundView { board_notice: false, ..acting(Next::StartSystem, OptionsFor::Start) },
         UsbMode::Pongo | UsbMode::M1n1 => waiting(Next::RestartNormally),
         // Nothing of ours starts from plain DFU mode here.
         UsbMode::Dfu if needs_pwned => waiting(Next::RestartNormally),

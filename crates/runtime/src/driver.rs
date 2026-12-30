@@ -708,6 +708,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::RestartStream
                     | Effect::ListEntries(_)
                     | Effect::BootEntry(_)
+                    | Effect::LeaveProxy(_)
                     | Effect::PrepareRecovery(_)
                     | Effect::RestartFromRecovery(_)
                     | Effect::EnterRecovery(_)
@@ -805,14 +806,26 @@ impl<O: Observer> Driver<O> {
                     if let Some(device) = next.state.device() {
                         // Asked to list, or for one entry: the computer picks.
                         // Else m1n1 starts the system by itself.
-                        let job = match next.ask_entry {
-                            true => crate::launcher::Job::List(device.clone()),
-                            false => crate::launcher::Job::Start(device.clone()),
+                        // In m1n1's proxy already: nothing is sent to it,
+                        // its entries are read through the m1n1 that runs.
+                        let parked = next.at.as_ref().is_some_and(|(id, mode)| *id == device.id && *mode == orchard_flow::UsbMode::M1n1);
+                        let job = match (parked, next.ask_entry) {
+                            (true, _) => crate::launcher::Job::Parked,
+                            (false, true) => crate::launcher::Job::List(device.clone()),
+                            (false, false) => crate::launcher::Job::Start(device.clone()),
                         };
                         drop(self.launcher_jobs.send(job));
                     }
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
+                // Nothing is started after all: out of m1n1's proxy, and
+                // heard before the run ends (the restart sends no answer).
+                Effect::LeaveProxy(_) => {
+                    let (done, out) = mpsc::channel();
+                    if self.launcher_jobs.send(crate::launcher::Job::Leave(done)).is_ok() {
+                        let _ = out.recv_timeout(Duration::from_secs(10));
+                    }
+                }
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
                 // The silent device at this port, reconnected without a hand
                 // on the cable. Looked at again first: only while it is

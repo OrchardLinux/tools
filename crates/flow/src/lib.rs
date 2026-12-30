@@ -4936,7 +4936,7 @@ fn terminal_systems(app: App, mut flow: Flow, list: Vec<System>) -> (Flow, Vec<E
             return (flow, Vec::new());
         }
         let chosen = Chosen { id: system.id.clone(), channel };
-        let (mut flow, mut out) = if flow.system.as_ref() == Some(&chosen) { (flow, Vec::new()) } else { use_system(flow, chosen) };
+        let (mut flow, out) = if flow.system.as_ref() == Some(&chosen) { (flow, Vec::new()) } else { use_system(flow, chosen) };
         let settled = flow.channel.is_some() || system.channels.len() <= 1 || !flow.asks_system;
         if settled {
             flow.system_chosen = true;
@@ -5888,6 +5888,13 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             let id = state.device().expect("a round's device").id.clone();
             (state, vec![Effect::RestartFromRecovery(id), Effect::Quit])
         }
+        // Quit with the entries listed, or with nothing to start: m1n1
+        // holds the device in its proxy, with a black screen. For a program
+        // whose run ends there it restarts into its own system first.
+        (state @ (S::ChooseEntry { .. } | S::NothingInstalled { .. }), E::Quit) if ctx.options.leaves_proxy => {
+            let id = state.device().expect("the launcher's device").id.clone();
+            (state, vec![Effect::LeaveProxy(id), Effect::Quit])
+        }
         (state, E::Quit) => (state, vec![Effect::Quit]),
 
         // Anything else leaves the state as it is.
@@ -6025,6 +6032,8 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode, pressed: bool) -> (
         return match mode {
             // Pongo is where a start from DFU mode gets to: it goes on from there.
             UsbMode::Dfu | UsbMode::PwnedDfu | UsbMode::Pongo => reached_dfu(app, ctx, device, Again::Install),
+            // In m1n1's proxy already: its entries are read from there.
+            UsbMode::M1n1 if app == App::Launcher && ctx.options.from_proxy => launch(device),
             _ => to_dfu(ctx, device, Again::Install, Some(mode)),
         };
     }

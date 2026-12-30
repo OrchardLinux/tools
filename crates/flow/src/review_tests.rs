@@ -134,3 +134,56 @@ fn the_helpers_round_is_not_tried_again_from_pwned_dfu_mode() {
         assert!(!at(round(Again::Retry, seen), seen).tries_again(app), "{seen:?}");
     }
 }
+
+fn entries() -> Vec<Entry> {
+    vec![Entry { id: "a".into(), title: "A".into(), kernel: "6".into(), default: true }, Entry { id: "b".into(), title: "B".into(), kernel: "6".into(), default: false }]
+}
+
+/// 5. Leaving the list of entries (or "nothing installed") restarts the
+/// device out of m1n1's proxy first, for a program that says so; the
+/// window's Quit is as it was.
+#[test]
+fn quit_with_the_entries_listed_takes_the_device_out_of_the_proxy() {
+    let app = App::Launcher;
+    for state in [State::ChooseEntry { device: ipad6(), entries: entries(), selected: 0 }, State::NothingInstalled { device: ipad6() }] {
+        let flow = at(state.clone(), Some(UsbMode::M1n1));
+        let (_, effects) = step(app, flow, Event::Quit);
+        assert_eq!(acts(&effects), [Effect::LeaveProxy(ipad6().id), Effect::Quit]);
+        // The window.
+        let mut flow = at(state, Some(UsbMode::M1n1));
+        flow.options = Options::default();
+        let (_, effects) = step(app, flow, Event::Quit);
+        assert_eq!(acts(&effects), [Effect::Quit]);
+    }
+    // Once an entry starts, nothing is taken back.
+    let flow = at(State::Starting { device: ipad6(), title: "A".into() }, Some(UsbMode::M1n1));
+    assert_eq!(acts(&step(app, flow, Event::Quit).1), [Effect::Quit]);
+}
+
+/// 5. A launch that finds the device in m1n1's proxy (an earlier start
+/// ended there) lists its entries from there; the window asks for a
+/// restart, as it did, and so does `orchard dfu enter`.
+#[test]
+fn a_launch_lists_the_entries_of_a_device_found_in_the_proxy() {
+    let app = App::Launcher;
+    let options = Options { wait_for_start: true, from_proxy: true, leaves_proxy: true, ..Options::default() };
+    let (flow, effects) = run(app, Flow { options: options.clone(), ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::M1n1)]);
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::M1n1, .. }), "{:?}", flow.state);
+    assert!(acts(&effects).is_empty());
+    // Nothing to choose there: the program sends it without asking.
+    assert_eq!(flow.unasked(app), Some(Event::Continue));
+    let (flow, effects) = step(app, flow, Event::Continue);
+    assert!(matches!(flow.state, State::Launching { .. }), "{:?}", flow.state);
+    assert_eq!(acts(&effects), [Effect::ListEntries(ipad6().id)]);
+    let (flow, _) = step(app, flow, Event::EntriesListed(entries()));
+    assert!(matches!(flow.state, State::ChooseEntry { selected: 0, .. }), "{:?}", flow.state);
+    // The window, and a run that ends in DFU mode: a restart first.
+    for options in [Options::default(), Options { stop_in_dfu: true, ..options }] {
+        let (flow, _) = run(app, Flow { options: options.clone(), ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::M1n1)]);
+        let State::Found { device, mode, .. } = &flow.state else { panic!("{:?}", flow.state) };
+        let view = rules::found(app, &flow.options, device, *mode, false);
+        assert!(!view.can_continue && view.next == rules::Next::RestartNormally, "{options:?}");
+        let (after, effects) = step(app, flow.clone(), Event::Continue);
+        assert!(acts(&effects).is_empty() && after.state == flow.state);
+    }
+}
