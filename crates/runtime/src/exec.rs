@@ -290,6 +290,9 @@ pub struct Executor {
     verified: Arc<Mutex<HashMap<PathBuf, Checked>>>,
     /// Where the root's download waits while what a start needs is fetched.
     gate: Arc<Gate>,
+    /// The system and channel chosen from orchard's list (`set_chosen`):
+    /// a release read for it says so.
+    chosen: Arc<Mutex<Option<orchard_flow::Chosen>>>,
     /// The tools the next fetch of them brings (`want`).
     wanted: Arc<Mutex<Vec<Tool>>>,
     /// The start the next fetch of the boot files is for (`want_chain`).
@@ -338,7 +341,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), gate: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), gate: Arc::default(), chosen: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings. Other ones than
@@ -349,6 +352,12 @@ impl Executor {
             self.epochs.route.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *wanted = tools;
         }
+    }
+
+    /// The system and channel the flow chose from orchard's list
+    /// (`Effect::UseSystem`): releases read from here on are that choice's.
+    pub fn set_chosen(&self, chosen: Option<orchard_flow::Chosen>) {
+        *self.chosen.lock().expect("chosen lock") = chosen;
     }
 
     /// The start the next `Fetch(Asset::Chain)` is for ([`chain_needs`]).
@@ -529,6 +538,7 @@ impl Executor {
                 // built for (install --kernel --device) says its root's
                 // architecture, else the 64-bit root is the likely one.
                 let local = self.platform.as_ref().and_then(|p| p.boards.first());
+                let chosen = self.chosen.lock().expect("chosen lock").clone();
                 let rel = match board.or(local.map(String::as_str)) {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
@@ -538,8 +548,16 @@ impl Executor {
                 // What the screens say of it (its name, version and account)
                 // with it. Not of a release another choice replaced since.
                 if needed() {
-                    let _ = self.events.send(Event::Space(orchard_flow::Space::of(rel.minimum_bytes, rel.recommended_bytes)));
-                    let _ = self.events.send(Event::Release(release_info(&rel)));
+                    let space = orchard_flow::Space::of(rel.minimum_bytes, rel.recommended_bytes);
+                    // Read for a choice from orchard's list: said with that
+                    // choice, so that one made meanwhile doesn't take it.
+                    match chosen {
+                        Some(system) => drop(self.events.send(Event::ReleaseOf { system, space, release: release_info(&rel) })),
+                        None => {
+                            let _ = self.events.send(Event::Space(space));
+                            let _ = self.events.send(Event::Release(release_info(&rel)));
+                        }
+                    }
                 }
                 self.download(&rel.root_map)?;
                 self.download(&rel.root).map(drop)

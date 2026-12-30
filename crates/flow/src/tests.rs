@@ -7015,3 +7015,38 @@ fn room_made_in_this_run_is_agreed_as_made() {
     assert!(resized(room).agreed.is_none());
     assert!(resized(split_flow(fresh())).agreed.is_none());
 }
+
+// ---- A release is its choice's ----
+
+#[test]
+fn a_release_for_a_system_no_longer_chosen_is_dropped() {
+    let app = App::Installer;
+    let release = |name: &str, version: &str| ReleaseInfo { name: name.into(), version: version.into(), ..release_of(name) };
+    let (omarchy, alpine) = (Chosen { id: "omarchy-a".into(), channel: Channel::Stable }, Chosen { id: "minimal-linux".into(), channel: Channel::Stable });
+    let needs = |gb: u64| Space::of(Some(gb * GB - BOOT_BYTES), None);
+    // The list is up with its first system; the highlight moves on while
+    // that one's release is still being read.
+    let (flow, _) = asking(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+    assert_eq!(flow.system, Some(omarchy.clone()));
+    let (flow, _) = step(app, flow, Event::SelectSystem(1));
+    assert_eq!((flow.system.clone(), flow.release.clone()), (Some(alpine.clone()), None));
+    let before = flow.clone();
+    let (flow, e) = step(app, flow, Event::ReleaseOf { system: omarchy.clone(), space: needs(8), release: release("Omarchy A", "0.6.4") });
+    assert!(e.is_empty() && flow == before, "neither its name nor the space it needs is the choice's");
+    // Its own release is taken, with its space.
+    let (flow, _) = step(app, flow, Event::ReleaseOf { system: alpine.clone(), space: needs(4), release: release("Minimal Alpine", "3.21") });
+    assert_eq!((flow.release.as_ref().map(|r| r.version.as_str()), flow.space.minimum_gb()), (Some("3.21"), 4));
+    // The first one's, arriving after it: dropped too.
+    let before = flow.clone();
+    let (flow, _) = step(app, flow, Event::ReleaseOf { system: omarchy.clone(), space: needs(8), release: release("Omarchy A", "0.6.4") });
+    assert!(flow == before);
+    // Another channel of the same system is another choice.
+    let (flow, _) = steps_in(app, flow, vec![Event::SelectSystem(0), Event::SetChannel(Channel::Dev)]);
+    let before = flow.clone();
+    let (flow, _) = step(app, flow, Event::ReleaseOf { system: omarchy, space: needs(8), release: release("Omarchy A", "0.6.4") });
+    assert!(flow == before && flow.release.is_none());
+    // With no choice from a list (a release given by its index), the
+    // runtime says it plainly, as before.
+    let (flow, _) = steps_in(app, Flow::new(), vec![Event::Started, Event::Space(needs(8)), Event::Release(release("Omarchy A", "0.6.4"))]);
+    assert!(flow.release.is_some() && flow.space.minimum_gb() == 8);
+}

@@ -755,6 +755,7 @@ impl<O: Observer> Driver<O> {
                         Some(d) => {
                             orchard_cache::note!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
                             self.executor.set_system(&d.repository, d.tags.as_deref(), chosen.channel);
+                            self.executor.set_chosen(Some(chosen.clone()));
                             orchard_flow::set_system_name(&d.system.name);
                             self.observer.system(d);
                         }

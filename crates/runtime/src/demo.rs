@@ -740,11 +740,19 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 Effect::Quit => observer.quit(),
                 // The root's fetch reads the release first, as the executor does.
                 Effect::Fetch(asset @ orchard_flow::Asset::RootImage) => {
+                    // (Said with the choice it is read for: one made in the
+                    // meantime doesn't take it.)
                     if let Some(release) = release_of(&next, &systems, terminal) {
-                        if terminal {
-                            due.push((at(0.3), Event::Space(space())));
+                        let space = if terminal { space() } else { next.space };
+                        match next.system.clone() {
+                            Some(system) => due.push((at(0.3), Event::ReleaseOf { system, space, release })),
+                            None => {
+                                if terminal {
+                                    due.push((at(0.3), Event::Space(space)));
+                                }
+                                due.push((at(0.3), Event::Release(release)));
+                            }
                         }
-                        due.push((at(0.3), Event::Release(release)));
                     }
                     due.push((at(0.5), Event::AssetReady(asset)));
                 }

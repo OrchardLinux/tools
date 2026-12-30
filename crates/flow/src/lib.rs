@@ -1122,6 +1122,12 @@ pub enum Event {
     Space(Space),
     /// The chosen system's release, read: what the screens say of it.
     Release(ReleaseInfo),
+    /// A release, read for this choice of system and channel: the space it
+    /// needs and what the screens say of it, as [`Event::Space`] and
+    /// [`Event::Release`] together. Taken only while that is still the
+    /// choice: one read for a system or channel chosen before is dropped.
+    /// What the runtime sends wherever the system was chosen from the list.
+    ReleaseOf { system: Chosen, space: Space, release: ReleaseInfo },
     /// orchard's list couldn't be read (the runtime tries again).
     SystemsFailed(String),
     /// "Choose a system": the system at this place of the list.
@@ -3982,6 +3988,15 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
                 flow.storage = layout;
             }
             Ok((flow, Vec::new()))
+        }
+        // A release that names the choice it was read for: only the one
+        // that still stands.
+        Event::ReleaseOf { system, space, release } => {
+            if flow.system.as_ref() != Some(&system) {
+                return Ok((flow, Vec::new()));
+            }
+            flow.space = space;
+            Err((flow, Event::Release(release)))
         }
         // A reading that names its device: only the one that was asked.
         Event::StorageOf { device, layout } => {
