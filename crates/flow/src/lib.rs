@@ -2340,11 +2340,51 @@ impl Flow {
     /// was fetched ahead for a choice not made yet, and the error over the
     /// list would keep the user from choosing another channel or system.
     /// Continue with that choice shows it.
+    ///
+    /// Never the ramdisk route's files: they are fetched ahead of a start
+    /// that fetches what it lacks itself, and says itself why it can't.
     pub fn failed_asset(&self) -> Option<(assets::Asset, Cause, &str)> {
         if matches!(self.state, State::ChooseSystem { .. }) {
             return None;
         }
-        self.assets.failed()
+        self.failed_among(&assets::ALL)
+    }
+
+    /// The first of `assets` that failed and is the person's to hear of:
+    /// not the ramdisk route's files, and not one that failed quietly.
+    fn failed_among(&self, assets: &[Asset]) -> Option<(assets::Asset, Cause, &str)> {
+        assets.iter().filter(|a| **a != Asset::Ramdisk && !self.quiet_failed.contains(a)).find_map(|&a| match self.assets.get(a) {
+            AssetState::Failed(cause, reason) => Some((a, *cause, reason.as_str())),
+            _ => None,
+        })
+    }
+
+    /// The files the present step waits for: the start under way can't go
+    /// on without them, or the install can't be written. Empty wherever
+    /// the run goes on without any (a question, a round into DFU mode, a
+    /// resize): what is fetched meanwhile is fetched ahead.
+    pub fn step_waits_for(&self) -> Vec<Asset> {
+        let mut waits: Vec<Asset> = match &self.state {
+            State::WaitingForIpados { .. } if self.helper() == Some(Helper::Ramdisk) => vec![Asset::Palera1n, Asset::Ramdisk],
+            State::WaitingForIpados { .. } => vec![Asset::Palera1n, Asset::Overlay],
+            State::CreateAccount { .. } | State::Installing { .. } => {
+                vec![Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage]
+            }
+            State::Launching { .. } => vec![Asset::Palera1n, Asset::Chain],
+            _ => Vec::new(),
+        };
+        // A start or a write held back until its files are here.
+        let held: &[Asset] = match (self.boot_waiting.is_some(), self.write_waiting || self.start_waiting.is_some()) {
+            (true, _) => &[Asset::Palera1n, Asset::Overlay],
+            (false, true) => &[Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage],
+            (false, false) => &[],
+        };
+        for asset in held {
+            if !waits.contains(asset) {
+                waits.push(*asset);
+            }
+        }
+        waits
     }
 
     /// The first system of the list `device` can install.
@@ -2782,7 +2822,7 @@ impl Flow {
     /// [`Options::quiet_fetches`] asks this in place of
     /// [`Flow::failed_asset`].
     pub fn waited_failure(&self) -> Option<(assets::Asset, Cause, &str)> {
-        None
+        self.failed_among(&self.step_waits_for())
     }
 
     /// How long the device may stay off USB from now before the runtime
@@ -3077,6 +3117,7 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     if flow.options.skip_recovery && flow.screen(app) != screen {
         flow.options.skip_recovery = false;
     }
+    settle_quiet(&mut flow, &mut effects);
     keep_answered(&mut flow, on_form);
     // What a running Linux asks or refuses belongs to the round that
     // found it running; its name, to the device while it runs it.
@@ -3100,6 +3141,27 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.away_long = false;
     }
     (flow, effects)
+}
+
+/// The files that failed with nothing waiting for them
+/// (`Flow::quiet_failed`): one that a step has come to wait for is fetched
+/// again, once, and a failure from then on is the person's; one that was
+/// put back or asked for again meanwhile is no longer held.
+fn settle_quiet(flow: &mut Flow, effects: &mut Vec<Effect>) {
+    if flow.quiet_failed.is_empty() {
+        return;
+    }
+    let waits = flow.step_waits_for();
+    for asset in std::mem::take(&mut flow.quiet_failed) {
+        match flow.assets.get(asset) {
+            AssetState::Failed(..) if waits.contains(&asset) => {
+                flow.assets.set(asset, AssetState::NotStarted);
+                effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
+            }
+            AssetState::Failed(..) => flow.quiet_failed.push(asset),
+            _ => {}
+        }
+    }
 }
 
 /// The account form opened anew for the device an account was given for
@@ -3966,6 +4028,10 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::AssetFailed(asset, cause, reason) => {
             flow.assets.set(asset, AssetState::Failed(cause, reason));
+            // Nothing waits for it: quiet, and fetched again once a step does.
+            if flow.options.quiet_fetches && !flow.step_waits_for().contains(&asset) && !flow.quiet_failed.contains(&asset) {
+                flow.quiet_failed.push(asset);
+            }
             return (flow, out);
         }
         Event::RetryAssets => {

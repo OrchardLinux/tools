@@ -403,3 +403,104 @@ fn the_launchers_own_choice_of_ibss_fetches_its_boot_files() {
     assert!(fetches(&e).contains(&Asset::Chain), "{e:?}");
     assert_eq!(flow.assets.chain_for, Some(Some(Start::Ibss)));
 }
+
+/// 12. A file fetched ahead that fails while no step waits for it says
+/// nothing in the terminal, in whatever state; the window shows it at
+/// once, as it did.
+#[test]
+fn a_file_nothing_waits_for_fails_quietly() {
+    let app = App::Installer;
+    let failed = |asset| Event::AssetFailed(asset, Cause::Network, "down".into());
+    let split = State::Splitting { device: ipad6(), omarchy_gb: 32, link: Link::Up, reopened: false, progress: None };
+    let found = State::Found { device: ipad6(), mode: UsbMode::Normal, confirm_skip: false, restart: false };
+    let round = State::DfuAgain { device: ipad6(), why: Again::Prepare, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false };
+    for state in [found, split, round, State::SplitDone { device: ipad6(), omarchy_gb: 32 }] {
+        for asset in [Asset::Chain, Asset::RootImage, Asset::Firmware, Asset::Palera1n, Asset::Overlay, Asset::Ramdisk] {
+            let flow = at(state.clone(), Some(UsbMode::Normal));
+            assert!(flow.step_waits_for().is_empty(), "{state:?}");
+            let (flow, effects) = step(app, flow, failed(asset));
+            assert!(effects.is_empty());
+            assert_eq!(flow.waited_failure(), None, "{asset:?} on {:?}", flow.state);
+            assert_eq!(flow.failed_asset(), None, "said nowhere: {asset:?}");
+            assert!(matches!(flow.assets.get(asset), AssetState::Failed(..)));
+            // The window: at once, but for the ramdisk route's files.
+            let mut window = at(state.clone(), Some(UsbMode::Normal));
+            window.options = Options::default();
+            let (window, _) = step(app, window, failed(asset));
+            assert_eq!(window.failed_asset().map(|(a, ..)| a), (asset != Asset::Ramdisk).then_some(asset), "{asset:?}");
+            assert!(window.quiet_failed.is_empty());
+        }
+    }
+}
+
+/// 12. Once a step waits for a file that failed quietly it is fetched
+/// again, once; failing then, it is said with Try again, which fetches it
+/// once more.
+#[test]
+fn a_quiet_failure_is_fetched_again_when_a_step_waits_for_it() {
+    let app = App::Launcher;
+    let failed = || Event::AssetFailed(Asset::Chain, Cause::Network, "down".into());
+    let launch = Options { wait_for_start: true, leaves_proxy: true, quiet_fetches: true, ..Options::default() };
+    let (flow, _) = run(app, Flow { options: launch, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Dfu)]);
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Dfu, .. }) && flow.assets.get(Asset::Chain) == &AssetState::Fetching, "{:?}", flow.state);
+    let (flow, _) = step(app, flow, failed());
+    assert_eq!((flow.waited_failure(), &flow.quiet_failed[..]), (None, &[Asset::Chain][..]));
+    // Events that leave the step as it is fetch nothing.
+    let (flow, effects) = run(app, flow, vec![Event::Timeout, Event::HeldBack(false)]);
+    assert!(effects.is_empty() && flow.quiet_failed == [Asset::Chain]);
+    // The start: it waits for the boot files.
+    let (flow, effects) = step(app, flow, Event::Continue);
+    assert!(matches!(flow.state, State::Launching { .. }), "{:?}", flow.state);
+    assert_eq!(fetches(&effects).iter().filter(|a| **a == Asset::Chain).count(), 1, "{effects:?}");
+    assert_eq!((flow.assets.get(Asset::Chain), flow.waited_failure()), (&AssetState::Fetching, None));
+    assert!(flow.quiet_failed.is_empty());
+    // It fails again, with the start waiting: the person's.
+    let (flow, effects) = step(app, flow, failed());
+    assert!(effects.is_empty() && flow.quiet_failed.is_empty());
+    assert_eq!(flow.waited_failure(), Some((Asset::Chain, Cause::Network, "down")));
+    let (flow, effects) = step(app, flow, Event::RetryAssets);
+    assert_eq!(fetches(&effects), [Asset::Chain]);
+    assert_eq!(flow.waited_failure(), None);
+    let (flow, _) = step(app, flow, Event::AssetReady(Asset::Chain));
+    assert_eq!(flow.assets.get(Asset::Chain), &AssetState::Ready);
+}
+
+/// 12. A file of a route not taken never shows: the overlay failed, and
+/// the run goes by the ramdisk route to the install.
+#[test]
+fn a_failed_file_of_a_route_not_taken_is_never_said() {
+    let app = App::Installer;
+    let wait = State::WaitingForIpados { device: ipad6(), slow: false };
+    let flow = at(wait, Some(UsbMode::Dfu));
+    assert_eq!(flow.helper(), Some(Helper::Ramdisk));
+    assert_eq!(flow.step_waits_for(), [Asset::Palera1n, Asset::Ramdisk]);
+    let (flow, _) = step(app, flow, Event::AssetFailed(Asset::Overlay, Cause::Other, "no".into()));
+    assert_eq!(flow.waited_failure(), None);
+    // The tools it does wait for.
+    let (tools, _) = step(app, flow.clone(), Event::AssetFailed(Asset::Palera1n, Cause::Network, "down".into()));
+    assert_eq!(tools.waited_failure().map(|(a, ..)| a), Some(Asset::Palera1n));
+    assert!(tools.quiet_failed == [Asset::Overlay]);
+    // The ramdisk's own files: its start fetches what it lacks, and says
+    // itself why it can't. Never an asset's error, in either program.
+    let (files, _) = step(app, flow, Event::AssetFailed(Asset::Ramdisk, Cause::Network, "down".into()));
+    assert_eq!((files.waited_failure(), files.failed_asset()), (None, None));
+    let (files, _) = step(app, files, Event::AssetReady(Asset::Palera1n));
+    assert_eq!(files.start_waits_for(), Some(Asset::Ramdisk), "the start still shows what it waits for");
+}
+
+/// 12. The install waits for the system's files: a failure there is said,
+/// and one that failed quietly before is tried once more first.
+#[test]
+fn the_install_says_a_failed_file_it_waits_for() {
+    let app = App::Installer;
+    let found = State::Found { device: ipad6(), mode: UsbMode::PwnedDfu, confirm_skip: false, restart: false };
+    let (flow, _) = step(app, at(found, Some(UsbMode::PwnedDfu)), Event::AssetFailed(Asset::RootImage, Cause::Network, "down".into()));
+    assert_eq!(flow.waited_failure(), None);
+    let form = State::CreateAccount { device: ipad6(), account: account(), env: None, erase_approved: false, slow: false };
+    let (flow, effects) = step(app, Flow { state: form, ..flow }, Event::Timeout);
+    assert_eq!(fetches(&effects).iter().filter(|a| **a == Asset::RootImage).count(), 1, "tried again as the install comes to wait for it: {effects:?}");
+    assert_eq!(flow.assets.get(Asset::RootImage), &AssetState::Fetching);
+    let (flow, _) = step(app, flow, Event::AssetFailed(Asset::RootImage, Cause::Network, "down".into()));
+    assert_eq!(flow.waited_failure().map(|(a, ..)| a), Some(Asset::RootImage));
+    assert_eq!(flow.failed_asset().map(|(a, ..)| a), Some(Asset::RootImage));
+}
