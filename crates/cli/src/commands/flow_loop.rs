@@ -667,6 +667,10 @@ impl<'a> Loop<'a> {
             self.leave_flow();
             return Some(Ended::Stopped);
         };
+        // Held until what runs has ended: nothing to warn of or to send.
+        if guard.send.is_empty() && guard.fails.is_none() {
+            return None;
+        }
         if !self.warned && presses < 2 {
             self.warned = true;
             self.ui.warn(&guard.warns);
@@ -678,19 +682,11 @@ impl<'a> Loop<'a> {
         for event in &guard.send {
             self.send(event.clone());
         }
-        // What was asked of the device is waited for, a moment.
-        let since = Instant::now();
-        let key = step.key.clone();
-        while !guard.send.is_empty() && since.elapsed() < Duration::from_secs(10) {
-            // Nothing of what comes meanwhile is said: the run ends here.
-            while self.take() {}
-            if self.step().key != key {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // What was asked of the device ends the run as the flow says it
+        // went, however long that takes: the step shows it meanwhile.
+        let fails = guard.fails.clone()?;
         self.leave_flow();
-        Some(Ended::Failed(guard.fails.clone().unwrap_or_else(|| Error::new(Code::Refused, "stopped"))))
+        Some(Ended::Failed(fails))
     }
 
     fn end(&mut self, end: End) -> Ended {
@@ -1214,7 +1210,7 @@ mod tests {
 
     /// The demo's script reads this process's environment and keeps what it
     /// did: one run of it at a time.
-    static ONE: Mutex<()> = Mutex::new(());
+    pub(super) static ONE: Mutex<()> = Mutex::new(());
 
     /// The terminal's install as its flags leave it, on the scripted device.
     fn terminal() -> (Program, driver::Options) {
@@ -1535,3 +1531,7 @@ mod room_tests {
         assert!(shown.contains("◇  Access method\n│  Ramdisk") && shown.contains("◇  Storage\n│  iPadOS 128 GB → 64 GB\n") && shown.contains("└  Your iPad is restarting into iPadOS"), "{shown}");
     }
 }
+
+#[cfg(test)]
+#[path = "flow_loop_fed.rs"]
+mod fed;

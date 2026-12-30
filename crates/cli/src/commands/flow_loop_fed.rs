@@ -1,0 +1,144 @@
+//! The loop itself, fed by hand: the flows a driver would send, and what
+//! the run makes of them.
+use super::super::prompts::tests::asked;
+use super::super::term::Input;
+use super::tests::ONE;
+use super::*;
+use orchard_flow::{App, Helper, Link, State, UsbMode};
+
+/// What the loop is given besides its flows.
+#[derive(Default)]
+struct Fed {
+    /// Each flow, and the seconds after the one before it.
+    flows: Vec<(f32, Flow)>,
+    /// Ctrl-C presses, and the seconds into the run.
+    presses: Vec<(f32, usize)>,
+    /// Keys, and the seconds into the run.
+    keys: Vec<(f32, &'static str)>,
+    /// The driver ends behind its last flow.
+    hangs_up: bool,
+}
+
+fn program(ends: flow_view::EndsAt) -> Program {
+    Program { app: App::Installer, answers: flow_view::Answers::default(), ends, demo: false, ready: 0 }
+}
+
+/// How the run ended, what it sent, and how long it took.
+fn run_with(program: &Program, fed: Fed) -> (Ended, Vec<Event>, Duration) {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    PRESSES.store(0, Ordering::SeqCst);
+    let (ui, _written, input): (Ui, _, Input) = asked();
+    let (events, sent) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (over, ended) = std::sync::mpsc::channel::<()>();
+    let (flows, presses, keys, hangs_up) = (fed.flows, fed.presses, fed.keys, fed.hangs_up);
+    let presser = std::thread::spawn(move || {
+        let since = Instant::now();
+        for (at, count) in presses {
+            std::thread::sleep(Duration::from_secs_f32(at).saturating_sub(since.elapsed()));
+            PRESSES.store(count, Ordering::SeqCst);
+        }
+    });
+    let typist = std::thread::spawn(move || {
+        let since = Instant::now();
+        for (at, key) in keys {
+            std::thread::sleep(Duration::from_secs_f32(at).saturating_sub(since.elapsed()));
+            input.give(key.as_bytes());
+        }
+    });
+    let feeder = std::thread::spawn(move || {
+        for (after, flow) in flows {
+            std::thread::sleep(Duration::from_secs_f32(after));
+            let _ = tx.send(flow);
+        }
+        // A driver that stays is there until the run is over.
+        if !hangs_up {
+            let _ = ended.recv_timeout(Duration::from_secs(30));
+        }
+    });
+    let mut run = Loop {
+        ui: &ui,
+        program,
+        events,
+        flows: &rx,
+        quit: Arc::new(AtomicBool::new(program.ends != flow_view::EndsAt::Room)),
+        flow: Flow::new(),
+        local: Local::default(),
+        said: HashSet::new(),
+        noticed: HashSet::new(),
+        sent: None,
+        clock: (None, Instant::now()),
+        began: HashMap::new(),
+        waits: None,
+        wait: None,
+        warned: false,
+        ending: None,
+        clash: None,
+        since: (String::new(), Instant::now()),
+        answered: None,
+    };
+    let since = Instant::now();
+    let ended = run.run();
+    let took = since.elapsed();
+    drop(over);
+    for thread in [presser, typist, feeder] {
+        thread.join().unwrap();
+    }
+    PRESSES.store(0, Ordering::SeqCst);
+    (ended, sent.try_iter().collect(), took)
+}
+
+fn started() -> Flow {
+    let mut flow = Flow::new();
+    flow.options.wait_for_start = true;
+    flow.system_chosen = true;
+    flow.release = Some(orchard_flow::ReleaseInfo { name: "Omarchy A".into(), ..Default::default() });
+    flow
+}
+
+/// The ramdisk's resize under way.
+fn resizing() -> Flow {
+    let mut device = orchard_runtime::demo::device();
+    device.os = orchard_flow::OsVersion::Exact(orchard_flow::Version(16, 5, 0));
+    device.routes.access.insert(0, orchard_flow::Access { named: false, helper: Helper::Ramdisk, versions: vec![(orchard_flow::Version(12, 0, 0), None)] });
+    let mut flow = started();
+    flow.options.helper = Some(Helper::Ramdisk);
+    flow.at = Some((device.id.clone(), UsbMode::Normal));
+    flow.state = State::Splitting { device, omarchy_gb: 32, link: Link::Up, reopened: false, progress: None };
+    assert_eq!(flow.helper(), Some(Helper::Ramdisk));
+    flow
+}
+
+/// Ctrl-C twice during the ramdisk's resize: the cancel is asked of the
+/// device once, and the run ends as the flow says it went, also where
+/// that takes longer than a moment. Here: the device wasn't found.
+#[test]
+fn a_cancel_that_wasnt_taken_says_so() {
+    let step = |flow, event| orchard_flow::step(App::Installer, flow, event).0;
+    let cancelling = step(resizing(), Event::CancelSplit);
+    assert!(cancelling.split_cancelling);
+    let lost = step(cancelling.clone(), Event::SplitCancelFailed(orchard_flow::SPLIT_CANCEL_LOST.into()));
+    // Further presses while it is cancelled change nothing.
+    let fed = Fed { flows: vec![(0., resizing()), (0.6, cancelling), (11., lost)], presses: vec![(0.3, 2), (1.5, 2)], ..Default::default() };
+    let (ended, sent, took) = run_with(&program(Default::default()), fed);
+    let Ended::Failed(e) = ended else { panic!("ended otherwise") };
+    assert_eq!((e.code, e.message.as_str()), (Code::NoDevice, orchard_flow::SPLIT_CANCEL_LOST));
+    assert_eq!(e.hint.as_deref(), Some("run the install again to see how it ends"));
+    assert!(took > Duration::from_secs(11), "{took:?}");
+    assert_eq!(sent, vec![Event::CancelSplit, Event::Quit]);
+}
+
+/// The same, taken: iOS is as it was, said in the flow's words.
+#[test]
+fn a_cancel_that_was_taken_says_so() {
+    let step = |flow, event| orchard_flow::step(App::Installer, flow, event).0;
+    let cancelling = step(resizing(), Event::CancelSplit);
+    let cancelled = step(cancelling.clone(), Event::SplitCancelled);
+    assert_eq!(cancelled.split_problem.as_deref(), Some(orchard_flow::SPLIT_CANCELLED));
+    let fed = Fed { flows: vec![(0., resizing()), (0.6, cancelling), (0.5, cancelled)], presses: vec![(0.3, 2)], ..Default::default() };
+    let (ended, sent, _) = run_with(&program(Default::default()), fed);
+    let Ended::Failed(e) = ended else { panic!("ended otherwise") };
+    assert_eq!(e.code, Code::Refused);
+    assert!(e.message.starts_with("the resize was cancelled:"), "{}", e.message);
+    assert_eq!(sent, vec![Event::CancelSplit, Event::Quit]);
+}

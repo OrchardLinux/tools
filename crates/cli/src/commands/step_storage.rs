@@ -17,6 +17,21 @@ pub fn step(cx: &Cx) -> Step {
     let app = flow.helper().is_some_and(Helper::is_app);
     match &flow.state {
         State::ChooseSplit { layout, .. } => choose(cx, layout),
+        State::Splitting { .. } if flow.split_cancelling => {
+            // Asked of the device: how it went ends the run, nothing else.
+            let mut step = Step::new(StepId::Wait, "split cancelling").live(Live::Now("Cancelling".into()));
+            step.guard = Some(Guard { warns: String::new(), send: Vec::new(), now: None, fails: None });
+            step
+        }
+        // A cancel that wasn't taken: the resize goes on without this run.
+        State::Splitting { .. } if flow.split_problem.is_some() => {
+            let why = flow.split_problem.clone().unwrap_or_default();
+            let again = if cx.program.ends == super::flow_view::EndsAt::Room { "run orchard resize --ramdisk again to see how it ends" } else { "run the install again to see how it ends" };
+            match why == orchard_flow::SPLIT_CANCEL_LOST {
+                true => Step::fails(Error::new(Code::NoDevice, cx.says(orchard_flow::SPLIT_CANCEL_LOST)).hint(again)),
+                false => Step::fails(Error::new(Code::Refused, format!("{}: {why}", cx.says("the resize couldn't be cancelled and goes on on your iPad"))).hint(again)),
+            }
+        }
         State::Splitting { link, progress, .. } => {
             let live = match (link, progress) {
                 (Link::Lost, _) => Live::Now(format!("{resizing}, reconnecting to your {word}")),
@@ -30,7 +45,7 @@ pub fn step(cx: &Cx) -> Step {
                     warns: format!("Press Ctrl-C again to cancel: {os} is put back as it was"),
                     send: vec![Event::CancelSplit],
                     now: Some("Cancelling".into()),
-                    fails: Some(Error::new(Code::Refused, format!("the resize was cancelled: {os} is as it was, and your {word} restarts"))),
+                    fails: None,
                 },
                 _ => Guard {
                     warns: format!("{os} is being resized. Press Ctrl-C again to leave anyway."),
