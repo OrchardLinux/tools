@@ -1,7 +1,7 @@
 //! The device's storage while its own system is resized: the size on the
 //! bar, what goes with it, the resize, and what a restart in its middle
 //! leaves. The marks are the flow's events; nothing here resizes.
-use super::flow_view::{Act, Answer, Ask, Cx, Guard, Live, Local, SplitAt, Step, StepId, What};
+use super::flow_view::{Act, Answer, Answers, Ask, Cx, Guard, Live, Local, SplitAt, Step, StepId, What};
 use super::split_bar::{in_gb, GB};
 use super::step_device::leave;
 use super::step_found::erase_notes;
@@ -143,13 +143,13 @@ fn choose(cx: &Cx, layout: &Layout) -> Step {
     // The size the flags give: no screen, only what it erases is asked.
     if let (Some(Some(new)), None) = (answers.split, &cx.local.split.marked) {
         let bytes = disk.total.saturating_sub(u64::from(new) * GB);
-        let removing = disk.removable && (answers.remove_snapshot || (answers.yes) || bytes < disk.least(false));
+        let removing = disk.removable && (answers.remove_snapshot || bytes < disk.least(false));
         if bytes < disk.least(removing) {
             return Step::fails(Error::new(Code::InvalidInput, format!("{os} can spare {} GB, not {new}", in_gb(disk.total - disk.least(removing)))).hint("Nothing was changed."));
         }
         let going = disk.erased(removing);
-        let named = answers.yes || answers.erase_linux || going.is_empty() || (going.len() == 1 && removing && answers.remove_snapshot);
-        if !named {
+        let flagged = flagged(answers, &disk);
+        if !going.iter().all(|thing| flagged.contains(thing)) {
             return asked(Step::new(StepId::Split, "split named").ask(Ask::Erase { things: going, notes: Vec::new(), above: None }));
         }
         let mut step = Step::waiting("split given", format!("Resizing {os}")).sends(marks(cx, &disk, layout, bytes, removing));
@@ -165,7 +165,24 @@ fn choose(cx: &Cx, layout: &Layout) -> Step {
         // Approved: the flow does what the marks say.
         return Step::waiting("split approved", format!("Resizing {os}"));
     }
-    asked(Step::new(StepId::Split, "split").ask(Ask::Storage { disk, from: cx.local.split.marked.clone(), approved: cx.local.split.named.clone(), yes: answers.yes || answers.erase_linux }))
+    let approved = cx.local.split.named.iter().cloned().chain(flagged(answers, &disk)).collect();
+    asked(Step::new(StepId::Split, "split").ask(Ask::Storage { disk, from: cx.local.split.marked.clone(), approved }))
+}
+
+/// What the flags approve of what a size can erase, each only what it
+/// names: the snapshot goes by --remove-snapshot alone, the partitions
+/// after it by --yes or --erase-linux. The rest takes the typed word.
+fn flagged(answers: &Answers, disk: &Storage) -> Vec<String> {
+    let partitions = disk.erased(false);
+    let snapshot: Vec<String> = disk.erased(true).into_iter().filter(|thing| !partitions.contains(thing)).collect();
+    let mut named = Vec::new();
+    if answers.remove_snapshot {
+        named.extend(snapshot);
+    }
+    if answers.yes || answers.erase_linux {
+        named.extend(partitions);
+    }
+    named
 }
 
 /// The events of an approved size: the mark, what goes with it, and on.

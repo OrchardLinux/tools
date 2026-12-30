@@ -34,6 +34,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   question the device has made pointless goes away by itself. What you need
   to know meanwhile (Allow, the cable, another program on the device) stands
   above the open question, which stays.
+- `--yes` and `--erase-linux` no longer remove the system snapshot that
+  holds iOS or iPadOS at its size: only `--remove-snapshot` does, or the
+  typed word. A size from `--split` or `--size` that needs the snapshot gone
+  asks for the word first, with everything it erases named; without a
+  terminal it ends with what would be erased and changes nothing.
 - Ctrl-C in `orchard install` tells the installer first, so a device it took
   into a temporary system or into recovery mode is restarted into its own,
   and ends with "Stopped by Ctrl-C." and status 130 at every question; at

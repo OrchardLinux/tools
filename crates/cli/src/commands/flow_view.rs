@@ -256,7 +256,7 @@ pub enum Ask {
     /// Where the system goes; `true`: what that erases is asked for by
     /// the flow afterwards, not with it.
     Place(Place, bool),
-    Storage { disk: Storage, from: Option<Marked>, approved: Vec<String>, yes: bool },
+    Storage { disk: Storage, from: Option<Marked>, approved: Vec<String> },
     /// The steps with the buttons: row `at` is lit, `done` of its time over.
     Steps { title: String, rows: Vec<Row>, at: Option<usize>, done: f32, note: Option<String>, enter: bool, numbered: bool },
     /// A try that failed: why, and Enter for the next one.
@@ -780,3 +780,7 @@ pub mod tests {
         assert_eq!(e.code, Code::Network);
     }
 }
+
+#[cfg(test)]
+#[path = "flow_matrix.rs"]
+mod flow_matrix;

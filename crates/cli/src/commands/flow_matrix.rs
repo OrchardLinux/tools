@@ -1,0 +1,228 @@
+//! Every state the flow can stand in, as the terminal draws it: what the
+//! flags approve, and that each state says something and has a way on or
+//! out, whatever USB does meanwhile.
+use super::*;
+use orchard_flow::recovery::{Phase, Run};
+use orchard_flow::{step, Again, Effect, Layout, Link, Options, SplitRecord};
+
+fn opts() -> Options {
+    Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, ..Default::default() }
+}
+
+fn dev() -> Device {
+    let mut device = orchard_runtime::demo::device();
+    device.os = OsVersion::Exact(orchard_flow::Version(16, 5, 0));
+    device
+}
+
+fn layout() -> Layout {
+    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }
+}
+
+fn states() -> Vec<(&'static str, State, Option<UsbMode>)> {
+    let d = dev;
+    let record = SplitRecord { running: true, interrupted: false, approved_apfs_bytes: 96_000_000_000, splittable_bytes: 128_000_000_000, apfs_bytes: 120_000_000_000, step: None, restarts: 0, route: None };
+    let acct = Account { username: "tablet".into(), password: "pw".into(), pin: "123456".into(), ssh: true, ..Account::default() };
+    use UsbMode::*;
+    vec![
+        ("Found/Normal", State::Found { device: d(), mode: Normal, confirm_skip: false, restart: false }, Some(Normal)),
+        ("Found/Dfu", State::Found { device: d(), mode: Dfu, confirm_skip: false, restart: false }, Some(Dfu)),
+        ("Found/Recovery", State::Found { device: d(), mode: Recovery, confirm_skip: false, restart: false }, Some(Recovery)),
+        ("Found/Normal/restart", State::Found { device: d(), mode: Normal, confirm_skip: false, restart: true }, Some(Normal)),
+        ("Restarting", State::Restarting { device: d(), slow: false }, None),
+        ("HelperInstalling", State::HelperInstalling { device: d() }, Some(Normal)),
+        ("HelperInstallFailed", State::HelperInstallFailed { device: d(), reason: "no".into() }, Some(Normal)),
+        ("HelperSteps", State::HelperSteps { device: d() }, Some(Normal)),
+        ("WaitingForIpados", State::WaitingForIpados { device: d(), slow: false }, Some(Dfu)),
+        ("ChooseSplit", State::ChooseSplit { device: d(), layout: layout(), omarchy_gb: 32, approved: false }, Some(Normal)),
+        ("Splitting", State::Splitting { device: d(), omarchy_gb: 32, link: Link::Up, reopened: false, progress: None }, Some(Normal)),
+        ("SplitDone", State::SplitDone { device: d(), omarchy_gb: 32 }, Some(Normal)),
+        ("SplitInterrupted", State::SplitInterrupted { device: d(), record: record.clone() }, Some(Normal)),
+        ("DfuAgain/Install/Normal/awaits", State::DfuAgain { device: d(), why: Again::Install, seen: Some(Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }, Some(Normal)),
+        ("DfuAgain/Install/started", State::DfuAgain { device: d(), why: Again::Install, seen: Some(Normal), recovery: None, again: false, awaits_start: false, by_hand: false, started: true }, Some(Normal)),
+        ("DfuAgain/Install/guided-hold", State::DfuAgain { device: d(), why: Again::Install, seen: Some(Recovery), recovery: Some(Run { device: d(), phase: Phase::Hold }), again: false, awaits_start: false, by_hand: false, started: true }, Some(Recovery)),
+        ("DfuAgain/Install/guided-ready", State::DfuAgain { device: d(), why: Again::Install, seen: Some(Recovery), recovery: Some(Run { device: d(), phase: Phase::ready() }), again: false, awaits_start: false, by_hand: false, started: false }, Some(Recovery)),
+        ("DfuAgain/Install/by-hand", State::DfuAgain { device: d(), why: Again::Install, seen: Some(Normal), recovery: None, again: false, awaits_start: false, by_hand: true, started: false }, Some(Normal)),
+        ("DfuAgain/Prepare/Normal/awaits", State::DfuAgain { device: d(), why: Again::Prepare, seen: Some(Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }, Some(Normal)),
+        ("DfuAgain/Retry/None", State::DfuAgain { device: d(), why: Again::Retry, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false }, None),
+        ("CreateAccount/env-none", State::CreateAccount { device: d(), account: acct.clone(), env: None, erase_approved: false, slow: false }, Some(Dfu)),
+        ("CreateAccount/env", State::CreateAccount { device: d(), account: acct.clone(), env: Some(layout()), erase_approved: false, slow: false }, Some(Install)),
+        ("NotPrepared", State::NotPrepared { device: d(), env: Some(Layout { ipados_gb: 128, ..layout() }) }, Some(Install)),
+        ("Installing", State::Installing { device: d(), percent: 3, link: Link::Up, streamed: false, step: None }, Some(Install)),
+        ("Installing/streamed", State::Installing { device: d(), percent: 100, link: Link::Up, streamed: true, step: None }, Some(Install)),
+        ("InstallFailed", State::InstallFailed { device: d() }, Some(Install)),
+        ("Starting", State::Starting { device: d(), title: "Omarchy A".into() }, Some(Install)),
+        ("Launching", State::Launching { device: d() }, Some(Dfu)),
+        ("ChooseEntry", State::ChooseEntry { device: d(), entries: vec![orchard_flow::Entry { id: "a".into(), title: "A".into(), kernel: "6".into(), default: true }, orchard_flow::Entry { id: "b".into(), title: "B".into(), kernel: "6".into(), default: false }], selected: 0 }, Some(M1n1)),
+        ("NothingInstalled", State::NothingInstalled { device: d() }, Some(M1n1)),
+    ]
+}
+
+fn flow_of(state: State, at: Option<UsbMode>, helper: Option<Helper>) -> Flow {
+    let mut flow = Flow::new();
+    flow.options = Options { helper, ..opts() };
+    flow.at = at.and_then(|mode| state.device().map(|device| (device.id.clone(), mode)));
+    flow.release = Some(orchard_flow::ReleaseInfo { name: "Omarchy A".into(), account_user: Some("tablet".into()), account_pin: true, ..Default::default() });
+    flow.system_chosen = true;
+    flow.companion = true;
+    flow.state = state;
+    flow
+}
+
+fn ask_kind(ask: &Ask) -> String {
+    match ask {
+        Ask::Nothing => "-".into(),
+        Ask::List { title, .. } | Ask::Select { title, .. } | Ask::Pick { title, .. } | Ask::Line { title, .. } | Ask::Steps { title, .. } => format!("ask[{title}]"),
+        Ask::Erase { .. } => "ask[erase]".into(),
+        Ask::Account { .. } => "ask[account]".into(),
+        Ask::Place(..) => "ask[place]".into(),
+        Ask::Storage { .. } => "ask[storage]".into(),
+        Ask::Failed { why } => format!("failed[{why}]"),
+    }
+}
+
+fn kind(state: &State) -> String {
+    let text = format!("{state:?}");
+    let name: String = text.chars().take_while(|c| c.is_alphanumeric()).collect();
+    match state {
+        State::DfuAgain { why, seen, recovery, again, awaits_start, by_hand, started, .. } => format!("DfuAgain({why:?},seen={seen:?},run={},again={again},awaits={awaits_start},hand={by_hand},started={started})", recovery.as_ref().map(|r| format!("{:?}", r.phase)).unwrap_or_default()),
+        State::Found { mode, restart, .. } => format!("Found({mode:?},restart={restart})"),
+        State::CreateAccount { env, slow, .. } => format!("CreateAccount(env={},slow={slow})", env.is_some()),
+        State::WaitingForIpados { slow, .. } => format!("WaitingForIpados(slow={slow})"),
+        State::WaitPwned { left, failed, restarting, .. } => format!("WaitPwned(left={left},failed={failed},restarting={restarting})"),
+        State::Installing { link, streamed, .. } => format!("Installing({link:?},streamed={streamed})"),
+        State::Splitting { link, .. } => format!("Splitting({link:?})"),
+        _ => name,
+    }
+}
+
+/// The view of `flow`, with what it sends by itself applied, until it settles.
+fn settle_view(app: App, program: &Program, mut flow: Flow, effects: &mut Vec<String>) -> (Flow, Step) {
+    let mut local = Local { account: AccountAt::Done, ..Local::default() };
+    let mut sent: Option<String> = None;
+    for _ in 0..6 {
+        local = settle(&local, &flow);
+        let step = view(&flow, program, &local);
+        if let Some(l) = &step.local {
+            local = l.clone();
+        }
+        if step.send.is_empty() || sent.as_ref() == Some(&step.key) {
+            return (flow, step);
+        }
+        sent = Some(step.key.clone());
+        for event in step.send.clone() {
+            let (next, out) = step_flow(app, flow, event);
+            effects.extend(out);
+            flow = next;
+        }
+    }
+    let step = view(&flow, program, &local);
+    (flow, step)
+}
+
+fn step_flow(app: App, flow: Flow, event: Event) -> (Flow, Vec<String>) {
+    let (flow, effects) = step(app, flow, event);
+    let names = effects.iter().filter(|e| !matches!(e, Effect::Fetch(_))).map(|e| format!("{e:?}").chars().take_while(|c| c.is_alphanumeric()).collect()).collect();
+    (flow, names)
+}
+
+
+const GB: u64 = 1_000_000_000;
+
+/// 64 GB, iOS uses 20 of its 54 and its snapshot holds it at 50; with
+/// `outside`, a Debian after it.
+fn held(outside: bool) -> Layout {
+    use orchard_flow::{Exact, HeldSnapshot, Partition};
+    let snapshot = HeldSnapshot { name: "com.apple.os.update-1".into(), frees_gb: Some(20), removable: true, runs_from: false, reason: None };
+    Layout {
+        total_gb: 64,
+        ipados_gb: 54,
+        ipados_used_gb: 20,
+        ipados_floor_gb: 50,
+        exact: Some(Exact { total: 64 * GB, ipados: 54 * GB, used: 20 * GB, floor: 50 * GB }),
+        snapshot: Some(snapshot),
+        outside: if outside { vec![Partition { name: "Debian".into(), filesystem: "ext4".into(), gb: 10 }] } else { Vec::new() },
+        goes: None,
+        outside_bytes: if outside { 10 * GB } else { 0 },
+        stays: vec![],
+    }
+}
+
+/// The split screen of a device whose storage the ramdisk resizes.
+fn splitting(layout: Layout, only_room: bool) -> Flow {
+    let mut device = dev();
+    device.routes.access.insert(0, orchard_flow::Access { named: false, helper: Helper::Ramdisk, versions: vec![(orchard_flow::Version(12, 0, 0), None)] });
+    let mut flow = flow_of(State::ChooseSplit { device, layout, omarchy_gb: 10, approved: false }, Some(UsbMode::Normal), Some(Helper::Ramdisk));
+    flow.options.only_room = only_room;
+    flow
+}
+
+/// The flow after `events`, and what it started.
+fn sent(mut flow: Flow, events: &[Event]) -> (Flow, Vec<Effect>) {
+    let mut effects = Vec::new();
+    for event in events {
+        let (next, out) = step(App::Installer, flow, event.clone());
+        effects.extend(out.into_iter().filter(|e| !matches!(e, Effect::Fetch(_))));
+        flow = next;
+    }
+    (flow, effects)
+}
+
+/// A size from the flags that needs the snapshot gone: only
+/// --remove-snapshot approves that. --yes and --erase-linux approve the
+/// partitions after iOS and nothing else, so the word is asked.
+#[test]
+fn a_size_from_the_flags_removes_the_snapshot_only_when_named() {
+    let size = Answers { split: Some(Some(30)), ..Default::default() };
+    for outside in [false, true] {
+        for (what, answers, only_room, approved) in [
+            ("resize --size 30 --erase-linux", Answers { erase_linux: true, ..size.clone() }, true, false),
+            ("install --split 30 --yes", Answers { yes: true, ..size.clone() }, false, false),
+            ("resize --size 30 --remove-snapshot", Answers { remove_snapshot: true, ..size.clone() }, true, !outside),
+            ("install --split 30 --remove-snapshot", Answers { remove_snapshot: true, ..size.clone() }, false, !outside),
+            ("resize --size 30 --erase-linux --remove-snapshot", Answers { erase_linux: true, remove_snapshot: true, ..size.clone() }, true, true),
+            ("install --split 30 --yes --remove-snapshot", Answers { yes: true, remove_snapshot: true, ..size.clone() }, false, true),
+        ] {
+            let what = format!("{what}, a partition after iOS: {outside}");
+            let program = Program { app: App::Installer, answers, ends: if only_room { EndsAt::Room } else { EndsAt::Started }, demo: false, ready: 0 };
+            let flow = splitting(held(outside), only_room);
+            let local = Local { account: AccountAt::Done, ..Local::default() };
+            let shown = view(&flow, &program, &local);
+            if !approved {
+                // Asked, with everything that goes named, and nothing sent.
+                let Ask::Erase { things, .. } = &shown.ask else { panic!("{what}: {shown:?}") };
+                assert_eq!(things.len(), 1 + usize::from(outside), "{what}");
+                assert!(things[0].starts_with("the system snapshot") && shown.send.is_empty(), "{what}: {shown:?}");
+                // The typed word is the approval.
+                let act = act(&flow, &program, &local, &shown, Answer::Word);
+                assert!(act.send.contains(&Event::MarkSnapshot(true)), "{what}: {:?}", act.send);
+                let (_, effects) = sent(flow, &act.send);
+                assert!(effects.iter().any(|e| matches!(e, Effect::RemoveSnapshot { .. })), "{what}: {effects:?}");
+                continue;
+            }
+            assert_eq!(shown.ask, Ask::Nothing, "{what}: {shown:?}");
+            assert!(shown.send.contains(&Event::MarkSnapshot(true)), "{what}: {:?}", shown.send);
+            let (_, effects) = sent(flow, &shown.send);
+            assert!(effects.iter().any(|e| matches!(e, Effect::RemoveSnapshot { .. })), "{what}: {effects:?}");
+        }
+    }
+}
+
+/// The storage screen under the flags: what a marked size erases is
+/// approved only as far as the flags name it.
+#[test]
+fn the_storage_screen_takes_from_the_flags_only_what_they_name() {
+    for (answers, snapshot, partition) in [
+        (Answers::default(), false, false),
+        (Answers { yes: true, ..Default::default() }, false, true),
+        (Answers { erase_linux: true, ..Default::default() }, false, true),
+        (Answers { remove_snapshot: true, ..Default::default() }, true, false),
+        (Answers { yes: true, remove_snapshot: true, ..Default::default() }, true, true),
+    ] {
+        let program = Program { app: App::Installer, answers, ends: EndsAt::Started, demo: false, ready: 0 };
+        let shown = view(&splitting(held(true), false), &program, &Local { account: AccountAt::Done, ..Local::default() });
+        let Ask::Storage { approved, .. } = &shown.ask else { panic!("{shown:?}") };
+        assert_eq!(approved.iter().any(|thing| thing.starts_with("the system snapshot")), snapshot, "{approved:?}");
+        assert_eq!(approved.iter().any(|thing| thing.starts_with("Debian")), partition, "{approved:?}");
+    }
+}

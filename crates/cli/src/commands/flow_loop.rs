@@ -193,8 +193,8 @@ impl<'a> Open<'a> {
             }
             Ask::Place(place, false) => ("Storage".to_owned(), Kind::Place(PlaceAsk::new(place, coloured))),
             Ask::Place(place, true) => ("Storage".to_owned(), Kind::Place(PlaceAsk::new(place, coloured).erase_asked_after())),
-            Ask::Storage { disk, from, approved, yes } => {
-                let known = move |going: &[String]| *yes || going.iter().all(|thing| approved.contains(thing));
+            Ask::Storage { disk, from, approved } => {
+                let known = move |going: &[String]| going.iter().all(|thing| approved.contains(thing));
                 ("Storage".to_owned(), Kind::Storage(StorageAsk::new(disk, from.clone(), known, coloured)))
             }
             Ask::Steps { title, rows, at, done, note, enter, numbered } => (title.clone(), Kind::Steps { rows: rows.clone(), at: *at, done: *done, note: note.clone(), enter: *enter, numbered: *numbered }),
