@@ -331,6 +331,8 @@ fn where_nothing_would_start_the_buttons_steps_are_drawn() {
         assert!(matches!(flow.state, State::DfuAgain { by_hand: true, .. }) && flow.hand_waits(), "{}", kind(&flow.state));
         let tried = view(&flow, &program, &local);
         assert_eq!(tried.id, StepId::DfuList, "{tried:?}");
+        // First that the start failed, and why.
+        assert!(tried.notices.iter().any(|said| said.what == What::Warn("Starting iPadOS didn't work: the second stage didn't start".into())), "{:?}", tried.notices);
         let Ask::Steps { rows, .. } = &tried.ask else { panic!("{tried:?}") };
         assert!(rows.len() > 1 && tried.waits, "{tried:?}");
         // Esc leaves it.
@@ -370,6 +372,47 @@ fn a_device_held_back_is_asked_to_be_replugged_and_waited_for() {
     assert!(!over.waits_for_allow() && matches!(view(&over, &program, &local).end, Some(End::Reached(_))));
     let (allowed, _) = sent_as(app, flow, &[Event::HeldBack(false)]);
     assert!(matches!(view(&allowed, &program, &local).end, Some(End::Reached(_))));
+}
+
+/// The split screen names a partition after iOS as its system, with its
+/// boot partition counted into it: nothing after iOS is left out, and the
+/// GB add up. A label no system has stays as it is, a helper too where no
+/// system follows it.
+#[test]
+fn the_split_screen_names_systems_and_keeps_the_total() {
+    use orchard_flow::Partition;
+    let part = |name: &str, filesystem: &str, gb: u32| Partition { name: name.into(), filesystem: filesystem.into(), gb };
+    let outside = vec![part("BOOT", "FAT32", 1), part("omarchy-a", "ext4", 20), part("Data", "ext4", 9), part("BOOT", "FAT32", 1)];
+    let lay = Layout { outside: outside.clone(), outside_bytes: 31 * GB, ..held(false) };
+    let mut flow = splitting(lay, true);
+    flow.systems = vec![orchard_flow::System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: Vec::new(), formerly: Vec::new(), unavailable: Default::default() }];
+    let program = Program { app: App::Installer, answers: Answers::default(), ends: EndsAt::Room, demo: false, ready: 0 };
+    let shown = view(&flow, &program, &Local { account: AccountAt::Done, ..Local::default() });
+    let Ask::Storage { disk, .. } = &shown.ask else { panic!("{shown:?}") };
+    assert_eq!(disk.parts, [("Omarchy A".to_owned(), 21), ("Data".to_owned(), 9), ("BOOT".to_owned(), 1)]);
+    assert_eq!(disk.parts.iter().map(|(_, gb)| gb).sum::<u32>(), outside.iter().map(|p| p.gb).sum::<u32>());
+    assert_eq!(disk.erased(false), ["Omarchy A (21 GB)", "Data (9 GB)", "BOOT (1 GB)"]);
+}
+
+/// The one picked among several is off USB: the run says which device it
+/// waits for, with a key to choose another, and Esc leaves.
+#[test]
+fn the_chosen_device_is_waited_for_by_name() {
+    let app = App::Installer;
+    let program = Program { app, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 };
+    let other = Device { id: orchard_flow::DeviceId("beef".into()), name: "iPhone X".into(), ..dev() };
+    let several = State::Several { devices: vec![orchard_flow::Seen { device: dev(), mode: UsbMode::Normal }, orchard_flow::Seen { device: other, mode: UsbMode::Normal }] };
+    let mut flow = flow_of(State::Connect, None, None);
+    flow.state = several;
+    let (flow, _) = sent(flow, &[Event::ChooseDevice(dev().id), Event::Detached { id: dev().id }]);
+    let Some(awaited) = flow.awaits_chosen().cloned() else { panic!("{}", kind(&flow.state)) };
+    let local = Local::default();
+    let shown = view(&flow, &program, &local);
+    assert_eq!(shown.live, Some(Live::Now(format!("Waiting for your {} (c: choose another)", awaited.name))));
+    assert_eq!(act(&flow, &program, &local, &shown, Answer::Char('c')).send, vec![Event::ChooseAgain]);
+    assert!(matches!(act(&flow, &program, &local, &shown, Answer::Left).end, Some(End::Left(_))));
+    let (again, _) = sent(flow, &[Event::ChooseAgain]);
+    assert!(again.awaits_chosen().is_none());
 }
 
 /// Every state of the flow after each thing USB can do to it, as a run

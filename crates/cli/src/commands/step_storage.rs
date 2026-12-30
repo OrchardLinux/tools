@@ -120,10 +120,36 @@ pub fn storage(layout: &Layout, os: &str) -> Storage {
     }
 }
 
+/// The partitions after iOS as a person sees them: a system by its name
+/// (`Flow::shown`), with the helper partition before it (its boot
+/// partition) counted into it. Nothing is left out: every partition is
+/// there, by itself or in its system, and the GB add up.
+fn shown_parts(flow: &orchard_flow::Flow, layout: &Layout) -> Vec<(String, u32)> {
+    let mut parts = Vec::new();
+    let mut helper: Option<(String, u32)> = None;
+    for partition in &layout.outside {
+        let shown = flow.shown(partition);
+        if shown.helper {
+            parts.extend(helper.replace((shown.name, partition.gb)));
+            continue;
+        }
+        match helper.take() {
+            Some((_, gb)) if shown.system => parts.push((shown.name, partition.gb + gb)),
+            before => {
+                parts.extend(before);
+                parts.push((shown.name, partition.gb));
+            }
+        }
+    }
+    parts.extend(helper);
+    parts
+}
+
 /// The storage as the person sees and changes it on the split screen.
 fn disk(cx: &Cx, layout: &Layout) -> Storage {
     let flow = cx.flow;
     let mut disk = storage(layout, cx.os());
+    disk.parts = shown_parts(flow, layout);
     disk.removable = matches!(layout.snapshot_offer().map(|(_, offer)| offer), Some(SnapshotOffer::Remove | SnapshotOffer::RestartAndRemove));
     // An app on the device is told whole GB.
     disk.whole = flow.helper() != Some(Helper::Ramdisk);

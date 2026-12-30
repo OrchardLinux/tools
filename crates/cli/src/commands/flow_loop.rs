@@ -1158,7 +1158,7 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         driver.asks_system = args.index.is_none();
         let program = Program {
             app: App::Launcher,
-            answers: flow_view::Answers { yes: args.yes, entry: args.entry.clone(), board: global.device.board.clone(), ..Default::default() },
+            answers: flow_view::Answers { yes: args.yes, entry: args.entry.clone(), board: global.device.board.clone(), signs_in: args.demo.is_some() || signs_in(global), ..Default::default() },
             ends: Default::default(),
             demo: args.demo.is_some(),
             ready: orchard_runtime::ready::listen().as_secs(),
@@ -1181,6 +1181,15 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         ui.failed(error);
     }
     ended.exit()
+}
+
+/// Whether `orchard shell` reaches an installed system from this computer:
+/// an install of its own left the user and made the key (what
+/// orchard_remote asks for). Only looked at: nothing is made here.
+fn signs_in(global: &crate::args::Global) -> bool {
+    let Ok(store) = orchard_cache::store::Store::open(global.cache.as_deref()) else { return false };
+    let ssh = store.dir().join("private/ssh");
+    ssh.join("id_ed25519").is_file() && std::fs::read_to_string(ssh.join("user")).is_ok_and(|user| !user.trim().is_empty())
 }
 
 /// The scripted device of `dfu enter`'s case, set before its driver starts.

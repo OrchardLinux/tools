@@ -35,7 +35,7 @@ pub fn found(cx: &Cx) -> Step {
         // What runs there is the system that would be started.
         Next::LinuxRunning => {
             let name = flow.runs.clone().unwrap_or_else(|| "Linux".into());
-            Step::ends(End::Done(Close { says: format!("{name} is running."), commands: vec![("Sign in", "orchard shell".to_owned())], ..Close::default() }))
+            Step::ends(End::Done(Close { says: format!("{name} is running."), commands: sign_in(cx), ..Close::default() }))
         }
         _ if view.board_notice => waits
             .notice("board", cx.says("Your iPad starts Linux through usbliter8: you need an RP2350 board with it, between your iPad and this computer."))
@@ -79,6 +79,13 @@ pub fn step(cx: &Cx) -> Step {
     }
 }
 
+/// How to sign in, where this computer can: `orchard shell` takes the
+/// user and the key an install of its own left it. Without them the line
+/// would lead nowhere, and is left out.
+fn sign_in(cx: &Cx) -> Vec<(&'static str, String)> {
+    cx.program.answers.signs_in.then(|| ("Sign in", "orchard shell".to_owned())).into_iter().collect()
+}
+
 /// The entry was handed over: the short end.
 pub fn started(cx: &Cx, device: &Device, title: &str) -> Step {
     let flow = cx.flow;
@@ -89,7 +96,7 @@ pub fn started(cx: &Cx, device: &Device, title: &str) -> Step {
     // shell` signs in as the user this computer's install remembered.
     let mut step = Step::ends(End::Done(Close {
         says: if flow.picker { String::new() } else { format!("Started {title}.") },
-        commands: vec![("Sign in", "orchard shell".to_owned())],
+        commands: sign_in(cx),
         ..Close::default()
     }));
     if flow.picker {
@@ -182,6 +189,10 @@ mod tests {
         // Two lines, nothing to fill in: launch hands over and doesn't
         // know what the system does from there.
         assert_eq!((close.says.as_str(), close.note.as_str()), ("Started Omarchy A.", ""));
+        assert!(close.commands.is_empty(), "{:?}", close.commands);
+        // Where this computer has the user and the key of an install.
+        let known = Program { answers: Answers { signs_in: true, ..Default::default() }, ..program(App::Launcher) };
+        let Some(End::Done(close)) = view(&started, &known, &Local::default()).end else { panic!() };
         assert_eq!(close.commands, [("Sign in", "orchard shell".to_owned())]);
         assert!(!step.said.iter().any(|said| matches!(said.what, What::Achieved(_))), "{:?}", step.said);
     }

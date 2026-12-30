@@ -58,6 +58,12 @@ fn connect(cx: &Cx) -> Step {
     if flow.in_use().is_some() {
         return step.now("Waiting for it to be free");
     }
+    // The one picked among several is off USB: the run waits for it and
+    // for no other, until another is chosen or the run is left.
+    if let Some(device) = flow.awaits_chosen() {
+        step.keys.push(('c', vec![Event::ChooseAgain]));
+        return Step { key: format!("connect chosen {}", device.id.0), ..step }.now(format!("Waiting for your {} (c: choose another)", device.name));
+    }
     match flow.download_boards.first().filter(|_| installs) {
         Some(board) => {
             step.keys.push(('f', vec![Event::DownloadSteps(board.board.clone())]));

@@ -144,6 +144,10 @@ fn round(cx: &Cx) -> Step {
         (step.waits, step.passed, step.clock) = (ready, Some(reached.into()), Some(format!("{:?}", run.phase)));
         return step;
     }
+    // A start that didn't work, and why: said before what comes of it.
+    let failed = flow.start_problem.is_some() && matches!(why, Again::Retry | Again::RetryPrepare);
+    let didnt = if *why == Again::Retry { cx.says("Starting your iPad didn't work") } else { format!("Starting {} didn't work", cx.os()) };
+    let why_not = flow.start_problem.clone().filter(|_| failed).map(|problem| (format!("start failed {problem}"), format!("{didnt}: {problem}")));
     // The buttons alone, counted down by the flow.
     if *hand {
         let cord = sequence == Sequence::Cable || flow.power_cord;
@@ -159,15 +163,18 @@ fn round(cx: &Cx) -> Step {
         if flow.linux_stayed {
             step = step.notice("linux stayed", format!("{name} didn't restart."));
         }
+        // Their run after a start that failed: first that it did.
+        if let Some((key, text)) = &why_not {
+            step = step.notice(key, text.clone());
+        }
         if let Some(refusal) = flow.linux_refusal {
             step = step.notice("linux refused", orchard_flow::linux_refusal_text(refusal, &name));
         }
         return step;
     }
     // A start that didn't work: once more, or not.
-    let failed = flow.start_problem.is_some() && matches!(why, Again::Retry | Again::RetryPrepare);
     if failed && !cx.local.retried {
-        let title = if *why == Again::Retry { cx.says("Starting your iPad didn't work") } else { format!("Starting {} didn't work", cx.os()) };
+        let title = didnt;
         let rows = vec![("Try again".to_owned(), "DFU mode once more".to_owned()), ("Leave".to_owned(), String::new())];
         return Step::new(StepId::StartFailed, "start failed").ask(Ask::Select { title, rows, on: 0 });
     }
