@@ -392,6 +392,39 @@ fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution], termi
     Some(orchard_flow::ReleaseInfo { name: system.name.clone(), version, account_user: Some("tablet".into()), account_pin: true, ready: terminal, ..Default::default() })
 }
 
+/// Where the demo's locked device is on USB.
+const LOCKED_AT: &str = "demo";
+
+/// The demo's device as a locked one says itself: by its kind alone.
+fn locked_at(dropped: bool) -> orchard_flow::SilentAt {
+    let product = if ipad().name.starts_with("iPhone") { "iPhone" } else { "iPad" };
+    orchard_flow::SilentAt { port: LOCKED_AT.into(), product: Some(product.into()), dropped }
+}
+
+/// ORCHARD_DEMO_LOCKED: the device was locked when it was plugged in, and
+/// what follows, each with the seconds after it is plugged in.
+/// `1`: this computer's usbmuxd has it, and it is unlocked after 4 s.
+/// `dropped`, `replug`: usbmuxd gave up on it, as on one locked for some
+/// minutes; what comes then follows its reconnect ([`reconnected`]).
+fn locked(how: &str) -> Vec<(f32, Event)> {
+    match how {
+        "dropped" | "replug" => vec![(0., Event::Silent(Some(locked_at(false)))), (2., Event::Silent(Some(locked_at(true))))],
+        _ => vec![(0., Event::Silent(Some(locked_at(false)))), (4., Event::Silent(None)), (4., attached(UsbMode::Normal))],
+    }
+}
+
+/// What follows the reconnect by software of the locked device at `port`.
+/// `dropped`: it is back in usbmuxd after 2 s, and unlocked 3 s later.
+/// `replug`: it isn't back; the person unlocks and replugs it, and it
+/// answers 6 s after.
+fn reconnected(how: &str, port: &str) -> Vec<(f32, Event)> {
+    let port = port.to_owned();
+    match how {
+        "replug" => vec![(2., Event::ReconnectEnded { port, back: false }), (8., Event::Silent(None)), (8., attached(UsbMode::Normal))],
+        _ => vec![(2., Event::ReconnectEnded { port, back: true }), (2.1, Event::Silent(Some(locked_at(false)))), (5., Event::Silent(None)), (5., attached(UsbMode::Normal))],
+    }
+}
+
 /// Whether the scripted person restarts a device found in `mode` at the
 /// start of a round: where nothing of the program's leads out of it (the
 /// install system, a loader). A running Linux only for a program that
@@ -452,7 +485,14 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     let wait = if std::env::var_os("ORCHARD_DEMO_UNPLUGGED").is_some() { 9. } else { 1.5 };
     // The stick: nothing on USB until it is in download mode (1.2's link,
     // then its steps).
-    if !firetv() {
+    // ORCHARD_DEMO_LOCKED: it was locked when it was plugged in, and
+    // doesn't say which device it is until it is unlocked ([`locked`]).
+    let locked_how = std::env::var("ORCHARD_DEMO_LOCKED").ok().filter(|_| opening == UsbMode::Normal && !firetv());
+    if let Some(how) = &locked_how {
+        for (after, event) in locked(how) {
+            due.push((at(wait + after), event));
+        }
+    } else if !firetv() {
         due.push((at(wait), attached(opening)));
         // The demo's running Linux is a Debian.
         if opening == UsbMode::Installed {
@@ -605,6 +645,13 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                             due.push((at(0.1 * i as f32), Event::SplitProgress(progress)));
                         }
                         due.push((at(5.2), Event::SplitFinished { ok: true }));
+                    }
+                }
+                // The locked device, reconnected by software: back in
+                // usbmuxd or not, then unlocked (and replugged) by the person.
+                Effect::Reconnect { port } => {
+                    for (after, event) in reconnected(locked_how.as_deref().unwrap_or("dropped"), &port) {
+                        due.push((at(after), event));
                     }
                 }
                 // The running Debian lists its storage: the disk
@@ -846,6 +893,41 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
 #[cfg(test)]
 mod terminal_tests {
     use super::*;
+
+    /// The locked device's script, played through the flow of a program
+    /// that reconnects such a device: what is asked of the person in each
+    /// of its three ways, and that it is found once it answers.
+    #[test]
+    fn a_locked_device_is_unlocked_reconnected_or_replugged() {
+        use orchard_flow::Silent;
+        let play = |how: &str| {
+            let options = Options { reconnects: true, wait_for_start: true, ..Options::default() };
+            let (mut flow, _) = step(App::Launcher, Flow { options, ..Flow::new() }, Event::Started);
+            let mut asked = Vec::new();
+            let mut script: std::collections::VecDeque<(f32, Event)> = locked(how).into();
+            while let Some((_, event)) = script.pop_front() {
+                let (next, effects) = step(App::Launcher, flow, event);
+                flow = next;
+                for effect in effects {
+                    if let Effect::Reconnect { port } = effect {
+                        assert_eq!(port, LOCKED_AT);
+                        script.extend(reconnected(how, &port));
+                    }
+                }
+                if let Some(silent) = &flow.silent {
+                    if asked.last() != Some(&silent.what) {
+                        asked.push(silent.what);
+                    }
+                }
+            }
+            assert!(matches!(flow.state, State::Found { mode: UsbMode::Normal, .. }) && flow.silent.is_none(), "{how}: {:?}", flow.state);
+            asked
+        };
+        assert_eq!(play("1"), [Silent::Unlock]);
+        assert_eq!(play("dropped"), [Silent::Unlock, Silent::Reconnecting, Silent::Unlock]);
+        assert_eq!(play("replug"), [Silent::Unlock, Silent::Reconnecting, Silent::Replug]);
+        assert_eq!(locked_at(false).product.as_deref(), Some("iPad"));
+    }
 
     /// A running Linux that the program restarts itself is left alone by
     /// the script while its questions are up (the password, "doesn't

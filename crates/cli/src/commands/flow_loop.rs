@@ -1132,6 +1132,9 @@ fn demo_dfu(case: crate::args::DemoDfu) {
             set("ORCHARD_DEMO_RECOVERY", "again");
         }
         Back => set("ORCHARD_DEMO_FAILS", "1"),
+        // (=dropped, =replug stay: usbmuxd gave up on it, and it is
+        // reconnected by software first.)
+        Locked if std::env::var_os("ORCHARD_DEMO_LOCKED").is_none() => set("ORCHARD_DEMO_LOCKED", "1"),
         Ios | Locked => {}
     }
 }
