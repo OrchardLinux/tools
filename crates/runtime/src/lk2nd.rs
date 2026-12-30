@@ -454,12 +454,12 @@ pub struct Unit {
 /// The units asked this run, by USB port and address.
 static UNITS: std::sync::Mutex<Vec<(String, u8, Unit)>> = std::sync::Mutex::new(Vec::new());
 
-/// The device tree compatible U-Boot's `product` stands for: its boards for
-/// Exynos phones answer `<maker>-<codename>` (U-Boot
-/// `board/samsung/exynos-mobile/exynos-mobile.c`, `exynos_env_setup`).
+/// The device tree compatible U-Boot's `product` stands for: its boards
+/// answer `<maker>-<codename>` (`samsung-zeroflte` from Exynos U-Boot's
+/// `exynos_env_setup`, `amazon-onyx` from onyx's `board` environment).
 fn uboot_compatible(product: &str) -> Option<String> {
-    let codename = product.strip_prefix("samsung-")?;
-    (!codename.is_empty()).then(|| format!("samsung,{codename}"))
+    let (maker, codename) = product.split_once('-')?;
+    (!maker.is_empty() && !codename.is_empty()).then(|| format!("{maker},{codename}"))
 }
 
 /// The unit of a phone in lk2nd's or U-Boot's fastboot, asked once each time
@@ -675,7 +675,12 @@ mod tests {
             uboot_compatible("samsung-zeroflte").as_deref(),
             Some("samsung,zeroflte")
         );
+        assert_eq!(
+            uboot_compatible("amazon-onyx").as_deref(),
+            Some("amazon,onyx")
+        );
         assert_eq!(uboot_compatible("samsung-"), None);
+        assert_eq!(uboot_compatible("-zeroflte"), None);
         assert_eq!(uboot_compatible("sandbox"), None);
     }
 
