@@ -366,8 +366,17 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let on_steps = matches!(flow.state, orchard_flow::State::DownloadSteps { .. });
         let in_env = flow.whole_ipad_from_here();
+        let hand = flow.hand;
         let (next, effects) = step(app, flow, event);
         observer.stepped(&next);
+        // The buttons alone: the scripted device is in DFU mode a moment
+        // after its last step is lit.
+        if let (Some(now), Some(device)) = (next.hand.filter(|now| Some(*now) != hand), next.state.device()) {
+            if now.row + 1 == orchard_flow::recovery::hand_rows(device.sequence).len() {
+                due.push((at(0.5), Event::Detached { id: ipad().id }));
+                due.push((at(1.), attached(UsbMode::Dfu)));
+            }
+        }
         // Erased from the install system: it reads the disk again.
         if in_env && next.whole_ipad {
             due.push((at(1.), Event::EnvReady { layout: erased_layout() }));
@@ -601,7 +610,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     flow = feed(flow, Event::Started, &mut due, &mut omarchy_gb);
     // The flow's timer, as the driver keeps it: started anew whenever its
     // state or its name changes, fired once.
-    let key = |flow: &Flow| (std::mem::discriminant(&flow.state), orchard_flow::timer(&flow.state).map(|(name, _)| name));
+    let key = |flow: &Flow| (std::mem::discriminant(&flow.state), flow.timer().map(|(name, _)| name));
     let mut waiting = (key(&flow), Instant::now(), false);
     // Off USB during a start, as the driver counts it; the demo's "long"
     // is 3 s, so that its lost start (ORCHARD_DEMO_LOST) asks for the plug
@@ -620,7 +629,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
             Some(_) => {}
             None => away = None,
         }
-        if let Some((_, after)) = orchard_flow::timer(&flow.state) {
+        if let Some((_, after)) = flow.timer() {
             if !waiting.2 && waiting.1.elapsed() >= after {
                 waiting.2 = true;
                 flow = feed(flow, Event::Timeout, &mut due, &mut omarchy_gb);

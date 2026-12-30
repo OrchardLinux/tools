@@ -992,7 +992,7 @@ impl<O: Observer> Driver<O> {
         // When the current wait began, for its timeout: a new state, or a new
         // timer within one (the grace period on 1.2, each phase of the
         // guided run from recovery mode).
-        let wait_key = |flow: &Flow| (std::mem::discriminant(&flow.state), orchard_flow::timer(&flow.state).map(|(name, _)| name));
+        let wait_key = |flow: &Flow| (std::mem::discriminant(&flow.state), flow.timer().map(|(name, _)| name));
         let mut waiting = (wait_key(&flow), Instant::now(), false);
         let mut next_poll = Instant::now();
         // Where the device named for this run (Options::only) was last seen.
@@ -1018,7 +1018,7 @@ impl<O: Observer> Driver<O> {
             if kind != waiting.0 {
                 waiting = (kind, Instant::now(), false);
             }
-            if let Some(limit) = orchard_flow::timeout(&flow.state) {
+            if let Some((_, limit)) = flow.timer() {
                 if !waiting.2 && waiting.1.elapsed() >= limit {
                     waiting.2 = true;
                     flow = self.feed(flow, Event::Timeout);

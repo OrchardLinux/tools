@@ -5031,3 +5031,92 @@ fn a_held_start_goes_when_they_are_gone() {
     assert!(effects.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))), "{effects:?}");
     assert!(!flow.refusing());
 }
+
+// ---- The buttons alone, counted down ----
+
+/// The round's by-hand steps on the command line: Start (Enter) begins a
+/// countdown through them, one timer a row; DFU mode ends it as it ends
+/// the round, and the last row waited in vain is a try that didn't work.
+#[test]
+fn the_buttons_alone_count_down_in_the_flow() {
+    use recovery::{hand_rows, Hand, Part, GET_READY, LATE};
+    let app = App::Installer;
+    let secs = std::time::Duration::from_secs;
+    // The list: Start and "Get ready" before the buttons' steps, each lit
+    // for what it says, the last waiting for DFU mode.
+    let rows = hand_rows(Sequence::HomePower);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0], (vec![Part::Start], secs(0)));
+    assert_eq!(rows[1], (vec![Part::Text("Get ready")], GET_READY));
+    assert_eq!(rows.iter().map(|(_, time)| time.as_secs()).collect::<Vec<_>>(), [0, 3, 10, 10, 0]);
+    // A row that names no time is lit for 3 s.
+    assert_eq!(hand_rows(Sequence::VolumeSequence).iter().map(|(_, time)| time.as_secs()).collect::<Vec<_>>(), [0, 3, 3, 10, 5, 10, 0]);
+    // The power cord's steps have nothing to start.
+    assert_eq!(hand_rows(Sequence::Cable).len(), recovery::power_cord_rows().len());
+    assert!(hand_rows(Sequence::Cable).iter().all(|(parts, time)| time.is_zero() && !parts.contains(&Part::Start)));
+
+    let ipad = on(ipad6(), "16.5");
+    let by_hand = |options: Options| {
+        let flow = Flow { options, ..Flow::new() };
+        let (flow, _) = steps_in(app, flow, vec![seen(ipad.clone(), UsbMode::Normal), Event::Skip, Event::ConfirmSkip]);
+        // "Buttons only" on "How to enter DFU mode".
+        let chosen = Options { skip_recovery: true, ..flow.options.clone() };
+        steps_in(app, flow, vec![Event::SetOptions(chosen), Event::Continue])
+    };
+    let (flow, e) = by_hand(terminal());
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Install, by_hand: true, recovery: None, .. }), "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_))), "{e:?}");
+    assert!(flow.hand.is_none() && flow.hand_waits() && flow.timer().is_none());
+    // Start: through the rows, each with its own timer.
+    let (mut flow, e) = step(app, flow, Event::Continue);
+    assert!(e.is_empty());
+    let mut timers = Vec::new();
+    for row in 1..=4 {
+        assert_eq!(flow.hand, Some(Hand { row, again: false }));
+        assert!(!flow.hand_waits());
+        timers.push(flow.timer().expect("a timer"));
+        // Enter meanwhile changes nothing; the device going off USB neither.
+        flow = steps_in(app, flow, vec![Event::Continue, Event::Detached { id: ipad.id.clone() }]).0;
+        assert_eq!(flow.hand, Some(Hand { row, again: false }));
+        if row < 4 {
+            flow = step(app, flow, Event::Timeout).0;
+        }
+    }
+    assert_eq!(timers, [("hand-1", GET_READY), ("hand-2", secs(10)), ("hand-3", secs(10)), ("hand-4", LATE)]);
+    assert_eq!(Hand { row: 2, again: false }.countdown(Sequence::HomePower, 2.5), Some((7.5, 0.25)));
+    assert_eq!(Hand { row: 4, again: false }.countdown(Sequence::HomePower, 2.5), None, "the last row waits");
+    // DFU mode while the last row is lit: the round's end, and the run's.
+    let (reached, e) = step(app, flow.clone(), dfu(ipad6()));
+    assert!(matches!(reached.state, State::CreateAccount { env: None, .. }) && reached.hand.is_none(), "{:?}", reached.state);
+    assert!(e.contains(&Effect::BootInstallEnv(ipad6().id)));
+    // Nothing came: that didn't work, and Enter tries again.
+    let (failed, _) = step(app, flow.clone(), Event::Timeout);
+    assert_eq!(failed.hand, Some(Hand { row: 0, again: true }));
+    assert!(failed.hand_waits() && failed.timer().is_none());
+    assert!(matches!(failed.state, State::DfuAgain { by_hand: true, .. }));
+    let (again, _) = step(app, failed, Event::Continue);
+    assert_eq!(again.hand, Some(Hand { row: 1, again: false }));
+    assert_eq!(again.timer(), Some(("hand-1", GET_READY)));
+    // Stop (Esc) while it counts: back at Start.
+    let (stopped, _) = step(app, again, Event::Cancel);
+    assert!(stopped.hand.is_none() && stopped.hand_waits());
+    // DFU mode by hand without Start is taken as ever.
+    let (flow, _) = by_hand(terminal());
+    let (reached, _) = steps_in(app, flow, vec![Event::Detached { id: ipad.id.clone() }, dfu(ipad6())]);
+    assert!(matches!(reached.state, State::CreateAccount { env: None, .. }), "{:?}", reached.state);
+    // Recovery mode instead (Home held with the cable in): the guided
+    // run's steps, and no countdown of the buttons' behind them.
+    let (flow, _) = by_hand(terminal());
+    let (flow, _) = steps_in(app, flow, vec![Event::Continue, Event::Detached { id: ipad.id.clone() }, seen(ipad6(), UsbMode::Recovery)]);
+    assert!(flow.state.recovery().is_some() && flow.hand.is_none(), "{:?}", flow.state);
+    // The window's list counts nothing: its Enter starts no run.
+    let (window, _) = steps_in(app, Flow::new(), vec![seen(ipad.clone(), UsbMode::Normal), Event::SetOptions(Options { skip_recovery: true, ..Options::default() }), Event::Skip, Event::ConfirmSkip]);
+    assert!(matches!(window.state, State::DfuAgain { by_hand: true, .. }) && !window.hand_waits());
+    let (window, e) = step(app, window, Event::Continue);
+    assert!(e.is_empty() && window.hand.is_none() && window.timer().is_none());
+    // The power cord's steps wait; there is nothing to start.
+    let tv = State::DfuAgain { device: apple_tv_4k(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: false, by_hand: true, started: false };
+    let flow = Flow { state: tv, options: terminal(), ..Flow::new() };
+    assert!(!flow.hand_waits());
+    assert!(step(app, flow, Event::Continue).0.hand.is_none());
+}

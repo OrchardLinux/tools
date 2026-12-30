@@ -1527,6 +1527,11 @@ pub struct Flow {
     /// cable (Sequence::Cable): the round shows the power cord steps (out
     /// and back in, the cable connected) until it ends.
     pub power_cord: bool,
+    /// The buttons' steps of a round (`by_hand`), counted down: the run
+    /// with the buttons alone, once Start began it or a try of it failed
+    /// ([`recovery::Hand`]). None: nothing counts (the window, whose list
+    /// is read and followed at the person's own pace).
+    pub hand: Option<recovery::Hand>,
     /// The one app (the window): Found asks whether to install or start a
     /// system, and the system to install is chosen in the flow. False: the
     /// program decides (the terminal's commands).
@@ -2142,7 +2147,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2257,6 +2262,23 @@ impl Flow {
             return None;
         }
         Some(if self.held_back { Stuck::Allow } else { Stuck::Plug })
+    }
+
+    /// The current wait's timer, as [`timer`] names the state's: a run with
+    /// the buttons alone has its own, one per row. The runtime asks this.
+    pub fn timer(&self) -> Option<(&'static str, std::time::Duration)> {
+        let hand = self.hand.as_ref().zip(self.state.device()).and_then(|(hand, device)| hand.timer(device.sequence));
+        hand.or_else(|| timer(&self.state))
+    }
+
+    /// Whether the round shows the buttons' steps and Start (Enter) begins
+    /// their countdown: for a program that asks for it (the command line),
+    /// with the device anywhere but in DFU mode, and never the power
+    /// cord's steps, which have nothing to start.
+    pub fn hand_waits(&self) -> bool {
+        self.options.wait_for_start
+            && !self.hand.is_some_and(|h| h.running())
+            && matches!(&self.state, State::DfuAgain { device, by_hand: true, recovery: None, seen, .. } if *seen != Some(UsbMode::Dfu) && device.sequence != Sequence::Cable)
     }
 
     /// How long the device may stay off USB from now before the runtime
@@ -2532,6 +2554,10 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.options.skip_recovery = false;
     }
     keep_answered(&mut flow, on_form);
+    // The buttons' countdown belongs to the round's by-hand steps.
+    if !matches!(flow.state, State::DfuAgain { by_hand: true, recovery: None, .. }) {
+        flow.hand = None;
+    }
     // Back on USB, or no start to wait for: it is no longer away.
     if flow.at.is_some() || !flow.start_under_way() {
         flow.away_long = false;
@@ -2937,6 +2963,23 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         // Nothing the user confirms goes on while other devices are on USB
         // (the screen that asks is covered by "More than one device").
         Event::Continue if flow.refusing() => return (flow, out),
+        // The buttons alone: Start begins the countdown through their
+        // steps, each row lit for its time; Stop (Esc) ends it. DFU mode
+        // ends it as it ends the round; the last row waited in vain, and
+        // that try didn't work.
+        Event::Continue if flow.hand_waits() => {
+            flow.hand = Some(recovery::Hand { row: 1, again: false });
+            return (flow, out);
+        }
+        Event::Timeout if flow.hand.is_some_and(|h| h.running()) => {
+            let sequence = flow.state.device().map(|d| d.sequence);
+            flow.hand = flow.hand.zip(sequence).map(|(hand, sequence)| hand.next(sequence));
+            return (flow, out);
+        }
+        Event::Cancel if flow.hand.is_some_and(|h| h.running()) => {
+            flow.hand = None;
+            return (flow, out);
+        }
         Event::Others(others) => {
             flow.others = others;
             others_changed(&mut flow, &mut out);
