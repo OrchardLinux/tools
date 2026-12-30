@@ -581,9 +581,11 @@ pub struct LaunchArgs {
     /// Write the full run log here (also the runtime's own messages)
     #[arg(long)]
     pub log: Option<PathBuf>,
-    /// A scripted device instead of USB (development, tests)
-    #[arg(long, hide = true)]
-    pub demo: bool,
+    /// A scripted device instead of USB (development, tests): start (one
+    /// system), choose (several), nothing (none installed), again (the
+    /// first try ends in recovery mode)
+    #[arg(long, hide = true, value_enum, value_name = "CASE", num_args = 0..=1, require_equals = true, default_missing_value = "start")]
+    pub demo: Option<crate::args::DemoLaunch>,
     /// A local m1n1 instead of the published one: the plain build for
     /// palera1n and checkra1n, the Mach-O build for ibss
     #[arg(long, value_name = "FILE")]
@@ -691,7 +693,7 @@ fn which_channel(args: &InstallArgs, system: &str, list: Option<&[orchard_runtim
 
 /// The distribution's release index for SOURCE: a URL or file as it is, else
 /// a name on OrchardLinux (its latest release).
-fn index_for(source: &str) -> String {
+pub(super) fn index_for(source: &str) -> String {
     if source.contains("://") {
         return source.to_owned();
     }
@@ -4492,7 +4494,7 @@ fn linux_running(args: &LaunchArgs, out: &mut Out) -> Option<ExitCode> {
 
 /// A launch that names an entry or lists them restarts a running installed
 /// system into recovery mode (the flow's Options::restart_linux).
-fn restarts_linux(args: &LaunchArgs) -> bool {
+pub(super) fn restarts_linux(args: &LaunchArgs) -> bool {
     args.entry.is_some() || args.list
 }
 
@@ -4661,6 +4663,11 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     if let Some(file) = &args.disk {
         return super::disk_launch::launch(global, args, file.as_deref());
     }
+    // A person at the terminal goes step by step, on the flow's one loop;
+    // a script, --json, --list and a start from m1n1's proxy go on here.
+    if super::term::interactive() && !global.json && !args.list && !args.from_proxy {
+        return super::flow_loop::launch(global, args);
+    }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     if let Err(e) = args.kdfu.apply() {
         out.fail(&e);
@@ -4671,7 +4678,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     // port names it for the checks before the flow.
     let named = global;
     let pinned;
-    let global = if args.demo || global.device.ecid.is_some() || global.device.location.is_some() {
+    let global = if args.demo.is_some() || global.device.ecid.is_some() || global.device.location.is_some() {
         global
     } else {
         catch_interrupts();
@@ -4702,7 +4709,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         if let Some(code) = launch_connected(global, args, &mut out) {
             return code;
         }
-    } else if let Some(usb) = (!args.demo).then(|| running_ours(global)).flatten() {
+    } else if let Some(usb) = args.demo.is_none().then(|| running_ours(global)).flatten() {
         // Started already, or parked in m1n1's proxy by a start that ended
         // there: go on from it, or take it back to iOS (m1n1) or recovery
         // mode (the installed system) and go on from there.
@@ -4721,7 +4728,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     // the device as an install's does (its target, by its ECID across USB
     // ports), so a device that comes back elsewhere is not left behind.
     let global = named;
-    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, wait_for_start: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo.is_some(), orchard_flow::Options { restart_linux, wait_for_start: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));

@@ -50,6 +50,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   for its version.
 - The log's path under a failure stays inside the frame where it is longer
   than the row.
+- `orchard launch` goes step by step in the look of `orchard install` for a
+  person at the terminal: the device, the way into DFU mode and its steps,
+  and the start, with how to sign in over USB below the finished steps. It
+  asks which system to start only where several are installed, and with
+  nothing installed it offers to install one in the same run. `--demo` goes
+  through it with a pretend device (`start`, `choose`, `nothing`, `again`).
+  A script, `--json`, `--list` and `--from-proxy` run as before.
 - A system names its channels as it likes: the installers show its own names
   and descriptions, and `--channel` takes them. A name the system doesn't have
   is refused with the ones it has.

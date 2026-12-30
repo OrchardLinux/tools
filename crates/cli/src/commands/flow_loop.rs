@@ -1017,6 +1017,89 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
     ended
 }
 
+/// The scripted device of a launch's case, set before its driver starts.
+fn demo_launch(case: crate::args::DemoLaunch) {
+    use crate::args::DemoLaunch::*;
+    let set = |name: &str, value: &str| std::env::set_var(name, value);
+    set("ORCHARD_DEMO_ENTRIES", match case {
+        Start | Again => "1",
+        Choose => "3",
+        Nothing => "0",
+    });
+    if case == Again {
+        set("ORCHARD_DEMO_RECOVERY", "again");
+    }
+    // What an install in the same run finds: room beside its own system.
+    set("ORCHARD_DEMO_ENV", "fresh");
+}
+
+/// `orchard launch` for a person at the terminal: the same loop on the
+/// launcher's flow, and on the installer's from where "Install a system"
+/// is chosen with nothing installed.
+pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitCode {
+    use orchard_flow::App;
+    let ui = Ui::logged("orchard launch", false, args.log.as_deref()).with(args.yes, args.wait);
+    let ended = (|| {
+        let fails = |code, message: String| Ended::Failed(Error::new(code, message));
+        if args.demo.is_some() && !cfg!(debug_assertions) {
+            return fails(Code::Unsupported, "the demo is only in development builds".into());
+        }
+        if let Err(why) = args.kdfu.apply() {
+            return fails(Code::InvalidInput, why);
+        }
+        if let Some(case) = args.demo {
+            demo_launch(case);
+        }
+        let boot = args.boot.as_deref().or(args.short.route());
+        let chosen = match install::flow_options(None, boot, &args.tool, None, args.busy_cpu, !args.kdfu.no_kloader) {
+            Ok(chosen) => chosen,
+            Err(why) => return fails(Code::Unsupported, why),
+        };
+        // The terminal's ways of asking, and for an install in the same run.
+        let options = orchard_flow::Options {
+            wait_for_start: true,
+            restart_linux: install::restarts_linux(args),
+            asks_linux_password: true,
+            recommend_named: true,
+            asks_passcode_history: true,
+            settles_storage: true,
+            leaves_recovery: true,
+            ..chosen.unwrap_or_default()
+        };
+        let mut driver = install::driver_options(App::Launcher, global, args.index.as_deref().map(install::index_for), None, boot, args.busy_cpu, args.m1n1.as_deref(), None, None, None, options);
+        // With nothing installed, the system to install is asked in the flow.
+        driver.asks_system = args.index.is_none();
+        let program = Program {
+            app: App::Launcher,
+            answers: flow_view::Answers { yes: args.yes, entry: args.entry.clone(), board: global.device.board.clone(), ..Default::default() },
+            demo: args.demo.is_some(),
+            ready: orchard_runtime::ready::listen().as_secs(),
+        };
+        let demo = args.demo.is_some();
+        let catalog = (!demo).then(|| orchard_boards::catalog::Catalog::open(&global.data_dir().ok()?).ok()).flatten();
+        let calibrated = |device: &orchard_flow::Device| match &catalog {
+            Some(catalog) => catalog.board(&device.board).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| has_calibration(&chip.name, device.model)),
+            None => demo && !device.arm,
+        };
+        catch_interrupts();
+        let driven = match start(driver, demo, None) {
+            Ok(driven) => driven,
+            Err(e) => return Ended::Failed(start_error(e, demo)),
+        };
+        // --entry starts the one it names, also where it is the only one.
+        if args.entry.is_some() {
+            let _ = driven.running.events.send(Event::AskEntry);
+        }
+        let ended = Loop::new(&ui, &program, &driven, args.wait, None, &calibrated).run();
+        drop(driven);
+        ended
+    })();
+    if let Ended::Failed(error) = &ended {
+        ui.failed(error);
+    }
+    ended.exit()
+}
+
 /// Why the driver didn't start, in the words the steps have for it.
 fn start_error(e: Error, demo: bool) -> Error {
     let listed = e.message.strip_prefix("orchard lists no system ").and_then(|rest| rest.strip_suffix(')')).and_then(|rest| rest.split_once(" (it lists "));
@@ -1298,5 +1381,26 @@ mod tests {
         // They were written, into the log.
         assert!(logged.contains("effect: FetchSystems") && logged.contains("effect: Fetch(PlatformLayer)") && logged.contains("a note after the last frame"), "{logged}");
         assert!(shown.iter().any(|row| row.contains("Nothing was changed")), "{shown:#?}");
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::tests::{plays_as, program_of, DOWN};
+    use super::*;
+    use orchard_flow::App;
+
+    /// `orchard launch` with nothing installed: the same run goes on to
+    /// install a system, on the one driver it started with.
+    #[test]
+    fn a_launch_with_nothing_installed_installs_in_the_same_run() {
+        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Nothing is installed on your iPad", "\r"), ("◆  System", "")];
+        let played = plays_as(program_of(App::Launcher), &[("ORCHARD_DEMO_ENTRIES", "0")], &steps);
+        assert_eq!(played.starts, 1);
+        let shown = played.shown.join("\n");
+        assert!(shown.contains("◇  Nothing is installed on your iPad\n│  Install a system") && shown.contains("● Omarchy A"), "{shown}");
+        // What is installed was asked for once, and nothing was started.
+        let listed = played.effects.iter().filter(|e| matches!(e, Effect::ListEntries(_))).count();
+        assert!(listed == 1 && !played.effects.iter().any(|e| matches!(e, Effect::BootEntry(_))), "{:#?}", played.effects);
     }
 }

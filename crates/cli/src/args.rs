@@ -417,6 +417,19 @@ pub enum DemoDfu {
     Locked,
 }
 
+/// What the pretend device of `orchard launch --demo` has installed.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoLaunch {
+    /// One system: it starts
+    Start,
+    /// Several systems: which one is asked
+    Choose,
+    /// Nothing: an install is offered in the same run
+    Nothing,
+    /// One system, and the first start doesn't get into DFU mode
+    Again,
+}
+
 /// What the pretend device of `orchard install --demo` has on its storage.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemoInstall {
