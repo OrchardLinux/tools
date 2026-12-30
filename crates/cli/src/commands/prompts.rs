@@ -228,6 +228,9 @@ struct Screen {
     /// The rows of the block that is drawn over itself, the last thing on
     /// the terminal.
     drawn: usize,
+    /// The rows of the step that waits for the person, while it is the
+    /// block: what is said meanwhile goes above it, and it stays.
+    open: Option<Vec<String>>,
 }
 
 impl Screen {
@@ -237,10 +240,25 @@ impl Screen {
         let room = self.room().saturating_sub(3);
         let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
         let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
-        let live = self.live.take();
-        self.settle(&block);
-        self.live = live;
-        self.tick();
+        self.above(&block);
+    }
+
+    /// Rows that stay, above the open step or the live line, which stay too.
+    fn above(&mut self, rows: &[String]) {
+        // A live line turns over a step that was left as it was.
+        match self.open.take().filter(|_| self.live.is_none()) {
+            Some(open) => {
+                self.term.draw(self.drawn, &[rows, &open].concat());
+                self.drawn = open.len();
+                self.open = Some(open);
+            }
+            None => {
+                let live = self.live.take();
+                self.settle(rows);
+                self.live = live;
+                self.tick();
+            }
+        }
     }
 
     /// The columns a row may take.
@@ -248,15 +266,23 @@ impl Screen {
         self.term.room().unwrap_or(79)
     }
 
-    fn block(&mut self, rows: &[String]) {
+    /// Draws ROWS over the block.
+    fn draw(&mut self, rows: &[String]) {
         self.term.draw(self.drawn, rows);
         self.drawn = rows.len();
+        self.open = None;
+    }
+
+    /// The rows of a step that waits for the person.
+    fn block(&mut self, rows: &[String]) {
+        self.draw(rows);
+        self.open = Some(rows.to_vec());
     }
 
     /// The block's last state, which stays.
     fn settle(&mut self, rows: &[String]) {
         self.live = None;
-        self.block(rows);
+        self.draw(rows);
         self.drawn = 0;
     }
 
@@ -277,7 +303,7 @@ impl Screen {
                 format!("{mark}  {}  {}  {percent:>3}%", strong(TITLE, text), cells(width * *percent as usize / 100, width))
             }
         };
-        self.block(&[row]);
+        self.draw(&[row]);
     }
 
     /// The title and the answer of a step that is over.
@@ -285,6 +311,14 @@ impl Screen {
         shown(&format!("{title}: {answer}"));
         let rows = answer_rows(title, &term::cut_end(answer, self.room().saturating_sub(3)));
         self.settle(&rows);
+    }
+
+    /// What to do or to know, above the open step or the live line.
+    fn tell(&mut self, text: &str) {
+        let room = self.room().saturating_sub(3);
+        let mut lines: Vec<String> = text.lines().flat_map(|line| rich(line, FG, room)).map(|row| format!("{}  {row}", side(TRACK))).collect();
+        lines.push(side(TRACK));
+        self.above(&lines);
     }
 
     /// A step the person left.
@@ -630,7 +664,7 @@ impl Ui {
         cliclack::set_theme(Look);
         // Keys are read one at a time and never show where they are typed.
         term.keys(true);
-        let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0 };
+        let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0, open: None };
         let intro: Vec<String> = Look.format_intro(&strong(TITLE, title)).lines().map(str::to_owned).collect();
         screen.settle(&intro);
         let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default(), told: Default::default() };
@@ -846,13 +880,7 @@ impl Ui {
     pub fn tell(&self, text: &str) {
         let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
         shown(&text.replace("**", ""));
-        let room = screen.room().saturating_sub(3);
-        let mut lines: Vec<String> = text.lines().flat_map(|line| rich(line, FG, room)).map(|row| format!("{}  {row}", side(TRACK))).collect();
-        lines.push(side(TRACK));
-        let live = screen.live.take();
-        screen.settle(&lines);
-        screen.live = live;
-        screen.tick();
+        screen.tell(text);
     }
 
     /// What the person does away from this computer, and a note under it.
@@ -865,10 +893,7 @@ impl Ui {
         rows.extend(rich(note, SUB, room));
         let mut lines: Vec<String> = rows.into_iter().map(|row| format!("{}  {row}", side(TRACK))).collect();
         lines.push(side(TRACK));
-        let live = screen.live.take();
-        screen.settle(&lines);
-        screen.live = live;
-        screen.tick();
+        screen.above(&lines);
     }
 
     /// The run's last line.
@@ -1247,6 +1272,119 @@ mod tests {
             ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, LEFT));
         }
         ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, "the split stopped").hint("your iPhone restarts into iOS"));
+    }
+
+    /// What a terminal shows after the bytes a [`Term`] wrote: its rows,
+    /// without their colours.
+    pub(crate) fn shows(bytes: &[u8]) -> Vec<String> {
+        let moves = String::from_utf8_lossy(bytes).into_owned();
+        let (mut rows, mut r, mut c): (Vec<Vec<char>>, usize, usize) = (vec![vec![]], 0, 0);
+        let mut chars = moves.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\x1b' if chars.peek() == Some(&'[') => {
+                    chars.next();
+                    let mut number = String::new();
+                    let last = loop {
+                        match chars.next() {
+                            Some(ch) if ch.is_ascii_digit() || ch == ';' || ch == '?' => number.push(ch),
+                            other => break other,
+                        }
+                    };
+                    let n = number.parse().unwrap_or(1);
+                    match last {
+                        Some('A') => r = r.saturating_sub(n),
+                        Some('B') => r += n,
+                        Some('G') => c = n - 1,
+                        Some('K') => rows[r].truncate(c),
+                        Some('J') => {
+                            rows[r].truncate(c);
+                            rows.truncate(r + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                '\r' => c = 0,
+                '\n' => (r, c) = (r + 1, 0),
+                ch => {
+                    if rows[r].len() <= c {
+                        rows[r].resize(c + 1, ' ');
+                    }
+                    rows[r][c] = ch;
+                    c += 1;
+                }
+            }
+            if rows.len() <= r {
+                rows.resize(r + 1, vec![]);
+            }
+        }
+        rows.iter().map(|row| row.iter().collect::<String>().trim_end().to_owned()).collect()
+    }
+
+    /// What was written, to read while the screen still writes.
+    #[derive(Clone, Default)]
+    pub(crate) struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Written {
+        pub(crate) fn shows(&self) -> Vec<String> {
+            shows(&self.0.lock().unwrap())
+        }
+    }
+
+    /// A screen that writes into what is returned with it, 60 columns wide.
+    fn screen() -> (Screen, Written) {
+        let written = Written::default();
+        (Screen { term: Term::wide(Box::new(written.clone()), Some(60)), live: None, since: Instant::now(), drawn: 0, open: None }, written)
+    }
+
+    #[test]
+    fn a_warning_goes_above_an_open_step_and_the_step_stays() {
+        let (mut screen, written) = screen();
+        screen.settle(&answer_rows("Device", "iPad Air"));
+        let step = open("◆", BLUE, "DFU mode", ["  1  Hold Home and Power".to_owned()]);
+        screen.block(&step);
+        screen.warn("Brave Browser is using your iPad.");
+        assert_eq!(written.shows(), ["◇  Device", "│  iPad Air", "│", "▲  Brave Browser is using your iPad.", "│", "◆  DFU mode", "│  1  Hold Home and Power", "└", ""]);
+        // The step is still the block: its next state is drawn over it, not
+        // over the warning.
+        screen.block(&open("◆", BLUE, "DFU mode", ["  2  Let go of Power".to_owned()]));
+        screen.tell("It takes a moment.");
+        assert_eq!(written.shows()[3..], ["▲  Brave Browser is using your iPad.", "│", "│  It takes a moment.", "│", "◆  DFU mode", "│  2  Let go of Power", "└", ""]);
+        screen.answered("DFU mode", "Ready");
+        assert_eq!(written.shows()[7..], ["◇  DFU mode", "│  Ready", "│", ""]);
+    }
+
+    #[test]
+    fn a_warning_over_the_account_form_leaves_the_form_drawn() {
+        let (mut screen, written) = screen();
+        let form = super::super::account_step::Form::new(super::super::account_step::Known { user: "tablet".into(), ..Default::default() });
+        screen.block(&form.rows(60, None));
+        let before = written.shows();
+        screen.warn("If your Mac asks to connect your iPad, click **Allow** each time.");
+        screen.warn("Unplug the cable at your iPad and plug it back in.");
+        let after = written.shows();
+        assert_eq!(before, ["◆  Password for the tablet user", "│  Password", "└", ""]);
+        assert!(after.ends_with(&before) && after.len() == before.len() + 5 && after[0].starts_with("▲  If your Mac asks"), "{after:#?}");
+    }
+
+    #[test]
+    fn a_warning_goes_above_the_live_line_which_turns_on() {
+        let (mut screen, written) = screen();
+        screen.live = Some(Live::Turning("Downloading".into(), String::new()));
+        screen.tick();
+        screen.warn("Brave Browser is using your iPad.");
+        let shown = written.shows();
+        assert!(shown[0] == "▲  Brave Browser is using your iPad." && shown[2].ends_with("  Downloading") && shown.len() == 4, "{shown:#?}");
     }
 
     #[test]
