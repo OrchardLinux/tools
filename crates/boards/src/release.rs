@@ -37,6 +37,12 @@ pub struct Release {
     pub account_pin: bool,
     /// `[install.account]` as the release states it, for the install plan.
     pub account: Option<serde_json::Value>,
+    /// The system has no account for the installer to set (`account = false`
+    /// under `[install]`): it asks its owner itself, as Android does.
+    pub no_account: bool,
+    /// What "allow this computer in" means for the system (`access` under
+    /// `[install]`).
+    pub access: Access,
     /// A file the started system makes once it is ready (`ready` under
     /// `[install]`, below /run): Omarchy A's PIN screen record. The
     /// installer shows "is ready" when the system says so.
@@ -80,7 +86,25 @@ pub struct Release {
     pub boards: Vec<String>,
 }
 
+/// What the installer's "allow this computer in" gives a system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Access {
+    /// This computer's SSH keys, for the account.
+    #[default]
+    Ssh,
+    /// Android's USB debugging, with this computer's adb key.
+    Adb,
+}
+
 impl Release {
+    /// Whether the system finishes its own install (`[install] base =
+    /// "none"`, orchard's docs/distribution-contract.md): no Linux with a
+    /// package manager (Android). It brings its own kernel and finishing
+    /// program, and is not started by the install: the device restarts.
+    pub fn finishes_itself(&self) -> bool {
+        self.base == "none"
+    }
+
     /// Whether the root is for `board`, as far as `boards` says.
     pub fn has_board(&self, board: &str) -> bool {
         self.boards.is_empty() || self.boards.iter().any(|b| b == board)
@@ -294,11 +318,21 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
         .and_then(toml::Value::as_str)
         .unwrap_or("pacman")
         .to_owned();
+    let no_account = doc.get("install").and_then(|i| i.get("account")).and_then(toml::Value::as_bool) == Some(false);
+    let (account, account_user) = if no_account { (None, None) } else { (account, account_user) };
+    let account_pin = account_pin && !no_account;
+    let access = match doc.get("install").and_then(|i| i.get("access")).map(|a| a.as_str()) {
+        None | Some(Some("ssh")) => Access::Ssh,
+        Some(Some("adb")) => Access::Adb,
+        Some(_) => return Err(Error::new(Code::Format, "[install] access must be \"ssh\" or \"adb\"")),
+    };
     Ok(Release {
         base,
         minimum_bytes,
         recommended_bytes,
         account,
+        no_account,
+        access,
         cmdline,
         ready,
         name: string(&doc, "name")?,
@@ -357,11 +391,20 @@ mod tests {
     /// A release that is only its root: the installer takes the rest from
     /// the chosen Orchard.
     #[test]
-    fn a_release_may_be_for_some_boards_only() {
-        let some = release().replacen("[install.account]", "\"boards\" = [\"n41\"]\n[install.account]", 1);
-        let rel = parse_release(&some, "https://x/").unwrap();
+    fn a_system_may_finish_itself_have_no_account_take_usb_debugging_and_be_for_some_boards() {
+        // Each on its own.
+        let own = release().replacen("[install.account]", "\"boards\" = [\"n41\"]\n[install]\n\"base\" = \"none\"\n[install.account]", 1);
+        let rel = parse_release(&own, "https://x/").unwrap();
+        assert!(rel.finishes_itself() && !rel.no_account && rel.account.is_some() && rel.access == Access::Ssh);
         assert!(rel.has_board("n41") && !rel.has_board("n42"));
-        assert!(parse_release(&release(), "https://x/").unwrap().has_board("n42"));
+        let android = release().replacen("[install.account]\n\"user\" = \"tablet\"\n", "[install]\n\"base\" = \"none\"\n\"account\" = false\n\"access\" = \"adb\"\n", 1);
+        let rel = parse_release(&android, "https://x/").unwrap();
+        assert!(rel.finishes_itself() && rel.no_account && rel.access == Access::Adb);
+        assert!(rel.account.is_none() && rel.account_user.is_none() && !rel.account_pin);
+        let every = parse_release(&release(), "https://x/").unwrap();
+        assert!(!every.finishes_itself() && !every.no_account && every.has_board("n42") && every.account.is_some());
+        let telnet = release().replacen("[install.account]", "[install]\n\"access\" = \"telnet\"\n[install.account]", 1);
+        assert!(parse_release(&telnet, "https://x/").is_err());
         for bad in ["\"boards\" = []", "\"boards\" = \"n41\"", "\"boards\" = [\"n41\", 5]"] {
             let text = release().replacen("[install.account]", &format!("{bad}\n[install.account]"), 1);
             assert!(parse_release(&text, "https://x/").is_err(), "{bad}");
