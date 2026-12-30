@@ -243,7 +243,7 @@ fn an_unreadable_storage_leads_back_to_the_question_and_on_into_a_disk_file() {
     assert_eq!(e, vec![Effect::BootInstallEnv(id.clone())]);
     assert!(matches!(&flow.state, State::CreateAccount { env: None, account: typed, .. } if *typed == account()), "{:?}", flow.state);
     let empty = Layout { total_gb: 32, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
-    let (flow, e) = steps(flow, vec![Event::Attached { device: phone32(), mode: UsbMode::Install }, Event::EnvRead { device: id, layout: empty }]);
+    let (flow, e) = steps(flow, vec![Event::Attached { device: phone32(), mode: UsbMode::Install }, Event::DiskRead { device: id, layout: empty }]);
     assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
     // (Prepared once its files are here.)
     assert!(e.contains(&Effect::PrepareInstall) || flow.write_waiting, "{e:?}");
@@ -258,7 +258,7 @@ fn an_install_system_that_takes_the_disk_file_goes_on_where_it_is() {
     flow.state = State::CreateAccount { device: phone32(), account: account(), env: None, erase_approved: false, slow: false };
     let (flow, _) = steps(flow, vec![Event::StorageUnreadable { device: phone32().id, why: "Reading the disk failed".into() }, Event::UseDiskFile]);
     let empty = Layout { total_gb: 32, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
-    let (flow, _) = steps(flow, vec![Event::EnvRead { device: phone32().id, layout: empty }]);
+    let (flow, _) = steps(flow, vec![Event::DiskRead { device: phone32().id, layout: empty }]);
     assert!(matches!(&flow.state, State::CreateAccount { env: Some(_), account: typed, .. } if *typed == account()), "{:?}", flow.state);
 }
 
@@ -403,4 +403,254 @@ fn an_ipad_the_resize_app_doesnt_cover_can_give_up_its_whole_storage() {
     let (flow, _) = steps(found(ipad(), UsbMode::PwnedDfu), vec![Event::Continue, Event::Detached { id: id.clone() }, Event::Attached { device: ipad(), mode: UsbMode::Install }, Event::EnvRead { device: id, layout: full }]);
     assert!(matches!(flow.state, State::NotPrepared { .. }), "{:?}", flow.state);
     assert!(flow.whole_ipad_from_here());
+}
+
+fn whole(gb: u32) -> Layout {
+    Layout { total_gb: gb, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] }
+}
+
+/// The stick by its guided way: asked on its steps into download mode,
+/// before the case is opened. "Erase" there is the answer and nothing
+/// more: what is erased is approved with its word on the storage as read,
+/// and only there.
+#[test]
+fn the_stick_is_asked_before_its_steps_and_erasing_is_approved_only_on_the_storage_read() {
+    let described = Device { id: DeviceId(String::new()), ..stick() };
+    let flow = Flow { options: terminal(), release: Some(release()), download_boards: vec![described], ..Flow::new() };
+    let (flow, _) = steps(flow, vec![Event::DownloadSteps("tank".into())]);
+    assert!(matches!(flow.state, State::DownloadSteps { .. }), "{:?}", flow.state);
+    assert_eq!(can(&flow), Some([false, true, true, false]));
+    let (flow, e) = steps(flow, vec![Event::TakeDevice]);
+    assert!(!e.iter().any(|e| matches!(e, Effect::UseDiskFile | Effect::BootInstallEnv(_))), "{e:?}");
+    assert_eq!((can(&flow), flow.storage_taken.as_deref()), (None, Some("tank")));
+    assert!(flow.approval.is_none() && flow.agreed.is_none() && !flow.disk_install);
+    // In download mode: its install system at once, and no question again.
+    let (flow, e) = steps(flow, vec![Event::Attached { device: stick(), mode: UsbMode::PwnedDfu }]);
+    assert!(e.contains(&Effect::BootInstallEnv(stick().id)), "{e:?}");
+    assert_eq!(can(&flow), None);
+    // The storage read: the word is asked, not taken as given.
+    let (flow, _) = steps(flow, vec![Event::Attached { device: stick(), mode: UsbMode::Install }, Event::EnvRead { device: stick().id, layout: whole(8) }, Event::EditAccount(account()), Event::Continue]);
+    assert!(matches!(flow.state, State::ConfirmErase { approved: false, .. }), "{:?}", flow.state);
+    let (flow, e) = steps(flow, vec![Event::Continue]);
+    assert!(matches!(flow.state, State::ConfirmErase { .. }) && !e.iter().any(|e| matches!(e, Effect::StartInstall(_))), "{e:?}");
+}
+
+/// The disk file chosen on the stick's steps: known before its install
+/// system starts, which is then started for the file.
+#[test]
+fn the_disk_file_is_chosen_before_the_stick_is_in_download_mode() {
+    let described = Device { id: DeviceId(String::new()), ..stick() };
+    let flow = Flow { options: terminal(), release: Some(release()), download_boards: vec![described], ..Flow::new() };
+    let (flow, e) = steps(flow, vec![Event::DownloadSteps("tank".into()), Event::UseDiskFile]);
+    assert!(e.contains(&Effect::UseDiskFile) && flow.disk_install, "{e:?}");
+    assert!(matches!(flow.state, State::DownloadSteps { .. }), "{:?}", flow.state);
+    assert_eq!(can(&flow), None);
+    let (flow, e) = steps(flow, vec![Event::Attached { device: stick(), mode: UsbMode::PwnedDfu }]);
+    assert!(e.contains(&Effect::BootInstallEnv(stick().id)), "{e:?}");
+    assert_eq!(target(flow.state.device().unwrap(), flow.disk_install), Target::DiskFile);
+}
+
+/// A stick found in download mode starts at once (its boot ROM waits for
+/// nobody): it is asked as soon as it can be, on its install system.
+#[test]
+fn a_stick_found_in_download_mode_is_asked_on_its_install_system() {
+    let flow = Flow { options: terminal(), release: Some(release()), ..Flow::new() };
+    let (flow, e) = steps(flow, vec![Event::Attached { device: stick(), mode: UsbMode::PwnedDfu }]);
+    assert!(e.contains(&Effect::BootInstallEnv(stick().id)), "{e:?}");
+    assert_eq!(can(&flow), Some([false, true, true, false]));
+    let (taken, _) = steps(flow.clone(), vec![Event::TakeDevice]);
+    assert!(matches!(taken.state, State::CreateAccount { .. }) && can(&taken).is_none());
+    let (flow, e) = steps(flow, vec![Event::Detached { id: stick().id }, Event::Attached { device: stick(), mode: UsbMode::Install }, Event::UseDiskFile]);
+    assert_eq!(e, vec![Effect::UseDiskFile, Effect::OpenInstall(stick().id)]);
+    assert!(flow.disk_install);
+    // Nothing of this is an iPad's: its Erase has its own approval.
+    let (flow, e) = steps(found(ipad(), UsbMode::Normal), vec![Event::TakeDevice]);
+    assert!(e.is_empty() && flow.storage_taken.is_none() && matches!(flow.state, State::Found { .. }));
+}
+
+/// Where the install system has read the storage, the flow still offers
+/// what the bars screen's keys take: room first, the whole iPad, a disk
+/// file, or the install where it has its room.
+#[test]
+fn the_storage_as_read_keeps_its_ways_and_the_disk_file() {
+    let read = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 64_000_000_000, stays: vec![] };
+    let on = |device: Device, prepared: bool| {
+        let mut flow = found(device.clone(), UsbMode::Install);
+        flow.state = match prepared {
+            true => State::CreateAccount { device, account: account(), env: Some(read.clone()), erase_approved: false, slow: false },
+            false => State::NotPrepared { device, env: Some(read.clone()) },
+        };
+        flow
+    };
+    assert_eq!(can(&on(ipad(), true)), Some([true, true, true, true]));
+    assert_eq!(can(&on(ipad(), false)), Some([true, true, true, false]));
+    assert_eq!(can(&on(j317("26.2"), true)), Some([false, true, true, true]));
+    assert_eq!(can(&on(phone32(), true)), Some([false, false, true, true]));
+    // The disk file from there: the install system is opened for it, and
+    // the account stays.
+    let (flow, e) = steps(on(ipad(), true), vec![Event::UseDiskFile]);
+    assert_eq!(e, vec![Effect::UseDiskFile, Effect::OpenInstall(ipad().id)]);
+    assert!(matches!(&flow.state, State::CreateAccount { env: None, account: typed, .. } if *typed == account()), "{:?}", flow.state);
+    // The window asks nothing of it.
+    let mut window = on(ipad(), true);
+    window.options.settles_storage = false;
+    assert_eq!(can(&window), None);
+}
+
+/// Review 1: an install system that this run started for the disk file
+/// and that still has no disk interface is a failure that is shown, with
+/// nothing written; never another round, over and over. One found
+/// running gets its one fresh start.
+#[test]
+fn an_install_system_started_for_the_file_without_its_interface_fails_instead_of_going_round() {
+    let id = phone32().id;
+    let back = || vec![Event::Detached { id: phone32().id }, Event::Attached { device: phone32(), mode: UsbMode::Install }, Event::NoDiskInterface(phone32().id)];
+    // Started by this run for the file: failed at once.
+    let (flow, _) = steps(found(phone32(), UsbMode::PwnedDfu), vec![Event::UseDiskFile]);
+    assert_eq!(flow.disk_started, Some(id.clone()));
+    let (flow, e) = steps(flow, back());
+    assert!(matches!(flow.state, State::InstallFailed { .. }) && flow.install_untouched, "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{e:?}");
+    assert_eq!(flow.install_problem.as_deref(), Some(NO_DISK_INTERFACE));
+    assert_eq!(flow.install_failed_text(), "Nothing on the iPhone was changed.");
+    // Try again is the person's, and ends the same way: shown each time.
+    let (flow, _) = steps(flow, vec![Event::Retry]);
+    assert!(matches!(flow.state, State::WaitPwned { .. }), "{:?}", flow.state);
+    let (flow, _) = steps(flow, vec![Event::Detached { id: id.clone() }, Event::Attached { device: phone32(), mode: UsbMode::PwnedDfu }]);
+    let (flow, _) = steps(flow, back());
+    assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+    // Found running (--disk): one fresh start, then the same failure.
+    let running = Flow { options: terminal(), release: Some(release()), disk_install: true, ..Flow::new() };
+    let (flow, _) = steps(running, vec![Event::Attached { device: phone32(), mode: UsbMode::Install }, Event::NoDiskInterface(id.clone())]);
+    assert!(flow.disk_started.is_none() && matches!(flow.state, State::WaitPwned { why: Again::Install, .. }), "{:?}", flow.state);
+    let (flow, e) = steps(flow, vec![Event::Detached { id: id.clone() }, Event::Attached { device: phone32(), mode: UsbMode::PwnedDfu }]);
+    assert_eq!(e, vec![Effect::BootInstallEnv(id.clone())]);
+    let (flow, _) = steps(flow, back());
+    assert!(matches!(flow.state, State::InstallFailed { .. }) && flow.install_untouched, "{:?}", flow.state);
+}
+
+/// Review 2: what an install system said while the list was up is its
+/// device's. Attached(A), Systems, InstallRefused, Detached(A),
+/// Attached(B), ChooseDevice(B), Continue, Release: B has no failure.
+#[test]
+fn a_kept_failure_is_never_given_to_another_device() {
+    let (a, b) = (phone32(), Device { id: DeviceId("0xB".into()), ..phone32() });
+    let flow = Flow { options: terminal(), asks_system: true, ..Flow::new() };
+    let (flow, _) = steps(flow, vec![Event::Started, Event::Attached { device: a.clone(), mode: UsbMode::Install }, Event::Systems(listed()), Event::InstallRefused("the install system stopped".into())]);
+    assert_eq!(flow.after_system_for, Some(a.id.clone()));
+    let (flow, _) = steps(flow, vec![Event::Detached { id: a.id.clone() }]);
+    assert!(flow.after_system.is_none() && flow.after_system_for.is_none());
+    let (flow, _) = steps(flow, vec![Event::Attached { device: b.clone(), mode: UsbMode::Install }, Event::ChooseDevice(b.id.clone()), Event::Continue, Event::Release(release())]);
+    assert!(!matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+    assert!(flow.install_problem.is_none() && flow.after_system.is_none());
+    // Also where A never left USB in the flow's eyes: kept for A, B is the
+    // flow's device, and nothing of A's is B's.
+    let mut kept = Flow { options: terminal(), release: Some(release()), system: Some(Chosen { id: "omarchy-a".into(), channel: Channel::default() }), ..Flow::new() };
+    kept.after_system = Some(Event::InstallRefused("the install system stopped".into()));
+    kept.after_system_for = Some(a.id.clone());
+    let (flow, _) = steps(kept, vec![Event::Attached { device: b, mode: UsbMode::Install }]);
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Install, .. }), "{:?}", flow.state);
+    assert!(flow.after_system.is_none() && flow.install_problem.is_none());
+}
+
+/// Review 3: a storage that is read after all is no longer unreadable,
+/// and one said unreadable in a state that asks nothing greys nothing.
+#[test]
+fn an_unreadable_storage_that_is_read_after_all_has_its_rows_back() {
+    let id = ipad().id;
+    let read = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 64_000_000_000, stays: vec![] };
+    let mut flow = found(ipad(), UsbMode::Install);
+    flow.state = State::CreateAccount { device: ipad(), account: account(), env: None, erase_approved: false, slow: false };
+    let (flow, _) = steps(flow, vec![Event::StorageUnreadable { device: id.clone(), why: "Storage did not come up within 30 s".into() }]);
+    assert_eq!(can(&flow), Some([false, false, true, false]));
+    let (flow, _) = steps(flow, vec![Event::EnvRead { device: id.clone(), layout: read }]);
+    assert!(flow.storage_unreadable.is_none());
+    assert_eq!(can(&flow), Some([true, true, true, true]), "{:?}", flow.state);
+    // Said late, while the install runs: nothing is greyed by it.
+    let mut late = found(ipad(), UsbMode::Install);
+    late.state = State::Installing { device: ipad(), percent: 40, link: Link::Up, streamed: false, step: None };
+    let (flow, _) = steps(late, vec![Event::StorageUnreadable { device: id, why: "Reading the disk failed".into() }]);
+    assert!(flow.storage_unreadable.is_none());
+}
+
+/// Review 4: a reading says what it is of. Once the disk file is the
+/// install's, a reading of the device's own storage is nobody's: from
+/// every state that offers the disk file, nothing is shown, prepared,
+/// approved or written on the internal layout. (StorageUnreadable,
+/// UseDiskFile, EnvRead(internal), Approve, Continue ended with an
+/// approval on it; only the worker's queue order stopped that.)
+#[test]
+fn after_the_disk_file_no_approval_ever_names_the_internal_storage() {
+    let internal = |device: &Device| {
+        let outside = vec![Partition { name: "BOOT".into(), filesystem: "FAT32".into(), gb: 1 }, Partition { name: "omarchy-a".into(), filesystem: "ext4".into(), gb: 63 }];
+        let own = if takes_own_system(device) { 0 } else { 64 };
+        Layout { total_gb: 128, ipados_gb: own, ipados_used_gb: own / 2, ipados_floor_gb: 0, exact: None, snapshot: None, outside, goes: None, outside_bytes: 64_000_000_000, stays: vec![] }
+    };
+    let on = |device: Device, state: fn(Device, Layout) -> State| {
+        let mut flow = found(device.clone(), UsbMode::Install);
+        flow.state = state(device.clone(), internal(&device));
+        flow
+    };
+    let unreadable = |device: Device| {
+        let mut flow = on(device.clone(), |device, _| State::CreateAccount { device, account: account(), env: None, erase_approved: false, slow: false });
+        flow.storage_unreadable = Some(device.id);
+        flow
+    };
+    let described = Device { id: DeviceId(String::new()), ..stick() };
+    let steps_shown = steps(Flow { options: terminal(), release: Some(release()), download_boards: vec![described], ..Flow::new() }, vec![Event::DownloadSteps("tank".into())]).0;
+    let offering: Vec<(&str, Flow, Device)> = vec![
+        ("found in iPadOS", found(ipad(), UsbMode::Normal), ipad()),
+        ("found in pwned DFU mode", found(ipad(), UsbMode::PwnedDfu), ipad()),
+        ("found running Linux", found(ipad(), UsbMode::Installed), ipad()),
+        ("found in m1n1", found(ipad(), UsbMode::M1n1), ipad()),
+        ("32-bit in pwned DFU mode", found(phone32(), UsbMode::PwnedDfu), phone32()),
+        ("the stick found", found(stick(), UsbMode::PwnedDfu), stick()),
+        ("the stick's steps", steps_shown, stick()),
+        ("the stick's install system", on(stick(), |device, layout| State::CreateAccount { device, account: account(), env: Some(layout), erase_approved: false, slow: false }), stick()),
+        ("storage unreadable", unreadable(phone32()), phone32()),
+        ("storage read", on(ipad(), |device, layout| State::CreateAccount { device, account: account(), env: Some(layout), erase_approved: false, slow: false }), ipad()),
+        ("storage read, erase approved", on(ipad(), |device, layout| State::CreateAccount { device, account: account(), env: Some(layout), erase_approved: true, slow: false }), ipad()),
+        ("no room", on(ipad(), |device, layout| State::NotPrepared { device, env: Some(layout) }), ipad()),
+    ];
+    for (name, flow, device) in offering {
+        let layout = internal(&device);
+        assert!(can(&flow).is_some_and(|rows| rows[2]), "{name}: the disk file is offered");
+        let (mut flow, mut effects) = steps(flow, vec![Event::UseDiskFile]);
+        assert!(flow.disk_install, "{name}");
+        // Wherever the device is by then, its install system reads its own
+        // storage, late or wrongly, and everything is pressed.
+        let pressed = vec![
+            Event::Attached { device: device.clone(), mode: UsbMode::Install },
+            Event::EnvRead { device: device.id.clone(), layout: layout.clone() },
+            Event::EnvReadWhole { device: device.id.clone(), layout: layout.clone() },
+            Event::EditAccount(account()),
+            Event::Approve(true),
+            Event::Continue,
+            Event::Approve(true),
+            Event::Continue,
+        ];
+        for event in pressed {
+            let (next, more) = step(App::Installer, flow, event);
+            flow = next;
+            effects.extend(more);
+            let names_it = flow.approval.as_deref().is_some_and(|a| a.place.as_ref() == Some(&layout) || a.whole.is_some());
+            assert!(!names_it, "{name}: {:?}", flow.approval);
+            assert!(flow.erase_for.is_none() && !flow.whole_ipad && flow.agreed.is_none(), "{name}");
+            assert!(!matches!(&flow.state, State::CreateAccount { env: Some(shown), .. } | State::ConfirmErase { layout: shown, .. } | State::NotPrepared { env: Some(shown), .. } if *shown == layout), "{name}: {:?}", flow.state);
+        }
+        assert!(!effects.iter().any(|e| matches!(e, Effect::PrepareInstall | Effect::StartInstall(_))), "{name}: {effects:?}");
+        assert!(!matches!(flow.state, State::Installing { .. }), "{name}: {:?}", flow.state);
+        // The file's own reading is the one that is taken.
+        let file = Layout { total_gb: 32, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
+        if matches!(flow.state, State::CreateAccount { .. }) {
+            let (flow, _) = steps(flow, vec![Event::DiskRead { device: device.id.clone(), layout: file.clone() }]);
+            assert!(matches!(&flow.state, State::CreateAccount { env: Some(shown), .. } if *shown == file), "{name}: {:?}", flow.state);
+        }
+    }
+    // And the other way: a disk file's reading is nothing to an install
+    // onto the device.
+    let mut device_install = found(ipad(), UsbMode::Install);
+    device_install.state = State::CreateAccount { device: ipad(), account: account(), env: None, erase_approved: false, slow: false };
+    let (flow, _) = steps(device_install, vec![Event::DiskRead { device: ipad().id, layout: internal(&ipad()) }]);
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }), "{:?}", flow.state);
 }

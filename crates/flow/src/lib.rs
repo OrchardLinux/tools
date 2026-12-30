@@ -1282,6 +1282,11 @@ pub enum Event {
     /// ([`Effect::UseDiskFile`]), and the storage as it is is asked no more.
     /// Taken only where [`Flow::storage_choices`] offers it.
     UseDiskFile,
+    /// The Storage question's "Erase" on a device whose own system the
+    /// install takes anyway ([`takes_own_system`]): the answer to the
+    /// question, and no approval. What is erased is asked with its word
+    /// once the install system has read the storage, as ever.
+    TakeDevice,
     /// The install system of this device can't read its internal storage,
     /// with what it said: nothing was written. For a program that settles
     /// the storage itself ([`Options::settles_storage`]) the Storage
@@ -1426,6 +1431,14 @@ pub enum Event {
     /// about. What the install's worker sends: more than one install
     /// system can be on USB.
     EnvRead { device: DeviceId, layout: Layout },
+    /// The install system of this device read the disk file this computer
+    /// serves it, not the device's own storage. Each reading is taken only
+    /// by the run it fits: this one by an install into a disk file
+    /// ([`Flow::disk_install`]), [`Event::EnvRead`] (the device's own
+    /// storage) by every other. A reading of the internal storage that
+    /// comes after the disk file was chosen is nobody's: nothing is shown,
+    /// agreed or approved on it.
+    DiskRead { device: DeviceId, layout: Layout },
     /// The same, read as all room under an approval of the whole disk
     /// ([`agreed::Approval::whole`]): taken only while the flow holds that
     /// approval for this device. One that comes late, after the approval
@@ -1775,6 +1788,10 @@ pub struct Flow {
     /// ([`Event::StorageUnreadable`]): the Storage question greys every row
     /// that needs it, for as long as the run knows this device.
     pub storage_unreadable: Option<DeviceId>,
+    /// The board of a device the install takes whole for which the Storage
+    /// question was answered with that ([`Event::TakeDevice`]): not asked
+    /// again in this run.
+    pub storage_taken: Option<String>,
     /// The install system of this device is on USB and not opened yet: an
     /// install into a disk file needs the system's release for it (the
     /// disk program comes from its install tools). Opened once that is
@@ -1949,6 +1966,14 @@ pub struct Flow {
     /// chosen (the one app, started or reopened while it ran): given again
     /// once one is, since nothing of a system is fetched until then.
     pub after_system: Option<Event>,
+    /// The device `after_system` was said of: given again only to that
+    /// device, and dropped when it leaves USB or another is the flow's.
+    pub after_system_for: Option<DeviceId>,
+    /// The device whose install system this run started for a disk file
+    /// (its start went out while [`Flow::disk_install`] held): one found
+    /// running has none of this. An install system started for the file
+    /// that still takes none is a failure, not another round.
+    pub disk_started: Option<DeviceId>,
     /// The boards that USB shows only in their boot ROM's download mode,
     /// as the data describes them (set by the runtime from the catalog):
     /// Connect offers their steps into it (1.2's link, 5.23).
@@ -2780,6 +2805,29 @@ impl Flow {
                 ]
             }
             State::CreateAccount { device, .. } | State::NotPrepared { device, .. } if unreadable(device) => [(false, None), (false, None), (disk, None), (false, None)],
+            // A device the install takes whole, before it was answered
+            // for: on its steps into download mode (the disk file has to
+            // be known before its install system starts), or where it was
+            // found in download mode and started at once.
+            State::DownloadSteps { device } | State::CreateAccount { device, .. } if takes_own_system(device) => {
+                if self.storage_taken.as_deref() == Some(device.board.as_str()) {
+                    return None;
+                }
+                [(false, Some(Unavailable::Device)), (true, None), (disk, None), (false, Some(Unavailable::Device))]
+            }
+            // The install system read the storage: room can still be made
+            // or the own system erased from here, a disk file taken, or
+            // the system installed where it has its room.
+            State::CreateAccount { device, env: Some(_), .. } | State::NotPrepared { device, env: Some(_) } if !takes_own_system(device) => {
+                let installs = matches!(self.state, State::CreateAccount { .. });
+                let no_helper = if device.routes.access.is_empty() { Unavailable::Device } else { Unavailable::Version };
+                [
+                    (rules::helper(options, device).is_some(), Some(no_helper)),
+                    (self.whole_ipad_from_here(), (!rules::whole_ipad(device)).then_some(Unavailable::Device)),
+                    (disk, None),
+                    (installs, None),
+                ]
+            }
             _ => return None,
         };
         let first = rows.iter().position(|(available, _)| *available)?;
@@ -2808,6 +2856,10 @@ impl Flow {
         if self.whole_ipad && !self.install_untouched {
             return for_device("Something went wrong while writing it. iPadOS and your data may be erased already.").to_owned();
         }
+        // A disk file's install that stopped before anything was written.
+        if let Some(device) = self.state.device().filter(|_| self.install_untouched && self.disk_install) {
+            return format!("Nothing on the {} was changed.", model_word(device.model));
+        }
         // Its storage couldn't be read: nothing was being written.
         if let Some(device) = self.state.device().filter(|device| self.install_untouched && self.storage_unreadable.as_ref() == Some(&device.id)) {
             return format!("Nothing was written to the {}.", model_word(device.model));
@@ -2821,7 +2873,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, storage_unreadable: None, open_held: None, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, linux_restart_sent: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, storage_unreadable: None, storage_taken: None, open_held: None, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, linux_restart_sent: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, after_system_for: None, disk_started: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -3457,6 +3509,13 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     if flow.at.is_some() || !flow.start_under_way() {
         flow.away_long = false;
     }
+    // An install system started while the install is a disk file's is
+    // started for the file.
+    if flow.disk_install {
+        if let Some(Effect::BootInstallEnv(id)) = effects.iter().find(|e| matches!(e, Effect::BootInstallEnv(_))) {
+            flow.disk_started = Some(id.clone());
+        }
+    }
     hold_open(&mut flow, install_system, &mut effects);
     (flow, effects)
 }
@@ -3648,7 +3707,7 @@ fn system_before_account(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effe
     let own = |id: &DeviceId| flow.state.device().is_some_and(|device| device.id == *id);
     let waits = match &event {
         Event::EnvReady { .. } | Event::AccountNeeded | Event::Reconnected { stream_incomplete: true } => true,
-        Event::EnvRead { device, .. } => own(device),
+        Event::EnvRead { device, .. } | Event::DiskRead { device, .. } => own(device),
         _ => false,
     };
     // A failure, or a storage it can't use: never lost while the list is
@@ -3658,14 +3717,19 @@ fn system_before_account(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effe
         Event::StorageUnreadable { device, .. } | Event::NoDiskInterface(device) => own(device),
         _ => false,
     };
+    // What was kept is its device's: gone with it.
+    if matches!(&event, Event::Detached { id } if flow.after_system_for.as_ref() == Some(id)) {
+        (flow.after_system, flow.after_system_for) = (None, None);
+    }
+    let whose = flow.state.device().map(|device| device.id.clone());
     if fails && matches!(flow.state, State::ChooseSystem { mode: UsbMode::Install, .. }) {
-        flow.after_system = Some(event);
+        (flow.after_system, flow.after_system_for) = (Some(event), whose);
         return Ok((flow, Vec::new()));
     }
     // The terminal's list is up already (it opens as the device is found):
     // what the install system says meanwhile is kept the same way.
     if waits && flow.system_open() && matches!(flow.state, State::ChooseSystem { mode: UsbMode::Install, .. }) {
-        flow.after_system = Some(event);
+        (flow.after_system, flow.after_system_for) = (Some(event), whose);
         return Ok((flow, Vec::new()));
     }
     let found = match &flow.state {
@@ -3673,7 +3737,7 @@ fn system_before_account(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effe
         _ => None,
     };
     let (true, true, None, Some(device)) = (flow.one_app, waits, &flow.system, found) else { return Err((flow, event)) };
-    flow.after_system = Some(event);
+    (flow.after_system, flow.after_system_for) = (Some(event), Some(device.id.clone()));
     if flow.only_system.is_some() {
         return Ok((flow, Vec::new()));
     }
@@ -3686,12 +3750,18 @@ fn system_before_account(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effe
 /// A system is chosen and the install system is found again: what it said
 /// before goes on from there. Off USB, it is forgotten.
 fn after_system(app: App, mut flow: Flow, mut effects: Vec<Effect>) -> (Flow, Vec<Effect>) {
-    if matches!(flow.state, State::Connect) {
-        flow.after_system = None;
+    // Said of one device: nothing of it is another's.
+    let another = match (flow.state.device(), &flow.after_system_for) {
+        (Some(device), Some(whose)) => device.id != *whose,
+        _ => false,
+    };
+    if matches!(flow.state, State::Connect) || another {
+        (flow.after_system, flow.after_system_for) = (None, None);
     }
     if flow.system.is_none() || flow.system_open() || !matches!(flow.state, State::Found { mode: UsbMode::Install, restart: false, .. }) {
         return (flow, effects);
     }
+    flow.after_system_for = None;
     let Some(event) = flow.after_system.take() else { return (flow, effects) };
     let (flow, more) = step_inner(app, flow, event);
     effects.extend(more);
@@ -3752,6 +3822,10 @@ fn step_inner(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
 }
 
+/// Why an install into a disk file failed where the install system this
+/// run started for the file takes none.
+pub const NO_DISK_INTERFACE: &str = "the install system started for the disk file has no disk interface";
+
 /// The Storage question's own events, and what the install's worker says
 /// of a storage it can't use. Err: not one of them (or one that ends as
 /// another event), handed back.
@@ -3798,6 +3872,22 @@ fn storage_events(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
             }
             Ok((flow, out))
         }
+        // The answer for a device the install takes whole: noted, and from
+        // Found the round for the install, as the disk file's.
+        Event::TakeDevice => {
+            let erase = flow.storage_choices(app).is_some_and(|rows| rows.iter().any(|row| row.value == rules::Storage::Erase && row.available));
+            let Some(device) = flow.state.device().filter(|device| erase && takes_own_system(device)).cloned() else { return Ok((flow, Vec::new())) };
+            flow.storage_taken = Some(device.board.clone());
+            let State::Found { mode, .. } = flow.state else { return Ok((flow, Vec::new())) };
+            let next = match rules::found(chosen, &flow.options, &device, mode, false).can_skip {
+                true => {
+                    flow.state = State::Found { device, mode, confirm_skip: true, restart: false };
+                    Event::ConfirmSkip
+                }
+                false => Event::Continue,
+            };
+            Ok(step(chosen, flow, next))
+        }
         Event::StorageUnreadable { device: id, why } => {
             let Some(device) = flow.state.device().filter(|known| known.id == id).cloned() else { return Ok((flow, Vec::new())) };
             let before = flow.state.clone();
@@ -3807,6 +3897,7 @@ fn storage_events(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
                 State::NotPrepared { .. } => Some(State::NotPrepared { device, env: None }),
                 _ => None,
             };
+            let on_install_system = asked.is_some() && !flow.disk_install;
             // Nothing of it is erased or written on: what was agreed for
             // it is void.
             (flow.agreed, flow.approval, flow.erase_for, flow.whole_ipad) = (None, None, None, false);
@@ -3820,7 +3911,9 @@ fn storage_events(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
                 }
                 flow.state = before;
             }
-            flow.storage_unreadable = Some(id);
+            // (Said late, in a state that asks nothing of the storage,
+            // it greys nothing: only where its install fails here.)
+            flow.storage_unreadable = on_install_system.then_some(id);
             Err((flow, Event::InstallRefusedUntouched(why)))
         }
         // No disk file on the install system as it runs: the round for
@@ -3831,6 +3924,12 @@ fn storage_events(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
                 State::Found { device, mode: UsbMode::Install, .. } | State::CreateAccount { device, .. } | State::NotPrepared { device, .. } if device.id == id && flow.disk_install => device.clone(),
                 _ => return Ok((flow, Vec::new())),
             };
+            // The one this run started for the file: another start would
+            // bring the same again. It failed, with nothing written.
+            if flow.disk_started.as_ref() == Some(&id) {
+                flow.state = State::CreateAccount { device, account: Account::default(), env: None, erase_approved: false, slow: false };
+                return Err((flow, Event::InstallRefusedUntouched(NO_DISK_INTERFACE.to_owned())));
+            }
             let ctx = flow.ctx();
             let (state, effects) = to_dfu(&ctx, device, Again::Install, ctx.at);
             flow.state = state;
@@ -4868,14 +4967,25 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
         // that approval is held for this device. (One read before it was
         // withdrawn and arriving after is dropped: the worker reads again.)
         Event::EnvReadWhole { device, layout } => {
-            let held = flow.whole_ipad && flow.approval.as_deref().is_some_and(|a| a.device == device && a.whole.is_some());
+            let held = !flow.disk_install && flow.whole_ipad && flow.approval.as_deref().is_some_and(|a| a.device == device && a.whole.is_some());
             match flow.state.device() {
                 Some(known) if known.id == device && held => agreed_storage(app, flow, Event::EnvReady { layout }),
                 _ => Ok((flow, Vec::new())),
             }
         }
+        // (Of the device's own storage: not for an install into a disk
+        // file. Read after all, it is no longer unreadable.)
         Event::EnvRead { device, layout } => match flow.state.device() {
-            Some(known) if known.id == device => agreed_storage(app, flow, Event::EnvReady { layout }),
+            Some(known) if known.id == device && !flow.disk_install => {
+                if flow.storage_unreadable.as_ref() == Some(&device) {
+                    flow.storage_unreadable = None;
+                }
+                agreed_storage(app, flow, Event::EnvReady { layout })
+            }
+            _ => Ok((flow, Vec::new())),
+        },
+        Event::DiskRead { device, layout } => match flow.state.device() {
+            Some(known) if known.id == device && flow.disk_install => agreed_storage(app, flow, Event::EnvReady { layout }),
             _ => Ok((flow, Vec::new())),
         },
         // A run that only makes room never installs: an install system
