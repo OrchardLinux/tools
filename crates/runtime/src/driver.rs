@@ -1202,6 +1202,8 @@ impl<O: Observer> Driver<O> {
         // Since when the flow's device is off USB during its start
         // (Flow::away_timer).
         let mut away: Option<Instant> = None;
+        // Which of the flow's waits for Allow runs, and since when.
+        let mut held_for: Option<(&'static str, Instant)> = None;
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
@@ -1215,6 +1217,12 @@ impl<O: Observer> Driver<O> {
                 }
             }
             // How long the device has been off USB during its start.
+            // How long macOS has held a device back (Flow::held_timer).
+            if named_timer_due(&mut held_for, flow.held_timer(), Instant::now()) {
+                flow = self.feed(flow, Event::HeldLong);
+                // The wait that follows runs from the same moment.
+                named_timer_due(&mut held_for, flow.held_timer(), Instant::now());
+            }
             match flow.away_timer() {
                 Some(after) if away.get_or_insert_with(Instant::now).elapsed() >= after => {
                     away = None;
@@ -1786,6 +1794,58 @@ mod settled_tests {
         assert_eq!(second, ports(&["0x1"]));
         let gone = still_settled(Some(second), ports(&[]));
         assert!(still_settled(Some(gone), ports(&["0x1"])).is_empty());
+    }
+}
+
+/// A timer the flow names (`Flow::held_timer`): started when its name
+/// first shows or changes, due once when its time is over, and dropped
+/// when the flow names none. True when it is due now.
+fn named_timer_due(running: &mut Option<(&'static str, Instant)>, timer: Option<(&'static str, Duration)>, now: Instant) -> bool {
+    let Some((name, after)) = timer else {
+        *running = None;
+        return false;
+    };
+    match *running {
+        Some((known, since)) if known == name => {
+            let due = now.duration_since(since) >= after;
+            if due {
+                *running = None;
+            }
+            due
+        }
+        _ => {
+            *running = Some((name, now));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+
+    /// The flow's waits for Allow, on the driver's clock: 15 s, then the
+    /// rest of the 120 s, each said once; nothing once nothing is held back.
+    #[test]
+    fn the_held_back_timers_are_due_once_each_and_start_anew() {
+        let mut flow = Flow::new();
+        let mut running = None;
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut said = Vec::new();
+        flow = orchard_flow::step(App::Installer, flow, Event::HeldBack(true)).0;
+        for second in 0..200 {
+            // Allow is clicked at 150 s, and macOS asks again at 160 s.
+            if second == 150 || second == 160 {
+                flow = orchard_flow::step(App::Installer, flow, Event::HeldBack(second == 160)).0;
+            }
+            if named_timer_due(&mut running, flow.held_timer(), at(second)) {
+                flow = orchard_flow::step(App::Installer, flow, Event::HeldLong).0;
+                named_timer_due(&mut running, flow.held_timer(), at(second));
+                said.push((second, flow.held_long, flow.held_over));
+            }
+        }
+        assert_eq!(said, [(15, true, false), (120, true, true), (175, true, false)]);
     }
 }
 

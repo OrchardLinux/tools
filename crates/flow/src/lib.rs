@@ -2744,7 +2744,11 @@ impl Flow {
     /// over. The flow keeps no clock; the runtime starts this one whenever
     /// its name changes, and drops it when it is None.
     pub fn held_timer(&self) -> Option<(&'static str, std::time::Duration)> {
-        None
+        match (self.held_back, self.held_long, self.held_over) {
+            (false, ..) | (true, true, true) => None,
+            (true, false, _) => Some(("held-replug", HELD_REPLUG)),
+            (true, true, false) => Some(("held-allow", HELD_ALLOW.saturating_sub(HELD_REPLUG))),
+        }
     }
 
     /// `orchard dfu enter` got the device into DFU mode and macOS holds it
@@ -2753,7 +2757,7 @@ impl Flow {
     /// all the same. A program that ends in DFU mode asks this before it
     /// does, and names who else has the device open (`Flow::used_by`).
     pub fn waits_for_allow(&self) -> bool {
-        false
+        self.options.stop_in_dfu && self.held_back && !self.held_over && matches!(self.state, State::Found { mode: UsbMode::Dfu, restart: false, .. })
     }
 
     /// "Try again" (Continue) on the screen of a start that didn't work
@@ -3876,6 +3880,9 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::HeldBack(held) => {
             flow.held_back = held;
+            if !held {
+                (flow.held_long, flow.held_over) = (false, false);
+            }
             return (flow, out);
         }
         Event::AwayLong => {
@@ -4854,7 +4861,8 @@ impl SplitBefore {
 }
 
 /// The waits that end by the runtime's clock, and not with a failure: a
-/// running Linux that took the restart and stays up.
+/// running Linux that took the restart and stays up, and a device macOS
+/// holds back.
 fn waits_that_end(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (Flow, Event)> {
     match event {
         // The restart went out and Linux is still on USB: it didn't take
@@ -4865,6 +4873,16 @@ fn waits_that_end(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (
                 (*awaits_start, *by_hand, *started) = (false, true, false);
             }
             flow.linux_stayed = true;
+            Ok((flow, Vec::new()))
+        }
+        // Held back for as long as the timer said: the replug first,
+        // then the end of the wait for Allow.
+        Event::HeldLong => {
+            match (flow.held_back, flow.held_long) {
+                (false, _) => {}
+                (true, false) => flow.held_long = true,
+                (true, true) => flow.held_over = true,
+            }
             Ok((flow, Vec::new()))
         }
         event => Err((flow, event)),

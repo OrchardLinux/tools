@@ -243,3 +243,63 @@ fn the_wait_for_a_linux_restart_is_only_for_a_restart_that_is_out() {
     let (still, _) = step(app, gone.clone(), Event::Timeout);
     assert!(still.state == gone.state && !still.linux_stayed);
 }
+
+/// 9. Held back by macOS: after [`HELD_REPLUG`] the flow says that the
+/// plug put in again brings the question back, in whatever state; it is
+/// over when nothing is held back any more.
+#[test]
+fn a_device_held_back_for_long_is_asked_to_be_plugged_in_again() {
+    let app = App::Installer;
+    let round = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: true };
+    let flow = at(round, None);
+    assert!(flow.held_timer().is_none());
+    // The clock's word alone, with nothing held back, says nothing.
+    let (flow, _) = step(app, flow, Event::HeldLong);
+    assert!(!flow.held_long && !flow.held_over);
+    let (flow, _) = step(app, flow, Event::HeldBack(true));
+    assert_eq!(flow.held_timer(), Some(("held-replug", HELD_REPLUG)));
+    assert!(!flow.held_long);
+    let (flow, effects) = step(app, flow, Event::HeldLong);
+    assert!(flow.held_long && !flow.held_over && effects.is_empty());
+    // Other events leave it said.
+    let (flow, _) = run(app, flow, vec![Event::Timeout, Event::AwayLong, Event::HeldBack(true)]);
+    assert!(flow.held_long);
+    assert_eq!(flow.held_timer(), Some(("held-allow", std::time::Duration::from_secs(105))));
+    let (over, _) = step(app, flow.clone(), Event::HeldLong);
+    assert!(over.held_long && over.held_over && over.held_timer().is_none());
+    // Allow was clicked (or it was unplugged): all over, and anew next time.
+    for flow in [flow, over] {
+        let (flow, _) = step(app, flow, Event::HeldBack(false));
+        assert!(!flow.held_long && !flow.held_over && flow.held_timer().is_none());
+        let (flow, _) = step(app, flow, Event::HeldBack(true));
+        assert_eq!(flow.held_timer(), Some(("held-replug", HELD_REPLUG)));
+    }
+}
+
+/// 9. `orchard dfu enter`: in DFU mode and held back, the run isn't over
+/// before Allow, for [`HELD_ALLOW`] at most. No other run waits there.
+#[test]
+fn dfu_enter_waits_for_allow_in_dfu_mode_and_not_for_good() {
+    let app = App::Launcher;
+    let enter = Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, ..Options::default() };
+    let (flow, _) = run(app, Flow { options: enter.clone(), ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Dfu)]);
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Dfu, .. }), "{:?}", flow.state);
+    assert!(!flow.waits_for_allow(), "nothing is held back");
+    let (flow, _) = step(app, flow, Event::HeldBack(true));
+    assert!(flow.waits_for_allow());
+    let (flow, _) = step(app, flow, Event::HeldLong);
+    assert!(flow.waits_for_allow() && flow.held_long, "the replug is said, and the wait goes on");
+    let (given_up, _) = step(app, flow.clone(), Event::HeldLong);
+    assert!(!given_up.waits_for_allow(), "120 s: it ends all the same");
+    let (allowed, _) = step(app, flow.clone(), Event::HeldBack(false));
+    assert!(!allowed.waits_for_allow() && matches!(allowed.state, State::Found { mode: UsbMode::Dfu, .. }));
+    // Who else has it open is the flow's to tell, as before.
+    let (used, _) = step(app, allowed, Event::UsedBy(Some((77, "Brave Browser".into()))));
+    assert_eq!(used.used_by.as_ref().map(|(_, name)| name.as_str()), Some("Brave Browser"));
+    // Not in DFU mode yet: the round's own screens say Allow.
+    let (flow, _) = run(app, Flow { options: enter, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Recovery), Event::HeldBack(true)]);
+    assert!(!flow.waits_for_allow());
+    // A launch in DFU mode goes on by itself.
+    let (flow, _) = run(app, Flow { options: Options { wait_for_start: true, ..Options::default() }, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Dfu), Event::HeldBack(true)]);
+    assert!(!flow.waits_for_allow());
+}
