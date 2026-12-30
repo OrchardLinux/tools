@@ -1147,10 +1147,7 @@ fn pretend_dfu(ui: &Ui, unit: &Unit, case: DemoInstall, way: Way) -> Result<()> 
     match way {
         Way::Asked => dfu_steps::pretend_way(ui, &unit.global, device, if case == DemoInstall::Existing { DemoDfu::Linux } else { DemoDfu::Ios })?,
         Way::Buttons => dfu_steps::pretend_buttons(ui, &unit.global, device)?,
-        Way::Restarting => {
-            std::env::set_var("ORCHARD_DEMO_RECOVERY", "1");
-            dfu_steps::pretend_restarted(ui, &unit.global)?;
-        }
+        Way::Restarting => dfu_steps::pretend_restarted(ui, &unit.global)?,
     }
     // The install finds it there.
     std::env::set_var("ORCHARD_DEMO_MODE", "dfu");

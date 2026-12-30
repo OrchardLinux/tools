@@ -185,7 +185,9 @@ fn go_there(ui: &Ui, global: &Global) -> Result<()> {
         ui.now(RESTARTING);
         return guided(ui, global, false, false);
     }
-    guided(ui, global, running, false)
+    // Not there yet (it restarts after a resize, or gets plugged in): asked
+    // when it is.
+    guided(ui, global, true, false)
 }
 
 /// A running system that can be restarted into recovery mode.
@@ -406,9 +408,11 @@ pub fn pretend_way(ui: &Ui, global: &Global, device: &Device, case: DemoDfu) -> 
     Ok(())
 }
 
-/// The scripted device after a resize: it restarts, and comes by itself.
+/// The scripted device after a resize: it restarts into its system.
 pub fn pretend_restarted(ui: &Ui, global: &Global) -> Result<()> {
-    guided(ui, global, false, true)
+    ui.now(for_device("Waiting for your iPad"));
+    std::thread::sleep(Duration::from_secs(3));
+    guided(ui, global, true, true)
 }
 
 /// The scripted buttons alone, as from the install system.
@@ -529,7 +533,9 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()>
 }
 
 /// Through recovery mode: the flow restarts the device, twice, and says
-/// which row is lit. `demo`: with the scripted stand-in for a device.
+/// which row is lit. `ask`: the way wasn't chosen yet, so a device that runs
+/// its system is restarted only after the question. `demo`: with the scripted
+/// stand-in for a device.
 fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, ..Default::default() };
     let (handle, flows) = install::start(App::Launcher, global, None, None, None, false, None, None, None, None, demo, options).map_err(|e| Error::new(Code::Io, format!("couldn't look for the device: {e}")))?;
@@ -629,7 +635,8 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                     term::forget_typed();
                 }
                 buttons = next.way() != Way::Cable;
-                started = false;
+                // In recovery mode already: there is no way left to choose.
+                (started, ask) = (false, false);
                 go = ui.yes();
                 *now = Some((next, Instant::now()));
             }
