@@ -569,7 +569,25 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
     }
 }
 
-/// One choice in a row of the Options.
+/// A row of the Storage question: the same four, in this order, on every
+/// device and in every mode ([`crate::Flow::storage_choices`]). One that
+/// can't be taken there is greyed where it stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// The device's own system gives up space.
+    Split,
+    /// The device's own system goes for the new one.
+    Erase,
+    /// A disk file on this computer: nothing on the device is written.
+    DiskFile,
+    /// The storage as it is: into the space split off before.
+    Skip,
+}
+
+/// The Storage question's rows, in their order.
+pub const STORAGE: [Storage; 4] = [Storage::Split, Storage::Erase, Storage::DiskFile, Storage::Skip];
+
+/// One choice in a row of the Options, or of the Storage question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Choice<T> {
     pub value: T,
