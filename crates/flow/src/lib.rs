@@ -2793,8 +2793,11 @@ impl Flow {
     /// still on USB: it leaves within [`LINUX_RESTART`], or it didn't take
     /// the restart (`Flow::linux_stayed`). Not while it asks for its
     /// user's password (from when that is sent again), or has refused.
+    /// For a program that waits for Start (the command line): the
+    /// window's round has no such timer, and stays as it was.
     fn linux_restarting(&self) -> bool {
-        self.linux_password.as_ref().is_none_or(|asked| asked.busy)
+        self.options.wait_for_start
+            && self.linux_password.as_ref().is_none_or(|asked| asked.busy)
             && self.linux_refusal.is_none()
             && self.at.as_ref().is_some_and(|(_, mode)| *mode == UsbMode::Installed)
             && matches!(self.state, State::DfuAgain { seen: Some(UsbMode::Installed), recovery: None, by_hand: false, started: true, .. })
@@ -2844,12 +2847,15 @@ impl Flow {
 
     /// "Try again" (Continue) on the screen of a start that didn't work
     /// starts again right where the device is: it is still in DFU mode, or
-    /// in pwned DFU mode where the round installs or starts a system.
+    /// in pwned DFU mode where the round installs or starts a system (the
+    /// latter for a program that waits for Start, [`Options::wait_for_start`]).
     /// Elsewhere the round goes through recovery mode or the buttons first.
     pub fn tries_again(&self, program: App) -> bool {
         match &self.state {
             State::DfuAgain { seen: Some(UsbMode::Dfu), recovery: None, .. } => true,
-            State::DfuAgain { seen: Some(UsbMode::PwnedDfu), recovery: None, why, .. } => self.app_for(program) == App::Launcher || why.installs(),
+            State::DfuAgain { seen: Some(UsbMode::PwnedDfu), recovery: None, why, .. } => {
+                self.options.wait_for_start && (self.app_for(program) == App::Launcher || why.installs())
+            }
             _ => false,
         }
     }
@@ -5940,8 +5946,12 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::DfuAgain { device, why, seen: Some(UsbMode::Dfu), recovery: None, .. }, E::Continue) => reached_dfu(app, ctx, device, why),
         // Left in pwned DFU mode by a start that got in and failed later:
         // Start goes on from there, where the round installs or starts a
-        // system (never the helper, as when it is seen there).
-        (S::DfuAgain { device, why, seen: Some(UsbMode::PwnedDfu), recovery: None, .. }, E::Continue) if app == App::Launcher || why.installs() => {
+        // system (never the helper, as when it is seen there). For a
+        // program that waits for Start (the command line, whose "Try
+        // again" is this); the window's round is as it was.
+        (S::DfuAgain { device, why, seen: Some(UsbMode::PwnedDfu), recovery: None, .. }, E::Continue)
+            if ctx.options.wait_for_start && (app == App::Launcher || why.installs()) =>
+        {
             reached_dfu(app, ctx, device, why)
         }
         (S::WaitPwned { device: d, why, .. }, E::Attached { device, mode: UsbMode::PwnedDfu }) if d.id == device.id => reached_dfu(app, ctx, carried(&d, device), why),

@@ -968,3 +968,25 @@ fn a_reconnect_that_was_skipped_asks_nothing_of_the_person() {
     let (flow, _) = run(app, started(), vec![silent_at(false), silent_at(true), Event::ReconnectSkipped { port: "0x2".into() }]);
     assert_eq!(flow.silent.as_ref().map(|s| s.what), Some(Silent::Reconnecting));
 }
+
+/// Recheck 4. With the terminal's options off (the window), the two new
+/// arms are not there: Start on a round whose device sits in pwned DFU
+/// mode leaves the round as it was, and a Linux that keeps running has no
+/// timer and no turn into the buttons' run.
+#[test]
+fn the_window_keeps_its_round_in_pwned_dfu_mode_and_its_wait_for_linux() {
+    for app in [App::Installer, App::Launcher] {
+        let mut flow = Flow::new();
+        flow.at = Some((ipad6().id, UsbMode::PwnedDfu));
+        flow.state = State::DfuAgain { device: ipad6(), why: Again::Retry, seen: Some(UsbMode::PwnedDfu), recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+        assert!(!flow.tries_again(app));
+        let (next, effects) = step(app, flow.clone(), Event::Continue);
+        assert!(next.state == flow.state && acts(&effects).is_empty(), "{app:?}: {:?} {effects:?}", next.state);
+        let mut flow = Flow::new();
+        flow.at = Some((ipad6().id, UsbMode::Installed));
+        flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false, started: true };
+        assert_eq!(flow.timer(), None);
+        let (next, effects) = step(app, flow.clone(), Event::Timeout);
+        assert!(next.state == flow.state && !next.linux_stayed && acts(&effects).is_empty());
+    }
+}
