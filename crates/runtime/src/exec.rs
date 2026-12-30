@@ -56,13 +56,16 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
 
 /// How often each thing a fetch is for has changed: the system (with its
 /// channel), the orchard, the tools of the helper and start in effect (the
-/// route), and the board.
+/// route), the board, the start the boot files are for (the chain), and
+/// whether the ramdisk route is the helper.
 #[derive(Default)]
 struct Epochs {
     system: std::sync::atomic::AtomicU64,
     orchard: std::sync::atomic::AtomicU64,
     route: std::sync::atomic::AtomicU64,
     board: std::sync::atomic::AtomicU64,
+    chain: std::sync::atomic::AtomicU64,
+    ramdisk: std::sync::atomic::AtomicU64,
 }
 
 /// The epochs at one moment.
@@ -72,32 +75,95 @@ struct Epoch {
     orchard: u64,
     route: u64,
     board: u64,
+    chain: u64,
+    ramdisk: u64,
 }
 
 impl Epochs {
     fn now(&self) -> Epoch {
         use std::sync::atomic::Ordering::SeqCst;
-        Epoch { system: self.system.load(SeqCst), orchard: self.orchard.load(SeqCst), route: self.route.load(SeqCst), board: self.board.load(SeqCst) }
+        Epoch { system: self.system.load(SeqCst), orchard: self.orchard.load(SeqCst), route: self.route.load(SeqCst), board: self.board.load(SeqCst), chain: self.chain.load(SeqCst), ramdisk: self.ramdisk.load(SeqCst) }
     }
+}
+
+/// What a start sends or reads, as a fetch ahead of it names it. Each is
+/// fetched by the function the start itself calls for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Orchard's Pongo and its plain m1n1 (`orchard_tools`): palera1n's and
+    /// checkra1n's route.
+    Pongo,
+    M1n1,
+    /// m1n1's Mach-O build, which a patched iBoot starts ([`M1N1_MACHO`]).
+    M1n1Macho,
+    /// The monitor stub of a two-stage chip ([`MONITOR_STUB`]).
+    MonitorStub,
+    /// The boot files Apple publishes in the board's firmware, as the
+    /// `iboot` chain reads them (`boot_firmware::Plan::fetch`).
+    Iboot,
+    /// A 32-bit board's device tree from that firmware (`Plan::input`).
+    Img3DeviceTree,
+    /// The ramdisk route's programs (`Executor::ramdisk_programs`).
+    RamdiskPrograms,
+    /// Apple's restore system for the model (`orchard_boards::ramdisk`).
+    RestoreSystem,
+    /// Pongo's kernel patcher (`Executor::pongo_kernel_patcher`).
+    KernelPatcher,
+}
+
+/// The files of Orchard's build the iBSS route starts, as `ibss::start_with`
+/// asks for them.
+pub(crate) const M1N1_MACHO: &str = "m1n1-idevice.macho";
+pub(crate) const MONITOR_STUB: &str = "monitor-stub.macho";
+
+/// What the start by `start` sends a board, beside the install tools and
+/// the logo of the release: for the iBSS route m1n1's Mach-O build (not for
+/// a 32-bit board, whose m1n1 is its release's), the stub where the chip
+/// is two-stage, and Apple's boot files; for palera1n and checkra1n, Pongo
+/// and the plain m1n1. None: for no start in particular (the launcher's,
+/// before a device is known), Pongo and the plain m1n1 as ever.
+pub(crate) fn chain_needs(start: Option<orchard_flow::Start>, img3: bool, two_stage: bool) -> Vec<Need> {
+    match start {
+        Some(orchard_flow::Start::Ibss) if img3 => vec![Need::Iboot, Need::Img3DeviceTree],
+        Some(orchard_flow::Start::Ibss) if two_stage => vec![Need::M1n1Macho, Need::MonitorStub, Need::Iboot],
+        Some(orchard_flow::Start::Ibss) => vec![Need::M1n1Macho, Need::Iboot],
+        Some(orchard_flow::Start::Palera1n | orchard_flow::Start::Checkra1n) | None => vec![Need::Pongo, Need::M1n1],
+    }
+}
+
+/// What the ramdisk route's start (`ramdisk_access::start`) reads: its
+/// programs, Apple's restore system, and by the chip Pongo with its kernel
+/// patcher or the boot files for the patched iBSS.
+pub(crate) fn ramdisk_needs(through_pongo: bool) -> Vec<Need> {
+    let mut needs = vec![Need::RamdiskPrograms, Need::RestoreSystem];
+    match through_pongo {
+        true => needs.extend([Need::KernelPatcher, Need::Pongo]),
+        false => needs.push(Need::Iboot),
+    }
+    needs
 }
 
 /// Whether a fetch of `asset` begun at `started` is for nothing at `now`:
 /// what it is for was replaced since. Its root follows the system and
-/// channel; the board's layer, firmware, Pongo and m1n1 the orchard and the
-/// board; the kernel package all three; the tools the route. The overlay
-/// is built here, for whichever of them.
-/// (Pongo and m1n1 are the same for every route until they are fetched by
-/// it; from then on `Chain` follows the route too.)
+/// channel; the board's layer and firmware the orchard and the board; the
+/// kernel package all three; the tools the route. The start's boot files
+/// follow the orchard, the board and the start they are for; the ramdisk
+/// route's files the orchard, the board and whether it is still the
+/// helper. The overlay is built here, for whichever of them.
 fn stale(asset: Asset, started: Epoch, now: Epoch) -> bool {
     let (system, orchard, route, board) = match asset {
         Asset::RootImage => (true, false, false, false),
         Asset::KernelPackage => (true, true, false, true),
-        Asset::PlatformLayer | Asset::Firmware | Asset::Chain => (false, true, false, true),
+        Asset::PlatformLayer | Asset::Firmware | Asset::Chain | Asset::Ramdisk => (false, true, false, true),
         Asset::Palera1n => (false, false, true, false),
-        Asset::Ramdisk => (false, true, true, true),
         Asset::Overlay => (false, false, false, false),
     };
-    (system && now.system != started.system) || (orchard && now.orchard != started.orchard) || (route && now.route != started.route) || (board && now.board != started.board)
+    let own = match asset {
+        Asset::Chain => now.chain != started.chain,
+        Asset::Ramdisk => now.ramdisk != started.ramdisk,
+        _ => false,
+    };
+    own || (system && now.system != started.system) || (orchard && now.orchard != started.orchard) || (route && now.route != started.route) || (board && now.board != started.board)
 }
 
 /// On a fetch's thread: whether what it fetches is still needed. A
@@ -169,6 +235,16 @@ pub struct Executor {
     verified: Arc<Mutex<HashMap<PathBuf, Checked>>>,
     /// The tools the next fetch of them brings (`want`).
     wanted: Arc<Mutex<Vec<Tool>>>,
+    /// The start the next fetch of the boot files is for (`want_chain`).
+    chain_start: Arc<Mutex<Option<orchard_flow::Start>>>,
+    /// The ramdisk route is the helper in effect (`want_ramdisk`), with the
+    /// folder its files are taken from where one was given.
+    ramdisk: Arc<Mutex<(bool, Option<PathBuf>)>>,
+    /// The device the ramdisk route's files are fetched for.
+    ramdisk_device: Arc<Mutex<Option<Device>>>,
+    /// Held while the ramdisk route's files are fetched ahead: its start
+    /// waits for that fetch rather than download the same files beside it.
+    ramdisk_fetch: Arc<Mutex<()>>,
     /// A Pongo to use instead of the release's (`--pongo`, testing a build).
     pongo: Option<PathBuf>,
     /// The install goes into this disk file instead of the device's storage.
@@ -205,7 +281,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings. Other ones than
@@ -216,6 +292,35 @@ impl Executor {
             self.epochs.route.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *wanted = tools;
         }
+    }
+
+    /// The start the next `Fetch(Asset::Chain)` is for ([`chain_needs`]).
+    /// Another one than before: a fetch for that one still under way
+    /// stops, and says nothing.
+    pub fn want_chain(&self, start: Option<orchard_flow::Start>) {
+        let mut wanted = self.chain_start.lock().expect("chain lock");
+        if *wanted != start {
+            self.epochs.chain.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *wanted = start;
+        }
+    }
+
+    /// Whether the ramdisk route is the helper in effect, and the folder
+    /// its files come from where one was given (`--ramdisk-files`). No
+    /// longer the helper: a fetch of its files still under way stops, and
+    /// says nothing.
+    pub fn want_ramdisk(&self, wanted: bool, files: Option<&Path>) {
+        let mut now = self.ramdisk.lock().expect("ramdisk lock");
+        if now.0 != wanted {
+            self.epochs.ramdisk.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        *now = (wanted, files.map(Path::to_owned));
+    }
+
+    /// Waits for a fetch of the ramdisk route's files that is under way:
+    /// its start then finds them in the cache.
+    pub fn ramdisk_settled(&self) {
+        drop(self.ramdisk_fetch.lock());
     }
 
     /// A device's serial number was seen (iBoot says it in recovery mode).
@@ -247,6 +352,9 @@ impl Executor {
         }
         let Effect::Fetch(asset) = effect else { return };
         let (me, asset, board) = (self.clone(), *asset, device.map(|d| d.board.clone()));
+        if let (Asset::Ramdisk, Some(device)) = (asset, device) {
+            *self.ramdisk_device.lock().expect("ramdisk device lock") = Some(device.clone());
+        }
         use std::sync::atomic::Ordering::SeqCst;
         if let Some(board) = &board {
             self.root_arch.store(if self.is_arm(board) { 2 } else { 1 }, SeqCst);
@@ -382,10 +490,24 @@ impl Executor {
                 })?;
                 self.download(&platform.layer).map(drop)
             }
+            // What the start in effect sends the board ([`chain_needs`]),
+            // each by the function the start calls for it; then what every
+            // route's payload holds of the release.
             Asset::Chain => {
-                let tools = self.orchard_tools()?;
-                self.download(&tools.pongo)?;
-                self.download(&tools.m1n1)?;
+                let start = *self.chain_start.lock().expect("chain lock");
+                let (img3, two_stage) = match (start, board) {
+                    (Some(orchard_flow::Start::Ibss), Some(board)) => {
+                        let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+                        let chip = catalog.board_chip(&catalog.board(board)?)?;
+                        (chip.image_format == "img3", orchard_boards::pack::two_stage(&chip))
+                    }
+                    _ => (false, false),
+                };
+                // Before a board is known nothing says which boot files: Pongo's.
+                let start = start.filter(|_| board.is_some());
+                for need in chain_needs(start, img3, two_stage) {
+                    self.fetch_need(need, board)?;
+                }
                 if self.index().is_empty() {
                     return Ok(());
                 }
@@ -396,6 +518,10 @@ impl Executor {
                 if let Some(board) = board {
                     if let Some(loader) = rel.m1n1_armv7_for(board) {
                         self.download(loader)?;
+                    }
+                    // The payload's logo (chain::payload_behind).
+                    if let Some(logo) = &rel.logo {
+                        self.download(logo)?;
                     }
                 }
                 self.download(rel.install_tools()?).map(drop)
@@ -505,8 +631,18 @@ impl Executor {
                 self.kernel.lock().expect("kernel lock").insert(board.to_owned(), found);
                 Ok(())
             }
-            // Not fetched ahead yet: the ramdisk route's start fetches its files.
-            Asset::Ramdisk => Ok(()),
+            // What the ramdisk route's start reads ([`ramdisk_needs`]), by
+            // the functions it calls itself (`ramdisk_access::start`).
+            Asset::Ramdisk => {
+                let _fetching = self.ramdisk_fetch.lock().expect("ramdisk fetch lock");
+                let board = need_board()?;
+                let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+                let chip = catalog.board_chip(&catalog.board(board)?)?;
+                for need in ramdisk_needs(crate::ramdisk_access::through_pongo(&chip.soc)) {
+                    self.fetch_need(need, Some(board))?;
+                }
+                Ok(())
+            }
             Asset::Overlay => {
                 let companion = self.companion()?;
                 let pin = palera1n_pin(std::env::consts::OS, std::env::consts::ARCH)
@@ -541,6 +677,66 @@ impl Executor {
     /// The palera1n executable, unpacked from its verified package.
     /// A pinned tool's executable (palera1n, checkra1n), downloaded and
     /// unpacked once.
+    /// Fetches one thing a start reads, ahead of it, by the function the
+    /// start itself calls: afterwards it is in the cache, where the start
+    /// finds it. Nothing is built for a device and nothing is sent to one.
+    fn fetch_need(&self, need: Need, board: Option<&str>) -> Result<()> {
+        let need_board = || board.ok_or_else(|| Error::new(Code::NotFound, "no board known yet"));
+        // Apple's files for the patched iBoot. What the data lacks for
+        // them (no firmware named, a chain it can't plan) is the start's
+        // to say, with its own words: only the network's trouble is this
+        // fetch's.
+        let iboot = |also: Option<&str>| -> Result<()> {
+            let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+            let entry = catalog.board(need_board()?)?;
+            let store = orchard_cache::store::Store::open(Some(&self.cache))?;
+            let fetched = orchard_boards::boot_firmware::Plan::new(&catalog, &entry, Some("iboot")).and_then(|plan| {
+                plan.fetch(&entry, &store, None)?;
+                also.map_or(Ok(()), |name| plan.input(&entry, &store, name).map(drop))
+            });
+            match fetched {
+                Err(e) if !matches!(e.code, Code::Network | Code::Io | Code::Timeout) => {
+                    orchard_cache::note!("fetch ahead: the boot files of {}: {e} (left to the start)", entry.name);
+                    Ok(())
+                }
+                other => other,
+            }
+        };
+        match need {
+            Need::Pongo => self.pongo_image().map(drop),
+            Need::M1n1 => self.download(&self.orchard_tools()?.m1n1).map(drop),
+            // One given for the run (--m1n1) is taken in its place.
+            Need::M1n1Macho if self.m1n1.is_some() => Ok(()),
+            Need::M1n1Macho => self.orchard_file(M1N1_MACHO).map(drop),
+            Need::MonitorStub => self.orchard_file(MONITOR_STUB).map(drop),
+            Need::Iboot => iboot(None),
+            Need::Img3DeviceTree => iboot(Some("DeviceTree")),
+            Need::RamdiskPrograms => {
+                let files = self.ramdisk.lock().expect("ramdisk lock").1.clone();
+                self.ramdisk_programs(files.as_deref()).map(drop)
+            }
+            // Which one: the model's newest, as the start looks it up.
+            Need::RestoreSystem => {
+                let device = self.ramdisk_device.lock().expect("ramdisk device lock").clone().ok_or_else(|| Error::new(Code::NotFound, "no device known yet"))?;
+                let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+                let entry = catalog.board(&device.board)?;
+                let restore = crate::ramdisk_access::firmware(&catalog, &device)?;
+                let store = orchard_cache::store::Store::open(Some(&self.cache))?;
+                orchard_cache::note!("fetch ahead: Apple's restore system of iOS {} ({})", restore.version, restore.build);
+                // (No stop inside: a choice made meanwhile only keeps its
+                // result from being reported.)
+                orchard_boards::ramdisk::fetch_url_heard(&store, &entry, &restore.url, &mut fetched).map(drop)
+            }
+            Need::KernelPatcher => {
+                let files = self.ramdisk.lock().expect("ramdisk lock").1.clone();
+                match files.map(|dir| dir.join("kpf.bin")).filter(|path| path.exists()) {
+                    Some(_) => Ok(()),
+                    None => self.pongo_kernel_patcher().map(drop),
+                }
+            }
+        }
+    }
+
     pub fn palera1n(&self, pin: &orchard_flow::assets::Pin, release: &str) -> Result<PathBuf> {
         let receipt = Receipt {
             url: format!("{release}/{}", pin.asset),
@@ -1429,6 +1625,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A fetch ahead asks for what the start asks for, by the start's own
+    /// calls: after it the start finds everything in the cache. The lists
+    /// per route, and each against the line of the start that reads it.
+    #[test]
+    fn a_start_after_the_asset_downloads_nothing() {
+        use orchard_flow::Start;
+        // The iBSS route: m1n1's Mach-O build, the stub of a two-stage
+        // chip, Apple's boot files. No Pongo, no plain m1n1.
+        assert_eq!(chain_needs(Some(Start::Ibss), false, false), [Need::M1n1Macho, Need::Iboot]);
+        assert_eq!(chain_needs(Some(Start::Ibss), false, true), [Need::M1n1Macho, Need::MonitorStub, Need::Iboot]);
+        // A 32-bit board: its m1n1 is its release's; Apple's files and the device tree.
+        assert_eq!(chain_needs(Some(Start::Ibss), true, false), [Need::Iboot, Need::Img3DeviceTree]);
+        // Pongo's routes, and no start in particular: no boot files of Apple's.
+        for start in [Some(Start::Palera1n), Some(Start::Checkra1n), None] {
+            assert_eq!(chain_needs(start, false, true), [Need::Pongo, Need::M1n1], "{start:?}");
+        }
+        assert_eq!(ramdisk_needs(true), [Need::RamdiskPrograms, Need::RestoreSystem, Need::KernelPatcher, Need::Pongo]);
+        assert_eq!(ramdisk_needs(false), [Need::RamdiskPrograms, Need::RestoreSystem, Need::Iboot]);
+        // The starts read exactly these, by these calls (their sources):
+        // a start that takes to another file or another call fails here.
+        let reads = |source: &str, calls: &[String]| {
+            for call in calls {
+                assert!(source.contains(call.as_str()), "the start no longer reads by `{call}`");
+            }
+        };
+        reads(
+            include_str!("ibss.rs"),
+            &[
+                format!("executor.orchard_file(\"{M1N1_MACHO}\")"),
+                format!("executor.orchard_file(\"{MONITOR_STUB}\")"),
+                "boot_firmware::Plan::new(&catalog, &board, Some(\"iboot\"))".into(),
+                "plan.prepare(&board, &store, &Boot { chain: Some(\"iboot\"), keys, im4m })".into(),
+                "boot_firmware::Plan::new(catalog, board, Some(\"iboot\"))".into(),
+                "plan.img3_devicetree(board, store, keys)".into(),
+                "crate::chain::release_m1n1_armv7(executor, &board.name)".into(),
+            ],
+        );
+        reads(
+            include_str!("chain.rs"),
+            &[
+                "executor.download(&executor.orchard_tools()?.m1n1)".into(),
+                "executor.pongo_image()".into(),
+                "rel.logo.as_ref().map(|l| executor.download(l)".into(),
+                "executor.download(rel.install_tools()?)".into(),
+                "executor.download(receipt)".into(),
+            ],
+        );
+        reads(
+            include_str!("ramdisk_access.rs"),
+            &[
+                "executor.ramdisk_programs(files)".into(),
+                "let restore = firmware(&catalog, device)?;".into(),
+                "orchard_boards::ramdisk::fetch_url_heard(&store, &board, &restore.url,".into(),
+                "executor.pongo_kernel_patcher()".into(),
+                "dir.join(\"kpf.bin\")".into(),
+            ],
+        );
+    }
+
+    /// A fetch for another start, or for a helper the ramdisk no longer
+    /// is, is for nothing; the same choice again changes nothing.
+    #[test]
+    fn another_start_or_helper_ends_its_fetch() {
+        use orchard_flow::Start;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let me = Executor::new(None, std::path::Path::new("/nonexistent"), tx);
+        let started = me.epochs.now();
+        me.want_chain(None);
+        me.want_ramdisk(false, None);
+        assert_eq!(me.epochs.now(), started);
+        me.want_chain(Some(Start::Ibss));
+        me.want_chain(Some(Start::Ibss));
+        assert!(stale(Asset::Chain, started, me.epochs.now()) && !stale(Asset::Ramdisk, started, me.epochs.now()));
+        let ibss = me.epochs.now();
+        me.want_chain(Some(Start::Palera1n));
+        assert!(stale(Asset::Chain, ibss, me.epochs.now()));
+        me.want_ramdisk(true, None);
+        let wanted = me.epochs.now();
+        me.want_ramdisk(true, Some(std::path::Path::new("/files")));
+        assert!(!stale(Asset::Ramdisk, wanted, me.epochs.now()), "the same helper");
+        me.want_ramdisk(false, None);
+        assert!(stale(Asset::Ramdisk, wanted, me.epochs.now()));
+        assert!(!stale(Asset::Palera1n, started, me.epochs.now()), "the tools go by their own");
+    }
+
     /// Which change ends which fetch: every asset against every epoch.
     #[test]
     fn a_fetch_is_stale_once_what_it_is_for_was_replaced() {
@@ -1437,24 +1718,29 @@ mod tests {
         let orchard = Epoch { orchard: 1, ..started };
         let route = Epoch { route: 1, ..started };
         let board = Epoch { board: 1, ..started };
-        // (asset, another system or channel, another orchard, other tools, another board)
+        let chain = Epoch { chain: 1, ..started };
+        let ramdisk = Epoch { ramdisk: 1, ..started };
+        // (asset, another system or channel, another orchard, other tools,
+        // another board, another start, the ramdisk no longer the helper)
         let table = [
-            (Asset::RootImage, true, false, false, false),
-            (Asset::KernelPackage, true, true, false, true),
-            (Asset::PlatformLayer, false, true, false, true),
-            (Asset::Firmware, false, true, false, true),
-            (Asset::Chain, false, true, false, true),
-            (Asset::Palera1n, false, false, true, false),
-            (Asset::Overlay, false, false, false, false),
-            (Asset::Ramdisk, false, true, true, true),
+            (Asset::RootImage, true, false, false, false, false, false),
+            (Asset::KernelPackage, true, true, false, true, false, false),
+            (Asset::PlatformLayer, false, true, false, true, false, false),
+            (Asset::Firmware, false, true, false, true, false, false),
+            (Asset::Chain, false, true, false, true, true, false),
+            (Asset::Palera1n, false, false, true, false, false, false),
+            (Asset::Overlay, false, false, false, false, false, false),
+            (Asset::Ramdisk, false, true, false, true, false, true),
         ];
         assert_eq!(table.len(), orchard_flow::assets::ALL.len());
-        for (asset, by_system, by_orchard, by_route, by_board) in table {
+        for (asset, by_system, by_orchard, by_route, by_board, by_chain, by_ramdisk) in table {
             assert!(!stale(asset, started, started), "{asset:?}: nothing changed");
             assert_eq!(stale(asset, started, system), by_system, "{asset:?}: another system");
             assert_eq!(stale(asset, started, orchard), by_orchard, "{asset:?}: another orchard");
             assert_eq!(stale(asset, started, route), by_route, "{asset:?}: other tools");
             assert_eq!(stale(asset, started, board), by_board, "{asset:?}: another board");
+            assert_eq!(stale(asset, started, chain), by_chain, "{asset:?}: another start");
+            assert_eq!(stale(asset, started, ramdisk), by_ramdisk, "{asset:?}: the ramdisk is no longer the helper");
         }
     }
 

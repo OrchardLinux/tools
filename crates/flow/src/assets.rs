@@ -4,10 +4,16 @@
 //!
 //! Triggers, as early as each asset's inputs allow:
 //! - app start: the root image (one per root architecture; every current
-//!   target is arm64) and palera1n for this host;
-//! - board known (Found): the platform layer, the peripheral firmware, the
-//!   chain payloads (Pongo, m1n1) and the kernel package;
-//! - Continue on Found: the overlay for the iPadOS branch.
+//!   target is arm64);
+//! - board known (Found): the platform layer, the peripheral firmware and
+//!   the kernel package; and by the route in effect (`crate::step`): the
+//!   tools of the helper and the start, the start's boot files (`Chain`),
+//!   and the ramdisk route's files where it is the helper;
+//! - a round into DFU mode for the split: the overlay for the iPadOS branch.
+//!
+//! What is fetched for a route is fetched again when the route changes
+//! (another helper, another start, another Palera1n release), and what was
+//! under way for the one before is stopped by the runtime.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Asset {
@@ -21,7 +27,10 @@ pub enum Asset {
     /// starting in effect run (palera1n, checkra1n, gaster, Dopamine),
     /// fetched once the device is known and again when the Options change.
     Palera1n,
-    /// Pongo and m1n1 for the board.
+    /// What the start in effect sends the board (`Flow::chain`): Pongo
+    /// and the plain m1n1 for palera1n and checkra1n; for the iBSS route
+    /// m1n1's Mach-O build and the boot files Apple publishes in the
+    /// board's firmware; with either, the install tools and the logo.
     Chain,
     /// The iPadOS overlay with the storage companion.
     Overlay,
@@ -136,6 +145,10 @@ pub struct Assets {
     pub ramdisk: AssetState,
     /// The board the board's assets were started for.
     pub board: Option<String>,
+    /// The tools the tools' fetch was started for (`Flow::tools`).
+    pub tools_for: Option<Vec<Tool>>,
+    /// The start the boot files' fetch was started for (`Flow::chain`).
+    pub chain_for: Option<Option<crate::Start>>,
     /// No system is chosen yet (the one app): what comes from its release
     /// waits.
     pub held: bool,
@@ -206,6 +219,8 @@ impl Assets {
             for asset in WITH_BOARD {
                 self.set(asset, AssetState::NotStarted);
             }
+            // (The ramdisk route's files are the board's too.)
+            self.set(Asset::Ramdisk, AssetState::NotStarted);
         }
         self.board = Some(board.to_owned());
         other

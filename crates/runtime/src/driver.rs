@@ -634,6 +634,10 @@ impl<O: Observer> Driver<O> {
         }
         // The Options' "Orchard version": what is fetched from here on is that Orchard's.
         self.executor.set_orchard(&next.options.orchard);
+        // Whether the ramdisk route is the helper in effect: its files are
+        // fetched for as long as it is.
+        let installs = next.app_for(self.app) == App::Installer;
+        self.executor.want_ramdisk(installs && next.helper() == Some(orchard_flow::Helper::Ramdisk), self.ramdisk_files.as_deref());
         // One piece of work on a device at a time: the device the flow
         // works on is held before anything is done to it. One that another
         // orchard holds is left to it: nothing is sent to it, and the
@@ -856,6 +860,9 @@ impl<O: Observer> Driver<O> {
                         std::thread::spawn(move || {
                             let Some(device) = device else { return };
                             let say = |message: &str| orchard_cache::note!("{} ramdisk: {message}", crate::install::stamp());
+                            // Its files may still be on their way, fetched
+                            // ahead: waited for, not downloaded twice.
+                            executor.ramdisk_settled();
                             let started = crate::ramdisk_access::start(&executor, &device, files.as_deref(), Duration::from_secs(300), &say);
                             match started {
                                 Ok(ramdisk) => {
@@ -1010,6 +1017,11 @@ impl<O: Observer> Driver<O> {
                     // Which tools: the ones of the helper and start in effect.
                     if effect == Effect::Fetch(orchard_flow::Asset::Palera1n) {
                         self.executor.want(crate::exec::tools_of(next.app_for(self.app), &next));
+                    }
+                    // Which boot files: those of the start in effect, for an
+                    // install; the launcher's are for every route.
+                    if effect == Effect::Fetch(orchard_flow::Asset::Chain) {
+                        self.executor.want_chain(next.chain().filter(|_| next.app_for(self.app) == App::Installer));
                     }
                     self.executor.run(&effect, next.state.device())
                 }

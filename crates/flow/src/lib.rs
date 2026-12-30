@@ -2393,8 +2393,12 @@ impl Flow {
     /// the screens say what downloads, and how far, from this.
     pub fn start_waits_for(&self) -> Option<Asset> {
         let needed: &[Asset] = match &self.state {
-            // The ramdisk route has no overlay.
-            State::WaitingForIpados { .. } if self.helper() == Some(Helper::Ramdisk) => &[Asset::Palera1n],
+            // The ramdisk route has no overlay: its own files, where they
+            // are still on their way (it fetches what it lacks itself).
+            State::WaitingForIpados { .. } if self.helper() == Some(Helper::Ramdisk) => {
+                let on_its_way = matches!(self.assets.ramdisk, AssetState::Fetching | AssetState::Failed(..));
+                return (self.assets.palera1n != AssetState::Ready).then_some(Asset::Palera1n).or(on_its_way.then_some(Asset::Ramdisk));
+            }
             State::WaitingForIpados { .. } => &[Asset::Palera1n, Asset::Overlay],
             State::CreateAccount { env: None, .. } => &[Asset::Palera1n, Asset::Chain, Asset::PlatformLayer],
             State::Launching { .. } => &[Asset::Palera1n, Asset::Chain],
@@ -2778,10 +2782,12 @@ pub fn for_device(text: &str) -> &'static str {
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let screen = flow.screen(app);
     let on_form = matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. });
+    let options_done = matches!(event, Event::OptionsDone);
     let (flow, mut effects) = step_screens(app, flow, event);
     // Skip recovery is the Options' of one screen: it goes with it.
     let mut flow = flow;
     settle_storage(app, &mut flow, &mut effects);
+    route_files(app, &mut flow, &mut effects, options_done);
     if flow.options.skip_recovery && flow.screen(app) != screen {
         flow.options.skip_recovery = false;
     }
@@ -2983,7 +2989,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
 }
 
-fn step_arms(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
+fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let mut out = Vec::new();
     let fetch = |assets: Vec<Asset>| assets.into_iter().map(Effect::Fetch);
     // The one app: which program's flow runs follows what the user chose.
@@ -3873,6 +3879,8 @@ fn step_arms(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         // The tools of the helper and the start in effect for this device.
         out.extend(fetch(flow.assets.start(&[Asset::Palera1n])));
+        // What they, and the route's other files, were started for.
+        first_route_files(app, &mut flow, &mut out);
     }
     route(&mut flow, effects, &mut out);
     (flow, out)
@@ -3963,6 +3971,69 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
             Err((flow, event))
         }
         other => Err((flow, other)),
+    }
+}
+
+/// The board is known: what the route in effect needs beside the tools
+/// and the boot files started with it. Noted is what those were started
+/// for ([`Flow::tools`], [`Flow::chain`]), and the ramdisk route's files
+/// start where it is the helper.
+fn first_route_files(app: App, flow: &mut Flow, out: &mut Vec<Effect>) {
+    if flow.assets.tools_for.is_some() {
+        return;
+    }
+    flow.assets.tools_for = Some(flow.tools(app));
+    if app == App::Installer && !flow.options.only_room {
+        flow.assets.chain_for = Some(flow.chain());
+    }
+    if app == App::Installer && flow.helper() == Some(Helper::Ramdisk) {
+        out.extend(flow.assets.start(&[Asset::Ramdisk]).into_iter().map(Effect::Fetch));
+    }
+}
+
+/// After every step, once the board's files were started: what the route
+/// in effect needs as the route changes.
+///
+/// The Options closed with Done (`options_done`; the terminal's route
+/// question sends it with its answer): what was fetched or under way for
+/// the choice before is no longer this choice's. The tools start over (as
+/// they always did there), the start's boot files where the start is
+/// another ([`Flow::chain`]: an install's; the launcher's are fetched at
+/// its start, for every route), and the ramdisk route's files start where
+/// it is the helper now and are dropped where it no longer is. The runtime
+/// stops the fetch each replaces; what came of it stays in the cache for
+/// the choice coming back. A choice in the Options alone fetches nothing:
+/// the dialog changes them one at a time.
+///
+/// A round into DFU mode for the split begins: the overlay, which the
+/// start of iPadOS waits for.
+fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, options_done: bool) {
+    if flow.assets.tools_for.is_none() || flow.state.device().is_none() || matches!(flow.state, State::Unsupported { .. }) {
+        return;
+    }
+    let program = flow.app_for(app);
+    let mut fetch = |flow: &mut Flow, asset: Asset| effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
+    let helper = if program == App::Installer { flow.helper() } else { None };
+    if options_done {
+        // (Fetched again by Done itself, whatever they are.)
+        flow.assets.tools_for = Some(flow.tools(program));
+        if program == App::Installer && !flow.options.only_room {
+            let chain = flow.chain();
+            if flow.assets.chain_for != Some(chain) {
+                flow.assets.chain_for = Some(chain);
+                flow.assets.set(Asset::Chain, AssetState::NotStarted);
+                fetch(flow, Asset::Chain);
+            }
+        }
+        match helper {
+            Some(Helper::Ramdisk) => fetch(flow, Asset::Ramdisk),
+            _ => flow.assets.set(Asset::Ramdisk, AssetState::NotStarted),
+        }
+    }
+    // (An app is on the device while iOS runs: no round, no overlay.)
+    let splits = matches!(&flow.state, State::DfuAgain { why, .. } if !why.installs());
+    if splits && matches!(helper, Some(Helper::Palera1n | Helper::Checkra1n)) {
+        fetch(flow, Asset::Overlay);
     }
 }
 
@@ -4478,8 +4549,13 @@ fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
                 flow.confirming_a11 = true;
                 flow.a11_waiting = true;
             }
-            // The ramdisk route has no overlay: its start fetches what it sends.
-            Effect::BootIpadosWithOverlay(_) if flow.helper() == Some(Helper::Ramdisk) => out.push(effect),
+            // The ramdisk route has no overlay, and its start fetches what
+            // it lacks itself: it goes at once. Its files are fetched ahead
+            // from where the route was taken; here at the latest.
+            Effect::BootIpadosWithOverlay(_) if flow.helper() == Some(Helper::Ramdisk) => {
+                out.extend(fetch(flow.assets.start(&[Asset::Ramdisk])));
+                out.push(effect)
+            }
             Effect::BootIpadosWithOverlay(_) => {
                 out.extend(fetch(flow.assets.start(&[Asset::Overlay])));
                 // Not before the overlay is built (and palera1n is here).
@@ -5240,6 +5316,9 @@ fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
         for asset in [Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::KernelPackage] {
             flow.assets.set(asset, AssetState::NotStarted);
         }
+        // (Its kernel patcher is orchard's; fetched again where the
+        // ramdisk route is the helper, `route_files`.)
+        flow.assets.set(Asset::Ramdisk, AssetState::NotStarted);
     }
     // Another system: its root and its package repository's kernel package.
     // Only another channel of the same system: its root (both channels share

@@ -5516,7 +5516,9 @@ fn the_a11_is_asked_about_its_passcode_history_before_palera1n_or_the_ramdisk() 
         }
         // Never: the runtime is told, and the round begins.
         let (flow, e) = step(App::Installer, flow, Event::ConfirmA11(false));
-        assert_eq!(e, vec![Effect::ConfirmA11, Effect::EnterRecovery(phone.id.clone())], "{helper:?}");
+        assert_eq!(e[..2], [Effect::ConfirmA11, Effect::EnterRecovery(phone.id.clone())], "{helper:?}");
+        // (palera1n's overlay is built from here on, for the start to come.)
+        assert_eq!(fetches(&e), if helper == Helper::Palera1n { vec![Asset::Overlay] } else { vec![] });
         assert!(matches!(flow.state, State::DfuAgain { why: Again::Prepare, .. }) && !flow.confirming_a11);
         assert_eq!(flow.a11_confirmed, Some(phone.id.clone()));
         // Not asked again for this phone.
@@ -5957,4 +5959,187 @@ fn a_device_the_install_takes_whole_keeps_its_own_approval() {
     flow.disk_install = true;
     let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: there });
     assert!(!flow.agreed_holds && !writes(&e) && matches!(flow.state, State::CreateAccount { erase_approved: false, .. }), "{:?}", flow.state);
+}
+
+// ---- Every route's files are assets ----
+
+/// An iPad whose data has the ramdisk route, taken only by name, in iOS.
+fn with_ramdisk_route() -> Device {
+    let mut device = on(ipad6(), "16.5");
+    device.routes.access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] });
+    device
+}
+
+/// The terminal's program options: it recommends the ramdisk route.
+fn recommending() -> Options {
+    Options { recommend_named: true, wait_for_start: true, ..Options::default() }
+}
+
+/// What a frontend can't delay: after each event, exactly these fetches.
+#[test]
+fn every_fetch_has_its_event() {
+    use Asset::*;
+    let ipad = with_ramdisk_route;
+    let chosen = |helper, start| Event::SetOptions(Options { helper, start, ..Options::default() });
+    let board = vec![PlatformLayer, Firmware, Chain, KernelPackage, Palera1n];
+    let with_ramdisk = [board.clone(), vec![Ramdisk]].concat();
+    // (who, the Options at the start, the system asked in the flow, events with the fetches each brings)
+    let runs: Vec<(&str, Options, bool, Vec<(Event, Vec<Asset>)>)> = vec![
+        (
+            "the terminal, ramdisk recommended",
+            recommending(),
+            false,
+            vec![
+                (Event::Started, vec![RootImage]),
+                // The board is known: its files, the tools, the start's boot
+                // files, and the helper's own.
+                (seen(ipad(), UsbMode::Normal), with_ramdisk.clone()),
+                // Seen again, in any mode: nothing twice.
+                (seen(ipad(), UsbMode::Normal), vec![]),
+                (Event::Detached { id: ipad().id }, vec![]),
+                (seen(ipad(), UsbMode::Recovery), vec![]),
+                // palera1n is chosen instead: its tools; the ramdisk's files are dropped.
+                (chosen(Some(Helper::Palera1n), None), vec![]),
+                (Event::OptionsDone, vec![Palera1n]),
+                // The ramdisk again: its files with the tools.
+                (chosen(Some(Helper::Ramdisk), None), vec![]),
+                (Event::OptionsDone, vec![Palera1n, Ramdisk]),
+                // Another start: its boot files in place of iBSS's.
+                (chosen(Some(Helper::Ramdisk), Some(Start::Palera1n)), vec![]),
+                (Event::OptionsDone, vec![Palera1n, Chain]),
+                // Done again with nothing changed: the tools alone, as ever.
+                (Event::OptionsDone, vec![Palera1n]),
+            ],
+        ),
+        (
+            "the window, the data's default",
+            Options::default(),
+            false,
+            vec![
+                (Event::Started, vec![RootImage]),
+                (seen(ipad(), UsbMode::Normal), board.clone()),
+                // Continue: the round for the split begins, and its overlay is built.
+                (Event::Continue, vec![Overlay]),
+                (Event::Detached { id: ipad().id }, vec![]),
+                (dfu(ipad()), vec![]),
+                // A start that didn't work: everything is kept.
+                (Event::ChainFailed("no".into()), vec![]),
+                (dfu(ipad()), vec![]),
+            ],
+        ),
+        (
+            "the terminal, the system asked",
+            recommending(),
+            true,
+            vec![
+                (Event::Started, vec![]),
+                // The list: its first system, before any device.
+                (Event::Systems(systems()), vec![RootImage]),
+                (seen(ipad(), UsbMode::Normal), with_ramdisk.clone()),
+                // Another row, another channel: that root in place of the one before.
+                (Event::SelectSystem(1), vec![RootImage, KernelPackage]),
+                (Event::SelectSystem(0), vec![RootImage, KernelPackage]),
+                (Event::SetChannel(Channel::Dev), vec![RootImage, KernelPackage]),
+                (Event::Continue, vec![]),
+            ],
+        ),
+        (
+            "a run that only makes room",
+            Options { only_room: true, ..recommending() },
+            false,
+            vec![(Event::Started, vec![]), (seen(ipad(), UsbMode::Normal), vec![Palera1n, Ramdisk]), (Event::OptionsDone, vec![Palera1n])],
+        ),
+    ];
+    for (who, options, asks_system, events) in runs {
+        let mut flow = Flow { options, asks_system, ..Flow::new() };
+        for (event, fetched) in events {
+            let said = format!("{who}: {event:?}");
+            let (next, effects) = step(App::Installer, flow, event);
+            assert_eq!(fetches(&effects), fetched, "{said}");
+            flow = next;
+        }
+    }
+}
+
+/// A screen never names a file nobody fetches: whatever a start waits for
+/// is on its way, here or failed, after every event of the long runs.
+#[test]
+fn nothing_is_waited_for_that_was_not_started() {
+    let ipad = with_ramdisk_route;
+    let id = ipad().id;
+    let dopamine = Options { helper: Some(Helper::Dopamine), ..Options::default() };
+    let runs: Vec<(Options, Vec<Event>)> = vec![
+        // Split by palera1n, then the install.
+        (Options::default(), vec![Event::Started, seen(ipad(), UsbMode::Normal), Event::Continue, Event::Detached { id: id.clone() }, dfu(ipad()), Event::AssetReady(Asset::Palera1n), Event::AssetReady(Asset::Overlay), Event::IpadosReady { layout: fresh() }, Event::Approve(true), Event::Continue, Event::SplitFinished { ok: true }, Event::Continue, dfu(ipad()), Event::ChainFailed("no".into()), dfu(ipad()), Event::EnvReady { layout: installed_layout() }]),
+        // The ramdisk route, chosen by the terminal's default; then palera1n instead.
+        (recommending(), vec![Event::Started, seen(ipad(), UsbMode::Normal), Event::Continue, Event::Continue, Event::Detached { id: id.clone() }, dfu(ipad()), Event::ChainFailed("no".into()), Event::SetOptions(Options { helper: Some(Helper::Palera1n), ..Options::default() }), Event::OptionsDone, Event::Continue, dfu(ipad())]),
+        // The ramdisk named in the Options without Done, found in DFU mode.
+        (Options::default(), vec![Event::Started, dfu(ipad()), Event::SetOptions(Options { helper: Some(Helper::Ramdisk), ..Options::default() }), Event::Continue]),
+        // Skipped: straight to the install system, by iBSS and by palera1n.
+        (Options::default(), vec![Event::Started, seen(ipad(), UsbMode::Normal), Event::Skip, Event::ConfirmSkip, Event::Detached { id: id.clone() }, dfu(ipad())]),
+        (Options { start: Some(Start::Palera1n), ..Options::default() }, vec![Event::Started, dfu(ipad()), Event::Skip, Event::ConfirmSkip]),
+        // A helper app, and the round after it.
+        (dopamine, vec![Event::Started, seen(ipad(), UsbMode::Normal), Event::Continue, Event::HelperInstalled, Event::IpadosReady { layout: fresh() }, Event::Approve(true), Event::Continue, Event::SplitFinished { ok: true }, Event::Continue, Event::Detached { id: id.clone() }, dfu(ipad())]),
+    ];
+    for app in [App::Installer, App::Launcher] {
+        for (options, events) in &runs {
+            let mut flow = Flow { options: options.clone(), ..Flow::new() };
+            for event in events {
+                let said = format!("{app:?} {event:?}");
+                flow = step(app, flow, event.clone()).0;
+                for asset in [flow.waiting_for(), flow.start_waits_for(), flow.downloading()].into_iter().flatten() {
+                    assert_ne!(*flow.assets.get(asset), AssetState::NotStarted, "{said}: waits for {asset:?} in {:?}", flow.state);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_ibss_route_fetches_no_pongo_and_palera1n_no_iboot() {
+    use assets::Tool;
+    let found = |options: Options| steps_in(App::Installer, Flow { options, ..Flow::new() }, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Dfu)]).0;
+    // The data puts iBSS first: its boot files and gaster, beside the
+    // helper's palera1n (which is the helper's tool, not the start's).
+    let ibss = found(Options { helper: Some(Helper::Dopamine), ..Options::default() });
+    assert_eq!(ibss.chain(), Some(Start::Ibss));
+    assert_eq!(ibss.tools(App::Installer), [Tool::Gaster], "no palera1n, no checkra1n");
+    assert_eq!(ibss.assets.chain_for, Some(Some(Start::Ibss)));
+    // palera1n as the start: Pongo's route, and no gaster.
+    let palera1n = found(Options { helper: Some(Helper::Dopamine), start: Some(Start::Palera1n), ..Options::default() });
+    assert_eq!(palera1n.chain(), Some(Start::Palera1n));
+    assert_eq!(palera1n.tools(App::Installer), [Tool::Palera1n { two: false }]);
+    let checkra1n = found(Options { helper: Some(Helper::Dopamine), start: Some(Start::Checkra1n), ..Options::default() });
+    assert_eq!((checkra1n.chain(), checkra1n.tools(App::Installer)), (Some(Start::Checkra1n), vec![Tool::Checkra1n]));
+    // Out of pwned DFU mode only iBSS starts, whatever is chosen.
+    let pwned = steps_in(App::Installer, Flow { options: Options { start: Some(Start::Palera1n), ..Options::default() }, ..Flow::new() }, vec![Event::Started, seen(xr(), UsbMode::PwnedDfu)]).0;
+    assert_eq!((pwned.chain(), pwned.tools(App::Installer)), (Some(Start::Ibss), vec![Tool::Gaster]));
+    // The start changed and Done: the boot files are another route's.
+    let (changed, e) = steps_in(App::Installer, ibss, vec![Event::SetOptions(Options { helper: Some(Helper::Dopamine), start: Some(Start::Palera1n), ..Options::default() }), Event::OptionsDone]);
+    assert_eq!(fetches(&e), [Asset::Palera1n, Asset::Chain]);
+    assert_eq!(changed.assets.chain_for, Some(Some(Start::Palera1n)));
+    assert_eq!(changed.assets.tools_for.as_deref(), Some(&[Tool::Palera1n { two: false }][..]));
+}
+
+#[test]
+fn a_failed_start_keeps_every_asset() {
+    for options in [Options::default(), recommending(), Options { start: Some(Start::Palera1n), ..Options::default() }] {
+        // The install system's start, and the helper's.
+        for events in [vec![Event::Skip, Event::ConfirmSkip], vec![Event::Continue]] {
+            let (mut flow, _) = steps_in(App::Installer, Flow { options: options.clone(), ..Flow::new() }, [vec![Event::Started, dfu(with_ramdisk_route())], events].concat());
+            assert!(flow.start_under_way(), "{:?}", flow.state);
+            for asset in assets::ALL {
+                if *flow.assets.get(asset) == AssetState::Fetching {
+                    flow.assets.set(asset, AssetState::Ready);
+                }
+            }
+            let before = flow.assets.clone();
+            let (flow, e) = step(App::Installer, flow, Event::ChainFailed("it restarted normally instead".into()));
+            assert!(matches!(flow.state, State::DfuAgain { .. }));
+            assert_eq!((fetches(&e), &flow.assets), (vec![], &before), "nothing fetched again, nothing forgotten");
+            // Start tries again with what is here.
+            let (flow, e) = step(App::Installer, flow, Event::Continue);
+            assert!(flow.start_under_way() && fetches(&e).is_empty() && flow.assets == before, "{:?}", flow.state);
+        }
+    }
 }

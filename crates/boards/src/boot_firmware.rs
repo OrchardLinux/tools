@@ -487,6 +487,39 @@ impl Plan {
         self.prepare(board, store, boot)?.finish(store)
     }
 
+    /// The firmware's files [`Plan::prepare`] reads, by input name, in its
+    /// order: the chip's stages, and for IMG4 the device tree and what
+    /// iBoot loads as firmware.
+    fn input_names(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self.stages.iter().map(|s| s.name.as_str()).collect();
+        if self.flow == Flow::Img4 {
+            names.push("DeviceTree");
+            names.extend(self.loaded_by_iboot.iter().map(String::as_str));
+        }
+        names
+    }
+
+    /// Fetches what [`Plan::prepare`] reads over the network, and nothing
+    /// else: the IM4M manifest (`im4m`: the one given, as in [`Boot`]) and,
+    /// where the chain isn't in the cache as built, Apple's files for it.
+    /// They are kept in the store, where a `prepare` after it finds them.
+    /// Nothing is decoded, patched, built or asked of a device here: a
+    /// start is fetched ahead with it and does what it did.
+    pub fn fetch(&self, board: &Board, store: &Store, im4m: Option<&std::path::Path>) -> Result<()> {
+        let manifest = match self.flow {
+            Flow::Img4 => Some(self.manifest(board, im4m, store)?),
+            Flow::Img3 => None,
+        };
+        if cached(store, &CacheKey::Origin(self.made_from(manifest.as_deref())))?.is_some() {
+            return Ok(());
+        }
+        let mut source = Inputs::new(store, board, &self.recipe);
+        for name in self.input_names() {
+            source.get(name, MAX_IMAGE)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare(&self, board: &Board, store: &Store, boot: &Boot<'_>) -> Result<Prepared> {
         let manifest = match self.flow {
             Flow::Img4 => {
@@ -520,12 +553,7 @@ impl Plan {
             return Ok(prepared);
         }
         let mut source = Inputs::new(store, board, &self.recipe);
-        let mut names: Vec<_> = self.stages.iter().map(|s| s.name.as_str()).collect();
-        if self.flow == Flow::Img4 {
-            names.push("DeviceTree");
-            names.extend(self.loaded_by_iboot.iter().map(String::as_str));
-        }
-        for name in names {
+        for name in self.input_names() {
             let bytes = source.get(name, MAX_IMAGE)?.bytes;
             let (encrypted, kind) = match self.flow {
                 Flow::Img3 => (img3::Image::parse(&bytes)?.encrypted, "img3"),
@@ -1121,6 +1149,25 @@ mod tests {
             .insert("ibss.raw".into(), store::sha256(b"wrong"));
         assert!(pending.finish(&store).is_err());
         assert!(!store.dir().join("firmware-keys").exists());
+    }
+
+    /// What is fetched ahead is what `prepare` reads: the same names, from
+    /// the store without the network once they are there.
+    #[test]
+    fn a_fetch_ahead_reads_what_prepare_reads() {
+        let (dir, catalog, board) = catalog(r#"["iBSS", "iBEC"]"#, "im4p");
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let mut plan = Plan::new(&catalog, &board, Some("iboot")).unwrap();
+        encrypted_inputs(&mut plan, &store);
+        let manifest = im4m(dir.path(), b"test");
+        assert_eq!(plan.input_names(), ["iBSS", "iBEC", "DeviceTree"]);
+        // Everything is in the store: nothing is asked of the network.
+        plan.fetch(&board, &store, Some(&manifest)).unwrap();
+        let pending = plan.prepare(&board, &store, &Boot { im4m: Some(&manifest), ..Boot::default() }).unwrap();
+        let read: Vec<&str> = pending.inputs.keys().map(String::as_str).collect();
+        let mut named = plan.input_names();
+        named.sort_unstable();
+        assert_eq!(read, named);
     }
 
     #[test]
