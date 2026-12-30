@@ -317,7 +317,9 @@ pub struct Executor {
     /// A Pongo to use instead of the release's (`--pongo`, testing a build).
     pongo: Option<PathBuf>,
     /// The install goes into this disk file instead of the device's storage.
-    disk_file: Option<crate::disk_file::DiskFile>,
+    /// The disk file the install goes into (`--disk`, or the Storage
+    /// question's answer, [`Executor::use_disk_file`]); shared by every clone.
+    disk_file: Arc<Mutex<Option<crate::disk_file::DiskFile>>>,
     /// The boot route asked for (`--boot`, else ORCHARD_BOOT).
     boot: Option<String>,
     /// An m1n1 for the launcher to start instead of the published one
@@ -350,7 +352,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { demo: Arc::default(), explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), gate: Arc::default(), chosen: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { demo: Arc::default(), explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: Arc::default(), boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), gate: Arc::default(), chosen: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// This is the demo's executor from here on: the release it hands
@@ -892,13 +894,20 @@ impl Executor {
     }
 
     /// Installs into a disk file on this computer instead of the device's storage.
-    pub fn with_disk_file(mut self, disk: crate::disk_file::DiskFile) -> Executor {
-        self.disk_file = Some(disk);
+    pub fn with_disk_file(self, disk: crate::disk_file::DiskFile) -> Executor {
+        self.use_disk_file(disk);
         self
     }
 
-    pub fn disk_file(&self) -> Option<&crate::disk_file::DiskFile> {
-        self.disk_file.as_ref()
+    /// From here on the install goes into this disk file (the flow's
+    /// `Effect::UseDiskFile`): what starts or opens an install system after
+    /// this does it for the file. One named before stays.
+    pub fn use_disk_file(&self, disk: crate::disk_file::DiskFile) {
+        self.disk_file.lock().expect("disk file lock").get_or_insert(disk);
+    }
+
+    pub fn disk_file(&self) -> Option<crate::disk_file::DiskFile> {
+        self.disk_file.lock().expect("disk file lock").clone()
     }
 
     /// Has the launcher start this m1n1 instead of the published one.

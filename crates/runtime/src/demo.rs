@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 /// The demo's device: the iPad 6, or ORCHARD_DEMO_DEVICE=appletv-hd or
-/// appletv-4k, an Apple TV HD or 4K (1st generation), or n42, the iPhone 5
-/// (a 32-bit board), with the same routes; or firetv, the Fire TV Stick
+/// appletv-4k, an Apple TV HD or 4K (1st generation), or n42 or n94, the
+/// iPhone 5 or 4s (32-bit boards), with the same routes; or firetv, the Fire TV Stick
 /// (2nd generation), which USB shows only in its boot ROM's download mode.
 fn ipad() -> Device {
     if firetv() {
@@ -20,6 +20,7 @@ fn ipad() -> Device {
         Some("appletv-hd") => ("j42d", "Apple TV HD", "AppleTV5,3", false),
         Some("appletv-4k") => ("j105a", "Apple TV 4K (1st generation)", "AppleTV6,2", false),
         Some("n42") => ("n42", "iPhone 5 (Global)", "iPhone5,2", true),
+        Some("n94") => ("n94", "iPhone 4s", "iPhone4,1", true),
         _ => return device,
     };
     let (model, sequence) = crate::layout(product);
@@ -142,6 +143,9 @@ thread_local! {
 /// - `retry`: the first start of the install system doesn't work;
 /// - `lost`: the start comes back only once the plug was put in again;
 /// - `phone32`: an iPhone 5 on its own iOS, taken into kDFU from there;
+/// - `unreadable`: an iPhone 4s in pwned DFU mode whose install system
+///   can't read its storage; a disk file takes the system instead, after
+///   a fresh start;
 /// - `firetv`: a Fire TV Stick in download mode;
 /// - `no-account`, `usb-debugging`, `own-kernel`: the system sets no
 ///   account; lets this computer in by USB debugging; brings its own
@@ -161,6 +165,12 @@ pub fn play(case: &str) -> bool {
             if std::env::var_os("ORCHARD_DEMO_KDFU").is_none() {
                 set("ORCHARD_DEMO_KDFU", "1");
             }
+        }
+        "unreadable" => {
+            set("ORCHARD_DEMO_DEVICE", "n94");
+            set("ORCHARD_DEMO_KDFU", "1");
+            set("ORCHARD_DEMO_MODE", "pwned");
+            set("ORCHARD_DEMO_STORAGE", "unreadable");
         }
         "firetv" => set("ORCHARD_DEMO_DEVICE", "firetv"),
         "no-account" | "usb-debugging" | "own-kernel" => set("ORCHARD_DEMO_RELEASE", case),
@@ -648,8 +658,12 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         };
         due.push((at(wait + 0.5), Event::Usbmuxd(Some(problem))));
     }
+    // ORCHARD_DEMO_STORAGE=unreadable: the install system doesn't see the
+    // device's own storage; into a disk file it installs as ever.
+    let unreadable = std::env::var("ORCHARD_DEMO_STORAGE").as_deref() == Ok("unreadable");
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let on_steps = matches!(flow.state, orchard_flow::State::DownloadSteps { .. });
+        let waited_pwned = matches!(flow.state, orchard_flow::State::WaitPwned { .. });
         let was_whole = flow.whole_ipad;
         let hand = flow.hand;
         let (next, effects) = step(app, flow, event);
@@ -666,6 +680,12 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         // it started): it reads the disk again.
         if !was_whole && next.whole_ipad && matches!(next.state, orchard_flow::State::CreateAccount { .. }) {
             due.push((at(1.), Event::EnvReady { layout: erased_layout() }));
+        }
+        // The fresh start for a disk file chosen since: the scripted person
+        // brings the device into pwned DFU mode again.
+        if !waited_pwned && next.disk_install && matches!(next.state, orchard_flow::State::WaitPwned { .. }) {
+            due.push((at(3.), Event::Detached { id: ipad().id }));
+            due.push((at(6.), attached(UsbMode::PwnedDfu)));
         }
         // 5.23: the stick is opened, its points connected and plugged in;
         // a few seconds later it shows up in download mode.
@@ -896,6 +916,22 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                         due.push((at(5.), Event::Timeout));
                     }
                     due.push((at(3. + lost), attached(UsbMode::Install)));
+                    // Its own storage doesn't come up (the real one gives
+                    // up after 30 s).
+                    if unreadable && !next.disk_install {
+                        due.push((at(6. + lost), Event::StorageUnreadable { device: ipad().id, why: "Storage did not come up within 30 s".into() }));
+                        continue;
+                    }
+                    // A disk file: new, and all of it room.
+                    if next.disk_install {
+                        let name = next.release.as_ref().map_or("omarchy-a", |release| release.name.as_str());
+                        due.push((at(4. + lost), Event::DiskFile(crate::disk_file::default_path(name, &ipad().board).display().to_string())));
+                        let bytes = 32_000_000_000 - orchard_flow::BOOT_BYTES;
+                        let goes = orchard_flow::Goes { bytes, replaces: None, boot: None };
+                        let layout = Layout { total_gb: 32, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: Some(goes), outside_bytes: 0, stays: vec![] };
+                        due.push((at(5. + lost), Event::EnvReady { layout }));
+                        continue;
+                    }
                     // iPadOS erased (8.21): the whole disk is room.
                     let layout = if next.whole_ipad {
                         erased_layout()
@@ -920,6 +956,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     due.push((at(28.5), Event::InstallFinished { ok: true }));
                     due.push((at(29.5), Event::Detached { id: stick().id }));
                 }
+                // The install system that runs was started for the device's
+                // own storage: it has no disk program, and says so.
+                Effect::OpenInstall(id) => due.push((at(0.8), Event::NoDiskInterface(id))),
                 Effect::StartInstall(_) => {
                     for i in 1..=50u8 {
                         due.push((at(i as f32 * 0.3), Event::InstallProgress(i * 2)));

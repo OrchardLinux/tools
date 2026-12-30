@@ -92,6 +92,9 @@ fn same_enumeration(current: &orchard_usb::Device, next: &orchard_usb::Device) -
 pub enum Job {
     /// The install system of `device` showed up: open it and report.
     Open { usb: Box<orchard_usb::Device>, device: Device },
+    /// The same on a session of its own, whatever is open: what the install
+    /// goes into changed (a disk file chosen since).
+    Reopen { usb: Box<orchard_usb::Device>, device: Device },
     /// The CLI is waiting for iOS. Release the receiver so another session may open it.
     Close,
     /// Plan and stage everything but the account.
@@ -461,6 +464,10 @@ impl Worker {
             };
             let result = match job {
                 Job::Open { usb, device } => self.open(&usb, device),
+                Job::Reopen { usb, device } => {
+                    self.session = None;
+                    self.open(&usb, device)
+                }
                 Job::Close => {
                     self.session = None;
                     continue;
@@ -707,13 +714,31 @@ impl Worker {
                 return crate::mediatek_emmc::restart_install_system(&self.executor, &device)
                     .map_err(|e| Fail::Other(Error::new(e.code, format!("the install system running on the device serves another disk, and restarting it failed: {e}"))));
             }
+            // No disk file on it as it runs: the flow takes the device
+            // through a fresh start.
+            Err(Fail::NoDiskInterface) => {
+                self.send(Event::NoDiskInterface(device.id.clone()));
+                self.session = None;
+                self.usb = None;
+                return Ok(());
+            }
             other => other?,
         };
         if self.emmc {
             return self.inspect_emmc();
         }
         if info.phase == Phase::Ready {
-            return self.inspect();
+            return match self.inspect() {
+                // The device's own storage, which its kernel doesn't show:
+                // nothing was written, and the flow asks where the system
+                // goes instead. (A disk file that can't be read is a failure.)
+                Err(Fail::Proto(Failure::Refused(refusal))) if refusal.code == "disk" && self.disk.is_none() => {
+                    orchard_cache::note!("{} install: the storage can't be read: {}", stamp(), refusal.message);
+                    self.send(Event::StorageUnreadable { device: device.id.clone(), why: refusal.message });
+                    Ok(())
+                }
+                other => other,
+            };
         }
         self.report(info);
         Ok(())
@@ -833,6 +858,14 @@ impl Worker {
         // with it as the device comes back on USB.
         let added;
         let usb = if self.executor.disk_file().is_some() && orchard_usb::disk::has_interface(usb).is_ok_and(|has| !has) {
+            // Only where the install system lets this computer in as root
+            // (the add-on's key, [`crate::mediatek_emmc::add_on_keys`]):
+            // every other one has no way in while it runs, and is started
+            // again with the disk program.
+            if !crate::mediatek_emmc::lets_in(&self.executor, &device)? {
+                orchard_cache::note!("{} install: the install system running on the device has no disk interface and lets nobody in to add it: a fresh start", stamp());
+                return Err(Fail::NoDiskInterface);
+            }
             added = add_disk_interface(&self.executor, usb, &device)?;
             &added
         } else {
@@ -917,7 +950,7 @@ impl Worker {
     /// makes it when new, and serves it to the install system, which attaches
     /// it as its disk. Once per install: a fresh session keeps the file.
     fn attach_disk(&mut self, usb: &orchard_usb::Device, device: &Device) -> std::result::Result<(), Fail> {
-        let Some(choice) = self.executor.disk_file().cloned() else { return Ok(()) };
+        let Some(choice) = self.executor.disk_file() else { return Ok(()) };
         if self.disk.is_some() {
             return Ok(());
         }
@@ -1575,6 +1608,9 @@ enum Fail {
     /// The running install system can't serve this install (it has another
     /// disk): restart it ([`Worker::open`]).
     Restart(String),
+    /// The running install system has no interface for a disk file and
+    /// lets nobody in to add one: only a fresh start brings it.
+    NoDiskInterface,
 }
 
 /// How long a device's disk program takes to refuse a disk it can't take:
@@ -1599,6 +1635,7 @@ impl std::fmt::Display for Fail {
             Fail::Proto(e) => e.fmt(f),
             Fail::Other(e) => e.fmt(f),
             Fail::Restart(why) => write!(f, "the install system running on the device has another disk ({why})"),
+            Fail::NoDiskInterface => write!(f, "the install system running on the device has no disk interface"),
         }
     }
 }

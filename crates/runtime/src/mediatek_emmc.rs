@@ -517,6 +517,20 @@ pub fn add_on_keys(executor: &Executor, device: &Device) -> Result<Option<String
     }
 }
 
+/// Whether an install system started for `device`'s own storage lets this
+/// computer in as root while it runs: only one whose add-on carried this
+/// computer's key ([`add_on_keys`]), which is a board with eMMC data. Every
+/// other install system has no authorized key and no password
+/// (`install_env::add_on`), so nothing can be added to it.
+pub fn lets_in(executor: &Executor, device: &Device) -> Result<bool> {
+    let board = Catalog::open(&executor.data()?)?.board(&device.board)?;
+    match board.emmc() {
+        Ok(_) => Ok(true),
+        Err(e) if e.code == Code::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn identity(cache: &Path) -> Result<PathBuf> {
     Ok(crate::ssh_keys::directory(cache)?.join("id_ed25519"))
 }

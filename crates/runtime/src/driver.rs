@@ -62,6 +62,10 @@ pub struct Options {
     pub install_tools: Option<(bool, orchard_boards::release::Receipt)>,
     /// Install into this disk file instead of the device's storage (`--disk`).
     pub disk_file: Option<crate::disk_file::DiskFile>,
+    /// The disk file the Storage question's answer installs into
+    /// (`Effect::UseDiskFile`): how a taken name is settled, and who answers.
+    /// None: a new file beside any that is there.
+    pub disk_offer: Option<crate::disk_file::DiskFile>,
     /// The boot route to take (`--boot`); None: ORCHARD_BOOT, else the
     /// first in the board data that fits the device.
     pub boot: Option<String>,
@@ -116,6 +120,7 @@ impl Options {
             platform: None,
             install_tools: None,
             disk_file: None,
+            disk_offer: None,
             only: None,
             fetch: true,
             live: false,
@@ -401,6 +406,8 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         checkra1n: Default::default(),
         held: Default::default(),
         ports: Default::default(),
+        install_systems: Default::default(),
+        disk_offer: options.disk_offer.clone(),
         executor,
         events: tx,
         observer,
@@ -602,6 +609,11 @@ struct Driver<O: Observer> {
     /// Where each device was last seen on USB, for the lock of the one the
     /// flow takes up.
     ports: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
+    /// The install systems on USB, as they were last seen: what
+    /// `Effect::OpenInstall` opens.
+    install_systems: std::collections::BTreeMap<orchard_flow::DeviceId, orchard_usb::Device>,
+    /// The disk file the Storage question's answer installs into.
+    disk_offer: Option<crate::disk_file::DiskFile>,
     observer: O,
 }
 
@@ -735,6 +747,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::StartSplit { .. }
                     | Effect::Resize { .. }
                     | Effect::CancelSplit
+                    | Effect::OpenInstall(_)
                     | Effect::PrepareInstall
                     | Effect::StartInstall(_)
                     | Effect::RestartStream
@@ -839,6 +852,18 @@ impl<O: Observer> Driver<O> {
                     orchard_device::host::stop_tool_and_wait(Duration::from_secs(2));
                     self.observer.quit()
                 }
+                // The Storage question's answer: what starts or opens an
+                // install system from here does it for the file.
+                Effect::UseDiskFile => {
+                    let disk = self.disk_offer.clone().unwrap_or(crate::disk_file::DiskFile { file: None, clash: crate::disk_file::Clash::Another, answers: None });
+                    self.executor.use_disk_file(disk);
+                }
+                // Held back when it showed up, or asked for again: on a
+                // session of its own, so that it is read as it is now.
+                Effect::OpenInstall(id) => match (next.state.device().filter(|device| device.id == id), self.install_systems.get(&id)) {
+                    (Some(device), Some(usb)) => drop(self.jobs.send(Job::Reopen { usb: Box::new(usb.clone()), device: device.clone() })),
+                    _ => orchard_cache::note!("{} install: the install system of {} is no longer on USB: not opened", crate::install::stamp(), id.0),
+                },
                 Effect::PrepareInstall => drop(self.jobs.send(Job::Prepare)),
                 Effect::StartInstall(account) => drop(self.jobs.send(Job::Start(account))),
                 Effect::RestartStream => drop(self.jobs.send(Job::Restart)),
@@ -1740,7 +1765,13 @@ impl<O: Observer> Driver<O> {
                                 if !ours(&device.id) {
                                     orchard_cache::note!("{} install: the install system of {} is not the run's device: left alone", crate::install::stamp(), device.id.0);
                                 } else if let Some(usb) = watcher.install_system(&device.id) {
-                                    let _ = self.jobs.send(Job::Open { usb: Box::new(usb.clone()), device: device.clone() });
+                                    self.install_systems.insert(device.id.clone(), usb.clone());
+                                    // One that an install into a disk file can't
+                                    // be opened for yet is the flow's to ask for
+                                    // (`Flow::holds_install_open`, `Effect::OpenInstall`).
+                                    if !flow.holds_install_open() {
+                                        let _ = self.jobs.send(Job::Open { usb: Box::new(usb.clone()), device: device.clone() });
+                                    }
                                 }
                             }
                             // A Linux of ours runs on it: what it is called.
