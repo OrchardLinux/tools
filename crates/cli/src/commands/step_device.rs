@@ -78,7 +78,7 @@ fn runs(cx: &Cx, device: &orchard_flow::Device, mode: UsbMode) -> String {
         UsbMode::Installed => cx.flow.runs.clone().unwrap_or_else(|| "Linux".into()),
         UsbMode::Install => "Linux".into(),
         UsbMode::Dfu | UsbMode::PwnedDfu => "DFU".into(),
-        UsbMode::Recovery => "Recovery".into(),
+        UsbMode::Recovery => "recovery mode".into(),
         UsbMode::Pongo => "Pongo".into(),
         UsbMode::M1n1 => "m1n1".into(),
     }

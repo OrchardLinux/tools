@@ -16,7 +16,13 @@ pub fn found(cx: &Cx) -> Step {
     // question comes first.
     let found = |key: &str| match mode {
         orchard_flow::UsbMode::Normal | orchard_flow::UsbMode::Installed => Step::new(StepId::Wait, key),
-        _ => Step::waiting(key, starting.clone()),
+        // The flow goes on from here at once: a line that turns only
+        // where that takes, none that flashes before the steps.
+        _ => {
+            let mut step = Step::waiting(key, starting.clone());
+            step.late = true;
+            step
+        }
     };
     if let Some(event) = flow.unasked(cx.program.app) {
         return found("launch goes on").sends([event]);
@@ -66,7 +72,7 @@ pub fn step(cx: &Cx) -> Step {
             if !flow.asks_system {
                 return Step::ends(End::Left(title));
             }
-            let rows = vec![("Install a system".to_owned(), "now".to_owned()), ("Leave".to_owned(), String::new())];
+            let rows = vec![("Install a system".to_owned(), String::new()), ("Leave".to_owned(), String::new())];
             Step::new(StepId::NothingInstalled, "nothing installed").ask(Ask::Select { title, rows, on: 0 })
         }
         _ => unreachable!("a launcher's state"),
