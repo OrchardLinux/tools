@@ -12,6 +12,9 @@ pub enum Job {
     Start(Device),
     /// Start m1n1 and list the entries.
     List(Device),
+    /// The device waits in m1n1's proxy already (an earlier start ended
+    /// there): list the entries through the m1n1 that runs.
+    Parked,
     /// Start this entry.
     Boot(String),
     /// Nothing is started after all: the device, if m1n1 holds it listed,
@@ -32,6 +35,7 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
                     Started::Listed(m, entries) => manager = listed(m, entries, &events),
                 }),
                 Job::List(device) => list(&executor, &device).map(|(m, entries)| manager = listed(m, entries, &events)),
+                Job::Parked => parked(orchard_usb::list().map_err(|e| e.to_string())).map(|(m, entries)| manager = listed(m, entries, &events)),
                 Job::Boot(id) => match manager.as_mut() {
                     Some(m) => {
                         // Once the command is out, m1n1 loads and starts the entry
@@ -125,6 +129,30 @@ fn start(executor: &Executor, device: &Device) -> Result<Started, String> {
 fn list(executor: &Executor, device: &Device) -> Result<(BootManager, Vec<Entry>), String> {
     let usb = crate::chain::start_m1n1(executor, device).map_err(|e| e.to_string())?;
     from_proxy(&usb)
+}
+
+/// The entries of the one device that waits in m1n1's proxy, read through
+/// the m1n1 that runs there (m1n1 tells no ECID: with two of them there
+/// is no saying which one the run is for). Where they can't be read or
+/// none can start, the device restarts into its own system, and the
+/// launch goes on from there with an m1n1 of its own.
+fn parked(listed: Result<Vec<orchard_usb::Device>, String>) -> Result<(BootManager, Vec<Entry>), String> {
+    let usb = the_parked(&listed?)?;
+    orchard_cache::note!("{} launcher: the device waits in m1n1's proxy; reading the entries", crate::install::stamp());
+    list_connected(&usb, Some("the m1n1 already running")).map_err(|e| {
+        restart_at(&usb);
+        format!("{e}; the device restarts into its own system")
+    })
+}
+
+/// The one device in m1n1's proxy among `listed`.
+fn the_parked(listed: &[orchard_usb::Device]) -> Result<orchard_usb::Device, String> {
+    let mut there = listed.iter().filter(|d| d.mode == orchard_usb::Mode::M1n1);
+    match (there.next(), there.next()) {
+        (Some(one), None) => Ok(one.clone()),
+        (None, _) => Err("the device is no longer in m1n1's proxy".into()),
+        (Some(_), Some(_)) => Err("more than one device waits in m1n1's proxy: unplug the others".into()),
+    }
 }
 
 /// The entries of a device this run brought to m1n1's proxy.
@@ -222,6 +250,20 @@ fn nothing_installed(answer: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A launch from the proxy goes to the one device m1n1 holds there:
+    /// none, or two of them, is said and nothing is opened.
+    #[test]
+    fn the_parked_device_is_the_only_one_in_the_proxy() {
+        use orchard_usb::Mode;
+        let device = |mode, location: &str| orchard_usb::Device { mode, system: None, location: location.into(), address: 1, product: None, identity: Default::default(), approval_pending: false };
+        let one = [device(Mode::Normal, "0x1"), device(Mode::M1n1, "0x2"), device(Mode::Dfu, "0x3")];
+        assert_eq!(the_parked(&one).unwrap().location, "0x2");
+        assert!(the_parked(&one[..1]).unwrap_err().contains("no longer in m1n1's proxy"));
+        let two = [device(Mode::M1n1, "0x2"), device(Mode::M1n1, "0x4")];
+        assert!(the_parked(&two).unwrap_err().contains("more than one"));
+        assert!(parked(Err("USB can't be listed".into())).is_err_and(|e| e == "USB can't be listed"));
+    }
 
     #[test]
     fn entries_none_can_start_say_why_and_which_m1n1() {

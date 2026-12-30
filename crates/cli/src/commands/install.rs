@@ -367,6 +367,8 @@ pub(super) fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &Tool
         settles_storage: false,
         leaves_recovery: false,
         reconnects: false,
+        leaves_proxy: false,
+        quiet_fetches: false,
     }))
 }
 

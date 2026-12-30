@@ -708,6 +708,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::RestartStream
                     | Effect::ListEntries(_)
                     | Effect::BootEntry(_)
+                    | Effect::LeaveProxy(_)
                     | Effect::PrepareRecovery(_)
                     | Effect::RestartFromRecovery(_)
                     | Effect::EnterRecovery(_)
@@ -805,14 +806,26 @@ impl<O: Observer> Driver<O> {
                     if let Some(device) = next.state.device() {
                         // Asked to list, or for one entry: the computer picks.
                         // Else m1n1 starts the system by itself.
-                        let job = match next.ask_entry {
-                            true => crate::launcher::Job::List(device.clone()),
-                            false => crate::launcher::Job::Start(device.clone()),
+                        // In m1n1's proxy already: nothing is sent to it,
+                        // its entries are read through the m1n1 that runs.
+                        let parked = next.at.as_ref().is_some_and(|(id, mode)| *id == device.id && *mode == orchard_flow::UsbMode::M1n1);
+                        let job = match (parked, next.ask_entry) {
+                            (true, _) => crate::launcher::Job::Parked,
+                            (false, true) => crate::launcher::Job::List(device.clone()),
+                            (false, false) => crate::launcher::Job::Start(device.clone()),
                         };
                         drop(self.launcher_jobs.send(job));
                     }
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
+                // Nothing is started after all: out of m1n1's proxy, and
+                // heard before the run ends (the restart sends no answer).
+                Effect::LeaveProxy(_) => {
+                    let (done, out) = mpsc::channel();
+                    if self.launcher_jobs.send(crate::launcher::Job::Leave(done)).is_ok() {
+                        let _ = out.recv_timeout(Duration::from_secs(10));
+                    }
+                }
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
                 // The silent device at this port, reconnected without a hand
                 // on the cable. Looked at again first: only while it is
@@ -1189,6 +1202,8 @@ impl<O: Observer> Driver<O> {
         // Since when the flow's device is off USB during its start
         // (Flow::away_timer).
         let mut away: Option<Instant> = None;
+        // Which of the flow's waits for Allow runs, and since when.
+        let mut held_for: Option<(&'static str, Instant)> = None;
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
@@ -1202,6 +1217,12 @@ impl<O: Observer> Driver<O> {
                 }
             }
             // How long the device has been off USB during its start.
+            // How long macOS has held a device back (Flow::held_timer).
+            if named_timer_due(&mut held_for, flow.held_timer(), Instant::now()) {
+                flow = self.feed(flow, Event::HeldLong);
+                // The wait that follows runs from the same moment.
+                named_timer_due(&mut held_for, flow.held_timer(), Instant::now());
+            }
             match flow.away_timer() {
                 Some(after) if away.get_or_insert_with(Instant::now).elapsed() >= after => {
                     away = None;
@@ -1773,6 +1794,58 @@ mod settled_tests {
         assert_eq!(second, ports(&["0x1"]));
         let gone = still_settled(Some(second), ports(&[]));
         assert!(still_settled(Some(gone), ports(&["0x1"])).is_empty());
+    }
+}
+
+/// A timer the flow names (`Flow::held_timer`): started when its name
+/// first shows or changes, due once when its time is over, and dropped
+/// when the flow names none. True when it is due now.
+fn named_timer_due(running: &mut Option<(&'static str, Instant)>, timer: Option<(&'static str, Duration)>, now: Instant) -> bool {
+    let Some((name, after)) = timer else {
+        *running = None;
+        return false;
+    };
+    match *running {
+        Some((known, since)) if known == name => {
+            let due = now.duration_since(since) >= after;
+            if due {
+                *running = None;
+            }
+            due
+        }
+        _ => {
+            *running = Some((name, now));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+
+    /// The flow's waits for Allow, on the driver's clock: 15 s, then the
+    /// rest of the 120 s, each said once; nothing once nothing is held back.
+    #[test]
+    fn the_held_back_timers_are_due_once_each_and_start_anew() {
+        let mut flow = Flow::new();
+        let mut running = None;
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut said = Vec::new();
+        flow = orchard_flow::step(App::Installer, flow, Event::HeldBack(true)).0;
+        for second in 0..200 {
+            // Allow is clicked at 150 s, and macOS asks again at 160 s.
+            if second == 150 || second == 160 {
+                flow = orchard_flow::step(App::Installer, flow, Event::HeldBack(second == 160)).0;
+            }
+            if named_timer_due(&mut running, flow.held_timer(), at(second)) {
+                flow = orchard_flow::step(App::Installer, flow, Event::HeldLong).0;
+                named_timer_due(&mut running, flow.held_timer(), at(second));
+                said.push((second, flow.held_long, flow.held_over));
+            }
+        }
+        assert_eq!(said, [(15, true, false), (120, true, true), (175, true, false)]);
     }
 }
 
