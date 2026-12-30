@@ -2340,11 +2340,51 @@ impl Flow {
     /// was fetched ahead for a choice not made yet, and the error over the
     /// list would keep the user from choosing another channel or system.
     /// Continue with that choice shows it.
+    ///
+    /// Never the ramdisk route's files: they are fetched ahead of a start
+    /// that fetches what it lacks itself, and says itself why it can't.
     pub fn failed_asset(&self) -> Option<(assets::Asset, Cause, &str)> {
         if matches!(self.state, State::ChooseSystem { .. }) {
             return None;
         }
-        self.assets.failed()
+        self.failed_among(&assets::ALL)
+    }
+
+    /// The first of `assets` that failed and is the person's to hear of:
+    /// not the ramdisk route's files, and not one that failed quietly.
+    fn failed_among(&self, assets: &[Asset]) -> Option<(assets::Asset, Cause, &str)> {
+        assets.iter().filter(|a| **a != Asset::Ramdisk && !self.quiet_failed.contains(a)).find_map(|&a| match self.assets.get(a) {
+            AssetState::Failed(cause, reason) => Some((a, *cause, reason.as_str())),
+            _ => None,
+        })
+    }
+
+    /// The files the present step waits for: the start under way can't go
+    /// on without them, or the install can't be written. Empty wherever
+    /// the run goes on without any (a question, a round into DFU mode, a
+    /// resize): what is fetched meanwhile is fetched ahead.
+    pub fn step_waits_for(&self) -> Vec<Asset> {
+        let mut waits: Vec<Asset> = match &self.state {
+            State::WaitingForIpados { .. } if self.helper() == Some(Helper::Ramdisk) => vec![Asset::Palera1n, Asset::Ramdisk],
+            State::WaitingForIpados { .. } => vec![Asset::Palera1n, Asset::Overlay],
+            State::CreateAccount { .. } | State::Installing { .. } => {
+                vec![Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage]
+            }
+            State::Launching { .. } => vec![Asset::Palera1n, Asset::Chain],
+            _ => Vec::new(),
+        };
+        // A start or a write held back until its files are here.
+        let held: &[Asset] = match (self.boot_waiting.is_some(), self.write_waiting || self.start_waiting.is_some()) {
+            (true, _) => &[Asset::Palera1n, Asset::Overlay],
+            (false, true) => &[Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage],
+            (false, false) => &[],
+        };
+        for asset in held {
+            if !waits.contains(asset) {
+                waits.push(*asset);
+            }
+        }
+        waits
     }
 
     /// The first system of the list `device` can install.
@@ -2782,7 +2822,7 @@ impl Flow {
     /// [`Options::quiet_fetches`] asks this in place of
     /// [`Flow::failed_asset`].
     pub fn waited_failure(&self) -> Option<(assets::Asset, Cause, &str)> {
-        None
+        self.failed_among(&self.step_waits_for())
     }
 
     /// How long the device may stay off USB from now before the runtime
@@ -3060,9 +3100,12 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let screen = flow.screen(app);
     let on_form = matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. });
     let options_done = matches!(event, Event::OptionsDone);
-    // A sighting can change the route in effect (the device turns up in
-    // pwned DFU mode, or says which iOS it runs): what it was before.
-    let sighted = matches!(event, Event::Attached { .. }).then(|| flow.route_key(app));
+    let options_open = matches!(event, Event::SetOptions(_));
+    // A step can change the route in effect (the device turns up in
+    // pwned DFU mode, or says which iOS it runs; the launcher goes on
+    // from recovery mode by the patched iBSS): what it was before. The
+    // Options' own changes wait for their Done.
+    let sighted = (!options_open).then(|| flow.route_key(app));
     let approved_before = ApprovedBefore::of(&flow, &event);
     let (flow, mut effects) = step_screens(app, flow, event);
     // Skip recovery is the Options' of one screen: it goes with it.
@@ -3070,10 +3113,11 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     settle_storage(app, &mut flow, &mut effects);
     approved_before.settle(&mut flow, &mut effects);
     let route_changed = options_done || sighted.is_some_and(|before| before != flow.route_key(app));
-    route_files(app, &mut flow, &mut effects, route_changed);
+    route_files(app, &mut flow, &mut effects, route_changed, !options_open);
     if flow.options.skip_recovery && flow.screen(app) != screen {
         flow.options.skip_recovery = false;
     }
+    settle_quiet(&mut flow, &mut effects);
     keep_answered(&mut flow, on_form);
     // What a running Linux asks or refuses belongs to the round that
     // found it running; its name, to the device while it runs it.
@@ -3097,6 +3141,27 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.away_long = false;
     }
     (flow, effects)
+}
+
+/// The files that failed with nothing waiting for them
+/// (`Flow::quiet_failed`): one that a step has come to wait for is fetched
+/// again, once, and a failure from then on is the person's; one that was
+/// put back or asked for again meanwhile is no longer held.
+fn settle_quiet(flow: &mut Flow, effects: &mut Vec<Effect>) {
+    if flow.quiet_failed.is_empty() {
+        return;
+    }
+    let waits = flow.step_waits_for();
+    for asset in std::mem::take(&mut flow.quiet_failed) {
+        match flow.assets.get(asset) {
+            AssetState::Failed(..) if waits.contains(&asset) => {
+                flow.assets.set(asset, AssetState::NotStarted);
+                effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
+            }
+            AssetState::Failed(..) => flow.quiet_failed.push(asset),
+            _ => {}
+        }
+    }
 }
 
 /// The account form opened anew for the device an account was given for
@@ -3963,6 +4028,10 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::AssetFailed(asset, cause, reason) => {
             flow.assets.set(asset, AssetState::Failed(cause, reason));
+            // Nothing waits for it: quiet, and fetched again once a step does.
+            if flow.options.quiet_fetches && !flow.step_waits_for().contains(&asset) && !flow.quiet_failed.contains(&asset) {
+                flow.quiet_failed.push(asset);
+            }
             return (flow, out);
         }
         Event::RetryAssets => {
@@ -4438,7 +4507,7 @@ fn first_route_files(app: App, flow: &mut Flow, out: &mut Vec<Effect>) {
 ///
 /// A round into DFU mode for the split begins: the overlay, which the
 /// start of iPadOS waits for.
-fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, route_changed: bool) {
+fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, route_changed: bool, settle_ramdisk: bool) {
     if flow.assets.tools_for.is_none() || flow.state.device().is_none() || matches!(flow.state, State::Unsupported { .. }) {
         return;
     }
@@ -4471,6 +4540,13 @@ fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, route_chang
         }
     }
     let mut fetch = |flow: &mut Flow, asset: Asset| effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
+    // The ramdisk route's files are under way for as long as it is the
+    // helper in effect: put back by whatever replaced what they were for
+    // (the unit as another board, a channel with another orchard), they
+    // are asked for again here. Not while the Options are open: Done does.
+    if settle_ramdisk && helper == Some(Helper::Ramdisk) {
+        fetch(flow, Asset::Ramdisk);
+    }
     // (An app is on the device while iOS runs: no round, no overlay.)
     let splits = matches!(&flow.state, State::DfuAgain { why, .. } if !why.installs());
     if splits && matches!(helper, Some(Helper::Palera1n | Helper::Checkra1n)) {

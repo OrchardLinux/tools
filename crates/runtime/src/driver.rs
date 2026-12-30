@@ -668,10 +668,9 @@ impl<O: Observer> Driver<O> {
         }
         // The Options' "Orchard version": what is fetched from here on is that Orchard's.
         self.executor.set_orchard(&next.options.orchard);
-        // Whether the ramdisk route is the helper in effect: its files are
-        // fetched for as long as it is.
-        let installs = next.app_for(self.app) == App::Installer;
-        self.executor.want_ramdisk(installs && next.helper() == Some(orchard_flow::Helper::Ramdisk), self.ramdisk_files.as_deref());
+        // The ramdisk route's files are fetched for as long as the flow
+        // holds them as asked for.
+        self.executor.want_ramdisk(wants_ramdisk(&next), self.ramdisk_files.as_deref());
         // One piece of work on a device at a time: the device the flow
         // works on is held before anything is done to it. One that another
         // orchard holds is left to it: nothing is sent to it, and the
@@ -1797,6 +1796,15 @@ mod settled_tests {
     }
 }
 
+/// Whether the ramdisk route's files are wanted: for as long as the flow
+/// holds them as asked for (under way, here, or failed), and not by
+/// whether a helper is in effect at this moment. A device that drops off
+/// USB has no helper for a step, and its files are still on their way: a
+/// fetch ended there said nothing, and the flow waited for it for good.
+fn wants_ramdisk(flow: &Flow) -> bool {
+    flow.assets.ramdisk != orchard_flow::assets::AssetState::NotStarted
+}
+
 /// A timer the flow names (`Flow::held_timer`): started when its name
 /// first shows or changes, due once when its time is over, and dropped
 /// when the flow names none. True when it is due now.
@@ -1823,6 +1831,33 @@ fn named_timer_due(running: &mut Option<(&'static str, Instant)>, timer: Option<
 #[cfg(test)]
 mod timer_tests {
     use super::*;
+
+    /// The ramdisk route's files stay wanted across a drop-off on Found
+    /// (no helper for a step), and are dropped with another helper chosen.
+    #[test]
+    fn the_ramdisk_files_stay_wanted_while_the_flow_holds_them() {
+        use orchard_flow::{step, Helper, UsbMode};
+        let app = App::Installer;
+        let options = orchard_flow::Options { recommend_named: true, wait_for_start: true, settles_storage: true, ..Default::default() };
+        let mut device = crate::demo::device();
+        device.os = orchard_flow::OsVersion::Exact(orchard_flow::Version(16, 5, 0));
+        device.routes.access.insert(0, orchard_flow::Access { named: true, helper: Helper::Ramdisk, versions: vec![(orchard_flow::Version(12, 0, 0), None)] });
+        let mut flow = Flow { options: options.clone(), ..Flow::new() };
+        assert!(!wants_ramdisk(&flow));
+        for event in [Event::Started, Event::Attached { device: device.clone(), mode: UsbMode::Normal }] {
+            flow = step(app, flow, event).0;
+        }
+        assert_eq!(flow.helper(), Some(Helper::Ramdisk));
+        assert!(wants_ramdisk(&flow));
+        flow = step(app, flow, Event::Detached { id: device.id.clone() }).0;
+        assert!(flow.helper().is_none() && wants_ramdisk(&flow), "off USB: no helper, and still wanted");
+        flow = step(app, flow, Event::Attached { device, mode: UsbMode::Dfu }).0;
+        assert!(wants_ramdisk(&flow));
+        for event in [Event::SetOptions(orchard_flow::Options { helper: Some(Helper::Palera1n), ..options }), Event::OptionsDone] {
+            flow = step(app, flow, event).0;
+        }
+        assert!(!wants_ramdisk(&flow));
+    }
 
     /// The flow's waits for Allow, on the driver's clock: 15 s, then the
     /// rest of the 120 s, each said once; nothing once nothing is held back.
