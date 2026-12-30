@@ -189,7 +189,7 @@ fn the_disk_file_is_taken_as_disk_does() {
     let (flow, e) = steps(found(phone32(), UsbMode::PwnedDfu), vec![Event::UseDiskFile]);
     assert_eq!(e, vec![Effect::UseDiskFile, Effect::BootInstallEnv(phone32().id)]);
     assert!(flow.disk_install && flow.agreed.is_none() && matches!(flow.state, State::CreateAccount { env: None, .. }), "{:?}", flow.state);
-    assert_eq!(flow.ctx().disk, true);
+    assert!(flow.ctx().disk);
     // From iOS: the round into DFU mode for the install, as after Skip.
     let (flow, e) = steps(found(ipad(), UsbMode::Normal), vec![Event::UseDiskFile]);
     assert_eq!(e.first(), Some(&Effect::UseDiskFile));
