@@ -40,13 +40,16 @@ fn run(command: &mut Command) -> bool {
 /// The clone has every commit and tag (a version is described from them)
 /// and fetches file contents only as they are checked out.
 pub fn checkout(store: &Store, name: &str, say: &dyn Fn(&str)) -> Result<Checkout> {
+    checkout_from(store, name, &url(name), say)
+}
+
+fn checkout_from(store: &Store, name: &str, url: &str, say: &dyn Fn(&str)) -> Result<Checkout> {
     let directory = store.dir().join("checkouts");
     std::fs::create_dir_all(&directory).context(directory.display())?;
     let path = directory.join(name);
     let held = lock(&directory.join(format!("{name}.lock")), true, &|| {
         say(&format!("Waiting for another build to finish with {} ...", path.display()));
     })?;
-    let url = url(name);
     if !path.join(".git").exists() {
         say(&format!("Cloning OrchardLinux/{name} (main) into {}", path.display()));
         let temporary = tempfile::Builder::new()
@@ -55,14 +58,21 @@ pub fn checkout(store: &Store, name: &str, say: &dyn Fn(&str)) -> Result<Checkou
             .context(directory.display())?;
         let clone = temporary.path().join(name);
         let cloned = run(Command::new("git")
-            .args(["clone", "-q", "--filter=blob:none", "--single-branch", "--branch", "main", &url])
+            .args(["clone", "-q", "--filter=blob:none", "--single-branch", "--branch", "main", url])
             .arg(&clone));
         if !cloned {
             return Err(Error::new(Code::Network, format!("git could not clone {url}"))
                 .hint(format!("connect to the network once, or put a checkout of OrchardLinux/{name} beside the tree")));
         }
         std::fs::rename(&clone, &path).context(path.display())?;
-    } else if run(Command::new("git").arg("-C").arg(&path).args(["fetch", "-q", "--tags", "origin", "main"])) {
+    } else if run(Command::new("git")
+        .arg("-C")
+        .arg(&path)
+        // --force: the distribution moves some tags (dev, nightly) with
+        // every dev build, and git refuses to move a tag it has already
+        // fetched without it, which fails the whole fetch.
+        .args(["fetch", "-q", "--force", "--tags", "origin", "main"]))
+    {
         let moved = run(Command::new("git")
             .arg("-C")
             .arg(&path)
@@ -81,4 +91,46 @@ pub fn checkout(store: &Store, name: &str, say: &dyn Fn(&str)) -> Result<Checkou
 /// Whether `path` is one of these checkouts.
 pub fn is_cached(store: &Store, path: &Path) -> bool {
     path.starts_with(store.dir().join("checkouts"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::tests::{advance, upstream};
+    use std::cell::RefCell;
+
+    fn tag(url: &str, name: &str) {
+        let source = Path::new(url.trim_start_matches("file://"));
+        git(source, &["tag", "-f", name], &[]).unwrap();
+    }
+
+    #[test]
+    fn a_moved_tag_upstream_still_brings_the_newest_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, first) = upstream(dir.path());
+        tag(&url, "dev");
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let said = RefCell::new(Vec::<String>::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let made = checkout_from(&store, "demo", &url, &say).unwrap();
+        assert_eq!(git(&made.path, &["rev-parse", "HEAD"], &[]).unwrap(), first);
+        assert_eq!(git(&made.path, &["rev-parse", "dev^{commit}"], &[]).unwrap(), first);
+        drop(made);
+        // The distribution's dev build moves its tag to the new main.
+        let second = advance(&url);
+        tag(&url, "dev");
+        said.borrow_mut().clear();
+        let made = checkout_from(&store, "demo", &url, &say).unwrap();
+        assert_eq!(git(&made.path, &["rev-parse", "HEAD"], &[]).unwrap(), second);
+        assert_eq!(git(&made.path, &["rev-parse", "dev^{commit}"], &[]).unwrap(), second);
+        assert!(!said.borrow().iter().any(|line| line.contains("Could not reach")), "{:?}", said.borrow());
+        drop(made);
+        // Without the network the checkout already there is used.
+        git(&store.dir().join("checkouts/demo"), &["remote", "set-url", "origin", "file:///nonexistent/demo.git"], &[])
+            .unwrap();
+        said.borrow_mut().clear();
+        let made = checkout_from(&store, "demo", &url, &say).unwrap();
+        assert_eq!(git(&made.path, &["rev-parse", "HEAD"], &[]).unwrap(), second);
+        assert!(said.borrow().iter().any(|line| line.contains("Could not reach")), "{:?}", said.borrow());
+    }
 }
