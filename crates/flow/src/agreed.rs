@@ -64,6 +64,21 @@ pub struct Approval {
     pub place: Option<Layout>,
 }
 
+/// What the helper on the device may change of its storage: the one value
+/// the companion's worker is handed. A split erases whatever the layout
+/// lists after the device's own system, so it is bound to the device and
+/// to the layout it was confirmed on, exactly as it was shown; the worker
+/// refuses where the device it is connected to or the layout it holds is
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitApproval {
+    pub device: DeviceId,
+    /// The layout a split, a resize or a snapshot's removal was confirmed
+    /// on. None: only a split that a restart interrupted may go on, which
+    /// names the storage it was approved on itself.
+    pub layout: Option<Layout>,
+}
+
 impl Whole {
     /// As named on a split screen: that reading is the helper's, which
     /// names partitions its own way, so they are named by size alone.

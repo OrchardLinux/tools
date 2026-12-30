@@ -374,6 +374,7 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         cache: options.cache.clone(),
         app_options: flow_options,
         approval: None,
+        split_approval: None,
         orchard_pinned: options.orchard_pinned,
         login: Default::default(),
         checkra1n: Default::default(),
@@ -557,6 +558,8 @@ struct Driver<O: Observer> {
     app_options: orchard_flow::Options,
     /// What the install worker was last handed (`Flow::approval`).
     approval: Option<orchard_flow::agreed::Approval>,
+    /// What the companion's worker was last handed (`Flow::split_approval`).
+    split_approval: Option<orchard_flow::agreed::SplitApproval>,
     /// An Apple sign-in that waits for its code.
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
@@ -648,6 +651,12 @@ impl<O: Observer> Driver<O> {
         // (the device, what goes, the layout written on), never a switch.
         // An approved whole disk is there before the install system shows
         // up, so the worker's first look is held against it.
+        // Likewise what the helper may change of it, for the companion's worker.
+        let split = next.split_approval.as_deref().cloned();
+        if split != self.split_approval {
+            self.split_approval = split.clone();
+            let _ = self.companion_jobs.send(CompanionJob::Approved(split));
+        }
         let approval = next.approval.as_deref().cloned();
         if approval != self.approval {
             self.approval = approval.clone();

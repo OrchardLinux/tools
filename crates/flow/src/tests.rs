@@ -6509,13 +6509,156 @@ fn an_approval_names_the_device_the_layout_and_what_goes() {
     assert_eq!(flow.approval.as_deref().map(|a| (&a.device, &a.whole, a.place.as_ref())), Some((&ipad6().id, &None, Some(&shown))));
 }
 
-/// Over random sequences of everything a frontend, USB and the workers can
-/// send, with two devices and several disks: nothing is written, and no
-/// whole disk is handed to the worker, but for a layout that was shown and
-/// approved for that device.
+/// Recheck 1. "Erase iPadOS" approved in the install system, then "Start
+/// over" before the all-room reading arrives: the approval is void, and
+/// the reading that was made under it is nobody's. The worker, told that
+/// the approval is gone, reads the disk again as it is.
+#[test]
+fn recheck_1_a_whole_reading_is_taken_only_under_its_approval() {
+    let read = |layout: Layout| Event::EnvRead { device: ipad6().id, layout };
+    let whole = |layout: Layout| Event::EnvReadWhole { device: ipad6().id, layout };
+    let (mut flow, _) = steps(App::Installer, vec![Event::Started, seen(ipad6(), UsbMode::Install)]);
+    for asset in assets::ALL {
+        flow.assets.set(asset, AssetState::Ready);
+    }
+    let (flow, _) = step(App::Installer, flow, read(disk(96, vec![], None)));
+    let (approved, _) = steps_in(App::Installer, flow, erase_from_found());
+    assert!(approved.whole_ipad && approved.approval.as_ref().is_some_and(|a| a.whole.is_some()));
+    assert!(matches!(approved.state, State::CreateAccount { env: None, .. }));
+    let (flow, _) = steps_in(App::Installer, approved.clone(), vec![Event::Timeout, Event::Retry]);
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Install, .. }) && !flow.whole_ipad && flow.approval.is_none(), "start over: void");
+    // The all-room reading made under the approval arrives late: dropped.
+    let all_room = disk(0, vec![], None);
+    let before = flow.clone();
+    let (flow, e) = step(App::Installer, flow, whole(all_room.clone()));
+    assert!(e.is_empty() && flow == before, "nothing is prepared on it, nothing approved");
+    // The worker's reading of the disk as it is: asked as ever.
+    let (flow, e) = step(App::Installer, flow, read(disk(96, vec![], None)));
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }) && !flow.whole_ipad);
+    assert!(e == vec![Effect::PrepareInstall] && flow.approval.as_deref().is_some_and(|a| a.whole.is_none()), "beside iOS, which stays");
+    // Under the approval it is taken, and the writes are for it.
+    let (flow, e) = step(App::Installer, approved.clone(), whole(all_room.clone()));
+    assert_eq!(e, vec![Effect::PrepareInstall]);
+    assert_eq!(flow.approval.as_deref().map(|a| (a.whole.is_some(), a.place.as_ref())), Some((true, Some(&all_room))));
+    // For another device never.
+    let (flow, e) = step(App::Installer, approved.clone(), Event::EnvReadWhole { device: ipad7().id, layout: all_room.clone() });
+    assert!(e.is_empty() && flow == approved);
+    // The variant: an agreement held on the first plain reading, and the
+    // same plain reading comes once more before the all-room one. It
+    // changes nothing: not void, not taken as a place.
+    let (agreed, _) = steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Normal), erase_from_found());
+    let (agreed, _) = into_dfu(agreed);
+    let plain = disk(128, vec![], None);
+    let (held, _) = step(App::Installer, agreed, read(plain.clone()));
+    assert!(held.whole_ipad);
+    let (again, e) = step(App::Installer, held.clone(), read(plain));
+    assert!(e.is_empty() && again == held, "a duplicate of the reading that held");
+    // Another plain reading than was named: void, asked, nothing written.
+    let (other, e) = step(App::Installer, held.clone(), read(disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1))));
+    assert!(!other.whole_ipad && other.approval.is_none() && other.storage_changed && !writes(&e));
+    // ... and the all-room reading made before that is dropped then too.
+    let before = other.clone();
+    let (other, e) = step(App::Installer, other, whole(all_room));
+    assert!(e.is_empty() && other == before);
+}
+
+/// Recheck 2. Install pressed while the files are still on their way: the
+/// approval stays the one Install was pressed on until the writes go out,
+/// in any program.
+#[test]
+fn recheck_2_install_pressed_while_downloading_keeps_its_approval() {
+    let l = disk(96, vec![], None);
+    for settles in [false, true] {
+        let options = Options { settles_storage: settles, ..Options::default() };
+        let (flow, _) = steps_in(App::Installer, Flow { options, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Install), Event::EnvRead { device: ipad6().id, layout: l.clone() }]);
+        let (mut flow, e) = steps_in(App::Installer, flow, vec![Event::EditAccount(account()), Event::Continue]);
+        assert!(e.is_empty() && flow.write_waiting && flow.start_waiting.is_some());
+        assert_eq!(flow.approval.as_ref().and_then(|a| a.place.clone()), Some(l.clone()), "approved as Install was pressed");
+        let mut sent = Vec::new();
+        for asset in assets::ALL {
+            // Whatever else happens meanwhile.
+            flow = steps_in(App::Installer, flow, vec![Event::InstallProgress(0), Event::HeldBack(false)]).0;
+            let (next, e) = step(App::Installer, flow, Event::AssetReady(asset));
+            if writes(&e) {
+                assert_eq!(next.approval.as_ref().and_then(|a| a.place.clone()), Some(l.clone()), "handed to the worker with the writes");
+            }
+            flow = next;
+            sent.extend(e);
+        }
+        assert!(sent.contains(&Effect::PrepareInstall) && sent.contains(&Effect::StartInstall(account())));
+        assert_eq!(flow.approval.as_ref().map(|a| (a.device.clone(), a.place.clone())), Some((ipad6().id, Some(l.clone()))), "and while it installs");
+    }
+}
+
+/// Recheck 3. A failed whole-disk install: Try again and DFU mode by hand
+/// both start from a choice.
+#[test]
+fn recheck_3_whatever_leaves_a_failed_install_voids_its_approval() {
+    let read = |layout: Layout| Event::EnvRead { device: ipad6().id, layout };
+    let (flow, _) = steps_in(App::Installer, settling(on(ipad6(), "16.5"), UsbMode::Normal), erase_from_found());
+    let (flow, _) = into_dfu(flow);
+    let (failed, _) = steps_in(App::Installer, flow, vec![read(disk(128, vec![], None)), Event::EnvReadWhole { device: ipad6().id, layout: disk(0, vec![], None) }, Event::InstallFinished { ok: false }]);
+    assert!(matches!(failed.state, State::InstallFailed { .. }) && failed.whole_ipad);
+    let (again, _) = step(App::Installer, failed.clone(), Event::Retry);
+    assert!(!again.whole_ipad && again.approval.is_none());
+    for mode in [UsbMode::Dfu, UsbMode::PwnedDfu] {
+        let (by_hand, e) = step(App::Installer, failed.clone(), seen(ipad6(), mode));
+        assert!(e.contains(&Effect::BootInstallEnv(ipad6().id)));
+        assert!(!by_hand.whole_ipad && by_hand.approval.is_none(), "{mode:?}");
+        // Its storage is then asked as it is.
+        let (asked, e) = step(App::Installer, by_hand, read(disk(128, vec![], None)));
+        assert!(matches!(asked.state, State::NotPrepared { .. }) && !writes(&e));
+    }
+}
+
+/// Recheck 4. The resize is bound like the install: the companion is
+/// handed the device and the layout that was confirmed, and a layout
+/// names its device.
+#[test]
+fn recheck_4_a_split_is_confirmed_for_a_device_and_a_layout() {
+    use agreed::SplitApproval;
+    let handed = |flow: &Flow| flow.split_approval.as_deref().cloned();
+    // Nothing before it is confirmed.
+    assert_eq!(handed(&split_flow(fresh())), None);
+    // In whole GB and in bytes: the layout the screen showed.
+    for size in [Event::SetOmarchySize(40), Event::SetIpadosBytes(60 * GB)] {
+        let (flow, e) = steps_in(App::Installer, split_flow(fresh()), vec![size, Event::Approve(true), Event::Continue]);
+        assert!(e.iter().any(|e| matches!(e, Effect::StartSplit { .. } | Effect::Resize { .. })));
+        assert_eq!(handed(&flow), Some(SplitApproval { device: ipad6().id, layout: Some(fresh()) }));
+        // While it splits; gone with the split's screens.
+        let (flow, _) = step(App::Installer, flow, Event::SplitFinished { ok: true });
+        assert_eq!(handed(&flow), None);
+    }
+    // Partitions that go: confirmed with the layout that lists them.
+    let (flow, _) = steps_in(App::Installer, split_flow(split_before()), vec![Event::Approve(true), Event::Continue, Event::Continue]);
+    assert_eq!(handed(&flow), Some(SplitApproval { device: ipad6().id, layout: Some(split_before()) }));
+    // A snapshot's removal: the layout that has it; the resize after it:
+    // the layout read without it.
+    let (flow, _) = steps_in(App::Installer, split_flow(held_layout()), vec![Event::MarkSnapshot(true), Event::SetIpadosBytes(30 * GB), Event::Approve(true), Event::Continue]);
+    assert_eq!(handed(&flow), Some(SplitApproval { device: ipad6().id, layout: Some(held_layout()) }));
+    let freed = Layout { ipados_floor_gb: 0, ipados_used_gb: 1, snapshot: None, ..held_layout() };
+    let (flow, e) = step(App::Installer, flow, Event::IpadosRead { device: ipad6().id, layout: freed.clone() });
+    assert_eq!(e, vec![Effect::Resize { ipados_bytes: 30 * GB }]);
+    assert_eq!(handed(&flow), Some(SplitApproval { device: ipad6().id, layout: Some(freed) }));
+    // A layout of another unit's helper changes nothing: not the screen,
+    // not the suggestion, not what was approved.
+    let chosen = steps_in(App::Installer, split_flow(fresh()), vec![Event::SetOmarchySize(40), Event::Approve(true)]).0;
+    let (flow, e) = step(App::Installer, chosen.clone(), Event::IpadosRead { device: ipad7().id, layout: split_before() });
+    assert!(e.is_empty() && flow == chosen);
+    // Its own, read anew, starts over unconfirmed.
+    let (flow, _) = step(App::Installer, chosen, Event::IpadosRead { device: ipad6().id, layout: split_before() });
+    assert!(matches!(&flow.state, State::ChooseSplit { layout, approved: false, .. } if *layout == split_before()) && handed(&flow).is_none());
+}
+
+/// Over random sequences of everything a frontend and USB can send, with
+/// two devices, disks that change, files that are slow, and the install's
+/// worker as a model with its own state (the approval it was last handed,
+/// readings made under it that arrive late, twice, or after it was
+/// withdrawn): nothing goes from a disk that a person didn't approve for
+/// that device, and an install that was approved isn't refused.
 #[test]
 fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
-    use agreed::{Agreed, Whole};
+    use agreed::{Agreed, Approval, Whole};
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -6528,6 +6671,22 @@ fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
             from[(self.next() % from.len() as u64) as usize].clone()
         }
     }
+    // The worker's rules, as runtime/install.rs has them (may_take_whole,
+    // derive, may_write), on the flow's layouts. What it reads of `truth`
+    // under the approval it holds: all room only as named, for its device.
+    fn reads(held: Option<&Approval>, device: &DeviceId, truth: &Layout) -> (Layout, bool) {
+        let named = held.filter(|a| a.device == *device).and_then(|a| a.whole.as_ref());
+        match named.is_some_and(|named| named.holds(truth)) {
+            true => (disk(0, vec![], None), true),
+            false => (truth.clone(), false),
+        }
+    }
+    // What it writes on: what it reads right now under the approval it
+    // holds right now, and only if that is the layout approved.
+    fn writes_on(held: Option<&Approval>, device: &DeviceId, truth: &Layout) -> Option<(Layout, bool)> {
+        let (layout, whole) = reads(held, device, truth);
+        held.is_some_and(|a| a.device == *device && a.place.as_ref() == Some(&layout)).then_some((layout, whole))
+    }
     let devices = [on(ipad6(), "16.5"), on(ipad7(), "16.5")];
     let disks = [
         disk(128, vec![], None),
@@ -6538,28 +6697,53 @@ fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
         disk(0, vec![], None),
         Layout { goes: None, ..disk(96, vec![part("BOOT", 1), part("Debian", 31)], Some(1)) },
     ];
-    let modes = [UsbMode::Normal, UsbMode::Dfu, UsbMode::PwnedDfu, UsbMode::Recovery, UsbMode::Install, UsbMode::Installed];
-    let mut written = 0;
-    let mut wholes = 0;
-    for seed in 1..=400u64 {
+    let modes = [UsbMode::Normal, UsbMode::Dfu, UsbMode::PwnedDfu, UsbMode::Recovery, UsbMode::Install, UsbMode::Install, UsbMode::Installed];
+    let (mut written, mut erased_whole, mut refused, mut waited, mut late) = (0, 0, 0, 0, 0);
+    for seed in 1..=600u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let options = Options { settles_storage: seed % 2 == 0, restart_linux: seed % 2 == 0, wait_for_start: seed % 3 == 0, only_room: seed % 29 == 0, ..Options::default() };
-        let only_room = options.only_room;
+        let (only_room, slow_files) = (options.only_room, seed % 4 == 1 || seed % 5 == 1);
         let (mut flow, _) = steps_in(App::Installer, Flow { options, ..Flow::new() }, vec![Event::Started]);
+        // The disks as they really are.
+        let mut truth: std::collections::BTreeMap<String, Layout> = devices.iter().map(|d| (d.id.0.clone(), rng.of(&disks))).collect();
+        // The worker: the approval it was last handed, the device it is
+        // open on, the readings it made that are still on their way.
+        let mut held: Option<Approval> = None;
+        let mut open: Option<DeviceId> = None;
+        let mut on_their_way: Vec<Event> = Vec::new();
         // What a person approved: an erase on a form's reading, a place on
         // a running Linux's reading, the whole disk with what was named.
         let mut erase: Option<(DeviceId, Layout)> = None;
         let mut place: Option<(DeviceId, Agreed)> = None;
         let mut whole: Option<(DeviceId, Whole, bool)> = None;
-        // The last reading each device's install system sent.
-        let mut read: std::collections::BTreeMap<String, Layout> = Default::default();
+        // The layout Install was pressed on, while it installs.
+        let mut pressed_on: Option<Layout> = None;
         let mut trail = Vec::new();
+        // Some runs begin where the rare ways begin, and go on at random:
+        // the install system up and read, then "Erase iPadOS" approved
+        // there, or Install pressed while its files still download.
+        let mut first: std::collections::VecDeque<u64> = match seed % 5 {
+            0 => vec![100, 19, 22, 11, 12, 13],
+            1 => vec![100, 19, 22, 18, 4],
+            _ => vec![],
+        }
+        .into();
+        let mut files = 0;
         for _ in 0..300 {
-            for asset in assets::ALL {
-                flow.assets.set(asset, AssetState::Ready);
+            if !slow_files {
+                for asset in assets::ALL {
+                    flow.assets.set(asset, AssetState::Ready);
+                }
             }
-            let device = rng.of(&devices);
-            let event = match rng.next() % 30 {
+            let scripted = !first.is_empty();
+            let device = if scripted { devices[0].clone() } else { rng.of(&devices) };
+            let event = match first.pop_front().unwrap_or_else(|| rng.next() % 36) {
+                100 => seen(device.clone(), UsbMode::Install),
+                // Slow files come one by one.
+                32 | 35 if slow_files => {
+                    files += 1;
+                    Event::AssetReady([Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage][files % 4])
+                }
                 0..=2 => seen(device.clone(), rng.of(&modes)),
                 3 => Event::Detached { id: device.id.clone() },
                 4..=7 => Event::Continue,
@@ -6574,18 +6758,40 @@ fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
                 16 => Event::Retry,
                 17 => Event::Timeout,
                 18 => Event::EditAccount(account()),
-                19..=21 => Event::EnvRead { device: device.id.clone(), layout: rng.of(&disks) },
-                22 => Event::StorageOf { device: device.id.clone(), layout: Some(rng.of(&disks)) },
-                23 => Event::IpadosReady { layout: rng.of(&[fresh(), split_before()]) },
-                24 => Event::ChainFailed("no".into()),
-                25 => Event::InstallFinished { ok: false },
-                26 => Event::AccountNeeded,
-                27 => Event::ChooseDevice(device.id.clone()),
-                28 => Event::SetOptions(Options { helper: rng.of(&[None, Some(Helper::Dopamine)]), start: rng.of(&[None, Some(Start::Palera1n)]), ..Options::default() }),
+                // The worker reads the disk it is open on, under what it
+                // holds; the reading is on its way.
+                19..=21 => {
+                    if let Some(id) = &open {
+                        let (layout, as_whole) = reads(held.as_ref(), id, &truth[&id.0]);
+                        on_their_way.push(if as_whole { Event::EnvReadWhole { device: id.clone(), layout } } else { Event::EnvRead { device: id.clone(), layout } });
+                    }
+                    continue;
+                }
+                // A reading arrives: the oldest, any, or one once more.
+                22..=24 if !on_their_way.is_empty() => {
+                    let at = if scripted { 0 } else { (rng.next() % on_their_way.len() as u64) as usize };
+                    late += usize::from(at + 1 < on_their_way.len());
+                    if rng.next() % 4 == 0 { on_their_way[at].clone() } else { on_their_way.remove(at) }
+                }
+                25 => Event::StorageOf { device: device.id.clone(), layout: Some(truth[&device.id.0].clone()) },
+                26 => Event::IpadosRead { device: device.id.clone(), layout: rng.of(&[fresh(), split_before()]) },
+                27 => Event::ChainFailed("no".into()),
+                28 => Event::InstallFinished { ok: false },
+                29 => Event::AccountNeeded,
+                30 => Event::ChooseDevice(device.id.clone()),
+                31 => Event::SetOptions(Options { helper: rng.of(&[None, Some(Helper::Dopamine)]), start: rng.of(&[None, Some(Start::Palera1n)]), ..Options::default() }),
+                32 => Event::AssetReady(rng.of(&assets::ALL)),
+                // The disk is another one now (written from elsewhere).
+                33 if rng.next() % 3 == 0 => {
+                    truth.insert(device.id.0.clone(), rng.of(&disks));
+                    continue;
+                }
+                // Another unit's install system says something.
+                34 => Event::EnvRead { device: DeviceId("0xFFFF".into()), layout: rng.of(&disks) },
                 _ => Event::SplitFinished { ok: true },
             };
             trail.push(format!("{event:?}"));
-            let said = |what: &str| format!("seed {seed}: {what}\n  after {}", trail[trail.len().saturating_sub(12)..].join("\n        "));
+            let said = |what: &str| format!("seed {seed}: {what}\n  after {}", trail[trail.len().saturating_sub(14)..].join("\n        "));
             // The model: what the person's events approve on this screen.
             let on = flow.state.device().map(|d| d.id.clone());
             match (&event, &flow.state) {
@@ -6607,29 +6813,45 @@ fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
                 }
                 _ => {}
             }
-            if let Event::EnvRead { device, layout } = &event {
-                read.insert(device.0.clone(), layout.clone());
-                // An agreed whole disk is verified by a reading of this
-                // device that is what was named.
+            let reading = match &event {
+                Event::EnvRead { device, layout } | Event::EnvReadWhole { device, layout } => Some((device.clone(), layout.clone(), matches!(event, Event::EnvReadWhole { .. }))),
+                _ => None,
+            };
+            if let Some((device, layout, false)) = &reading {
+                // An agreed whole disk is verified by a plain reading of
+                // this device that is what was named.
                 if let Some((id, named, verified)) = whole.as_mut() {
                     if id == device && on.as_ref() == Some(device) && named.holds(layout) {
                         *verified = true;
                     }
                 }
             }
+            let before = flow.clone();
             let shown_before = super::env_shown(&flow.state).cloned();
             let was_failed = matches!(flow.state, State::InstallFailed { .. });
             let (next, effects) = step(App::Installer, flow, event.clone());
             flow = next;
+            // A reading is its device's, and a whole one its approval's.
+            if let Some((device, _, as_whole)) = &reading {
+                let taken = flow != before;
+                assert!(!taken || on.as_ref() == Some(device), "{}", said("a reading of another device was taken"));
+                let approved = before.whole_ipad && before.approval.as_deref().is_some_and(|a| a.device == *device && a.whole.is_some());
+                assert!(!taken || !as_whole || approved, "{}", said("a reading made as all room was taken with no approval of the whole disk"));
+            }
             // A start from a choice voids what was approved before it.
+            let left_failed = was_failed && !matches!(flow.state, State::InstallFailed { .. });
             let choosing = matches!(flow.state, State::Connect | State::Several { .. } | State::Found { .. } | State::Unsupported { .. } | State::ChooseSplit { .. } | State::Splitting { .. } | State::SplitDone { .. } | State::WaitingForIpados { .. })
                 || matches!(flow.state, State::DfuAgain { why, .. } if !why.installs())
-                || (was_failed && matches!(event, Event::Retry));
+                || left_failed;
             if choosing {
                 (erase, whole) = (None, None);
                 if !matches!(flow.state, State::Found { confirm_skip: true, .. }) && matches!(flow.state, State::Connect | State::Several { .. } | State::Found { .. } | State::ChooseSplit { .. }) {
                     place = None;
                 }
+            }
+            match &flow.state {
+                State::Installing { .. } => pressed_on = pressed_on.or(shown_before.clone()),
+                _ => pressed_on = None,
             }
             let now = flow.state.device().map(|d| d.id.clone());
             let handed = flow.approval.as_deref();
@@ -6641,7 +6863,6 @@ fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
             //    device since the last choice, with exactly what was named,
             //    and (agreed unseen) after a reading that is what was named.
             if let Some(named) = handed.and_then(|a| a.whole.as_ref()) {
-                wholes += 1;
                 match &whole {
                     Some((id, approved, verified)) => {
                         assert_eq!((Some(id), approved), (now.as_ref(), named), "{}", said("the whole disk, not as it was approved"));
@@ -6652,36 +6873,63 @@ fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
             }
             let installing = matches!(flow.state, State::Installing { .. } | State::InstallFailed { .. } | State::Starting { .. });
             assert!(installing || flow.whole_ipad == handed.is_some_and(|a| a.whole.is_some()), "{}", said("the whole-disk switch without its approval"));
-            // 3. Writes: for the layout the screen shows, which is the last
-            //    reading of this device, and what it erases was approved
-            //    for this device on this layout (or is nothing at all).
+            // The driver: the approval reaches the worker before the step's
+            // effects. One whose whole disk came, went or changed makes it
+            // read again; what it read before stays on its way.
+            let whole_of = |a: Option<&Approval>| a.and_then(|a| a.whole.clone().map(|named| (a.device.clone(), named)));
+            let reread = whole_of(held.as_ref()) != whole_of(handed);
+            held = handed.cloned();
+            if let (Event::Attached { device, mode: UsbMode::Install }, true) = (&event, on.as_ref().is_none_or(|id| *id == device.id)) {
+                open = Some(device.id.clone());
+            }
+            if let (true, Some(id)) = (reread, &open) {
+                let (layout, as_whole) = reads(held.as_ref(), id, &truth[&id.0]);
+                on_their_way.push(if as_whole { Event::EnvReadWhole { device: id.clone(), layout } } else { Event::EnvRead { device: id.clone(), layout } });
+            }
+            // 3. Writes. The worker decides by its own state; whatever it
+            //    then takes from the disk as it really is was approved by a
+            //    person for this device, and an install approved on the
+            //    disk as it is isn't refused.
             let writing = effects.iter().any(|e| matches!(e, Effect::PrepareInstall | Effect::StartInstall(_)));
             if writing {
                 assert!(!only_room, "{}", said("a run that only makes room writes"));
-                written += 1;
-                let shown = super::env_shown(&flow.state).cloned().or(shown_before).unwrap_or_else(|| panic!("{}", said("written on no layout")));
                 let id = now.clone().unwrap_or_else(|| panic!("{}", said("written on no device")));
-                assert_eq!(handed.and_then(|a| a.place.as_ref()), Some(&shown), "{}", said("the worker is handed another layout than the one shown"));
+                let shown = super::env_shown(&flow.state).cloned().or(shown_before).or(pressed_on.clone()).unwrap_or_else(|| panic!("{}", said("written on no layout")));
+                waited += usize::from(slow_files && matches!(event, Event::AssetReady(_)));
                 // (A plan found written on the device has no reading here.)
                 if shown.total_gb > 0 {
-                    assert_eq!(read.get(&id.0), Some(&shown), "{}", said("written on another reading than this device's last"));
-                    let erased = shown.erased();
-                    let on_form = erase.as_ref().is_some_and(|(d, l)| *d == id && *l == shown);
-                    let agreed = place.as_ref().is_some_and(|(d, a)| *d == id && a.holds(&shown));
-                    assert!(erased.is_empty() || on_form || agreed, "{}", said(&format!("{erased:?} erased, and nobody approved that")));
-                    // An all-room reading with partitions gone is the
-                    // whole disk's: only with its approval.
-                    if shown.ipados_gb == 0 && handed.is_some_and(|a| a.whole.is_some()) {
-                        assert!(whole.is_some(), "{}", said("all room, unapproved"));
+                    let real = &truth[&id.0];
+                    match writes_on(held.as_ref(), &id, real) {
+                        Some((layout, true)) => {
+                            erased_whole += 1;
+                            assert!(whole.as_ref().is_some_and(|(d, named, verified)| *d == id && *verified && named.holds(real)), "{}", said(&format!("the own system and all of {real:?} goes, and nobody approved that")));
+                            assert_eq!(layout, shown, "{}", said("written on another layout than shown"));
+                        }
+                        Some((layout, false)) => {
+                            written += 1;
+                            assert_eq!(layout, shown, "{}", said("written on another layout than shown"));
+                            let gone = layout.erased();
+                            let on_form = erase.as_ref().is_some_and(|(d, l)| *d == id && *l == layout);
+                            let agreed = place.as_ref().is_some_and(|(d, a)| *d == id && a.holds(&layout));
+                            assert!(gone.is_empty() || on_form || agreed, "{}", said(&format!("{gone:?} erased, and nobody approved that")));
+                        }
+                        // Refused: right where the screen shows another
+                        // disk than there is now (a late or doubled
+                        // reading, a disk changed meanwhile). Never where
+                        // it shows the disk as the worker reads it.
+                        None => {
+                            refused += 1;
+                            assert_ne!(reads(held.as_ref(), &id, real).0, shown, "{}", said(&format!("the worker refuses an install on the disk as it is: handed {held:?}")));
+                        }
                     }
                 }
             }
             // An agreed place is used once.
-            if matches!(event, Event::EnvRead { ref device, .. } if now.as_ref() == Some(device)) && !matches!(flow.state, State::CreateAccount { erase_approved: true, .. }) {
+            if reading.as_ref().is_some_and(|(device, ..)| now.as_ref() == Some(device)) && flow != before && !matches!(flow.state, State::CreateAccount { erase_approved: true, .. }) {
                 place = None;
             }
         }
     }
-    // The sequences do get there.
-    assert!(written > 200 && wholes > 200, "{written} writes, {wholes} whole disks handed over");
+    // The sequences do get there, by every way.
+    assert!(written > 300 && erased_whole > 20 && refused > 20 && waited > 20 && late > 300, "{written} written, {erased_whole} whole disks, {refused} refused, {waited} after waiting for files, {late} late readings");
 }
