@@ -47,6 +47,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   mode; it ended with "no pongo device" when that took a moment. After 15
   seconds it says to plug the cable in again. `orchard resize` now also says
   so when the device doesn't come back by itself.
+- `orchard resize` and `install` say so when the device restarts into iOS
+  instead of the ramdisk; they waited for it until the time limit.
 - After a failed try into DFU mode nothing restarts into recovery mode before
   you press Enter.
 - A boot partition that lost its name shows by its partition's name, not as "NO NAME".

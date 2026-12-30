@@ -148,11 +148,14 @@ pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: D
     let socket = Path::new(usbmux::SOCKET);
     let until = Instant::now() + most;
     let (udid, mut client, ram_error, whole) = loop {
-        let restored = usbmux::devices(socket)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|d| d.usb)
-            .find(|d| is_ramdisk(socket, &d.udid));
+        let there: Vec<_> = usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).collect();
+        // The ramdisk's kernel stopped, and the device started its own
+        // system: no ramdisk comes any more. Nothing was written yet.
+        if there.iter().any(|d| lockdown::query_type(socket, &d.udid).is_ok_and(|kind| runs_ios(&kind, &device.id.0, || lockdown::ask(socket, &d.udid).ok()?.ecid))) {
+            orchard_cache::note!("ramdisk: the device answers as iOS again");
+            return Err(Error::new(Code::DeviceChanged, orchard_flow::for_device("Your iPad restarted into iPadOS")).hint("Nothing was changed."));
+        }
+        let restored = there.into_iter().find(|d| is_ramdisk(socket, &d.udid));
         let tried = restored.map(|d| (Client::connect_port(socket, &d.udid, orchard_boards::ramdisk::PROBE_PORT, &token), d.udid));
         match tried {
             Some((Ok((client, hello)), udid)) => {
@@ -358,6 +361,12 @@ pub fn is_ramdisk(socket: &Path, udid: &str) -> bool {
     lockdown::query_type(socket, udid).is_ok_and(|kind| kind == "com.apple.mobile.restored") || status(socket, udid).is_ok()
 }
 
+/// Whether what answers on usbmux as `kind` is iOS on the device `wanted`:
+/// another device's iOS, or Apple's restore ramdisk, is not.
+fn runs_ios(kind: &str, wanted: &str, ecid: impl FnOnce() -> Option<String>) -> bool {
+    kind == "com.apple.mobile.lockdown" && ecid().is_some_and(|ecid| crate::ecid_key(&ecid) == crate::ecid_key(wanted))
+}
+
 impl Client {
     /// Writes a file into the ramdisk program's folders, in pieces.
     pub fn put(&mut self, bytes: &[u8], remote: &str, mode: u32) -> Result<()> {
@@ -386,6 +395,15 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_this_devices_own_ios_ends_the_wait() {
+        let says = |ecid: &str| Some(ecid.to_owned());
+        assert!(super::runs_ios("com.apple.mobile.lockdown", "000000000000abcd", || says("abcd")));
+        assert!(!super::runs_ios("com.apple.mobile.lockdown", "000000000000abcd", || says("abce")));
+        assert!(!super::runs_ios("com.apple.mobile.lockdown", "000000000000abcd", || None));
+        assert!(!super::runs_ios("com.apple.mobile.restored", "000000000000abcd", || says("abcd")));
+    }
+
     #[test]
     fn another_installed_version_is_named_with_what_to_try() {
         let hint = super::mismatch("15.8.8", "15.3.1").unwrap();

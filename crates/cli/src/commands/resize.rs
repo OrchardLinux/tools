@@ -967,8 +967,8 @@ pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<Ended> {
         let _ = events.send(Event::IpadosReady { layout });
         while let Ok(job) = asked.recv() {
             match job {
-                Job::Split { omarchy_gb } => {
-                    let (before, target) = (u64::from(now) * gb, u64::from(total - omarchy_gb) * gb);
+                Job::Resize { ipados } => {
+                    let (before, target) = (u64::from(now) * gb, ipados);
                     for step in 0..=50u64 {
                         let measured = before - (before - target) * step / 50;
                         let _ = events.send(Event::SplitProgress(orchard_flow::SplitProgress { before_bytes: before, target_bytes: target, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None }));
@@ -976,7 +976,7 @@ pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<Ended> {
                     }
                     // The install finds the room that was made.
                     std::env::set_var("ORCHARD_DEMO_ENV", "fresh");
-                    std::env::set_var("ORCHARD_DEMO_ROOM", omarchy_gb.to_string());
+                    std::env::set_var("ORCHARD_DEMO_ROOM", ((u64::from(total) * gb - target) / gb).to_string());
                     let _ = events.send(Event::SplitFinished { ok: true });
                 }
                 Job::Restart(done) => drop(done.send(true)),
@@ -1141,6 +1141,19 @@ pub(super) fn guard_interrupt() {
 mod route_choice_tests {
     use super::{route_choices, route_names};
     use orchard_flow::{Access, Device, DeviceId, Helper, Model, OsVersion, Routes, Sequence, Start, Support, Version};
+    /// The demo's device knows the jobs the resize sends: it stood at
+    /// "Resizing" for good when one was new to it.
+    #[test]
+    fn the_demo_resizes_to_the_end() {
+        let ui = super::Ui::start("orchard install", true);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let wanted = super::Wanted { files: None, pongo: None, wait: 0, timeout: 0, size: Some(64), erase_linux: false, remove_snapshot: false, adds: None, erases: None };
+            done.send(super::pretend(&ui, &wanted, "iPadOS").is_ok())
+        });
+        assert!(ended.recv_timeout(std::time::Duration::from_secs(40)).expect("it stands still"));
+    }
+
 
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
