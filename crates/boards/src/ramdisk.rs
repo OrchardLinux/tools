@@ -197,8 +197,10 @@ fn unpack(packed: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 /// decompressed (as the route sends its own), the kernel as Apple's IM4P
 /// with that field, under the restore kernel's type. With a `probe` (a
 /// signed arm64 Mach-O), the ramdisk carries it in place of
-/// [`PROBE_IN_PLACE_OF`] and its trust cache lists it.
-pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result<RamdiskBoot> {
+/// [`PROBE_IN_PLACE_OF`] and its trust cache lists it. The trust cache goes
+/// with `trust_im4m` where `im4m` names none
+/// ([`crate::boot_firmware::trust_cache_manifest`]).
+pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], trust_im4m: Option<&[u8]>, probe: Option<&Program>) -> Result<RamdiskBoot> {
     let (devicetree, ramdisk, trustcache, kernelcache, loaded) = match fetched {
         [d, r, t, k] => (d, r, t, k, Vec::new()),
         [d, r, t, k, packed] => (d, r, t, k, unpack(packed)?),
@@ -207,6 +209,7 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
     let plain = |name: &str, bytes: &[u8]| -> Result<Vec<u8>> {
         img4::decode(bytes, None, MAX_COMPONENT as usize).map_err(Error::from).context(name.to_owned())
     };
+    let trust_im4m = trust_im4m.filter(|_| !img4::names(im4m, COMPONENTS[2].1)).unwrap_or(im4m);
     let disk = disk(ramdisk, probe)?;
     let mut trusted = plain(COMPONENTS[2].0, trustcache)?;
     if let Some(program) = probe {
@@ -232,7 +235,7 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
         firmware,
         devicetree: wrap(COMPONENTS[0], &plain(COMPONENTS[0].0, devicetree)?)?,
         ramdisk: wrap(COMPONENTS[1], &disk)?,
-        trustcache: wrap(COMPONENTS[2], &trusted)?,
+        trustcache: img4::wrap(COMPONENTS[2].1, &trusted, trust_im4m).map_err(Error::from).context(COMPONENTS[2].0)?,
         // As Apple ships it, LZFSE with its compression field, typed as a
         // restore kernel. A complzss kernel is first copied into iBoot's
         // heap, which a kernel this size overflows (an iBoot panic at
@@ -450,7 +453,7 @@ mod tests {
             let was = orchard_formats::hfs::Volume::open(&plain[..], 0).unwrap().file_size(PROBE_IN_PLACE_OF).unwrap();
             eprintln!("HFS+ ramdisk: {PROBE_IN_PLACE_OF} was {was} bytes, the program with its token is {}: {:?}", file.len(), hfs_edit::replace(&mut plain.clone(), PROBE_IN_PLACE_OF, &file));
         }
-        let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[], whole: None })).unwrap();
+        let boot = wrap(&fetched, &im4m, None, Some(&Program { binary: &binary, token: &token, trusted: &[], whole: None })).unwrap();
         eprintln!("device tree {} bytes, ramdisk {}, trust cache {}, kernel {}", boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len());
         for (name, image) in &boot.firmware {
             eprintln!("iBoot loads {name}: {} bytes, type {}", image.len(), String::from_utf8_lossy(&orchard_formats::im4p::kind(&fetched_kind(&fetched, name)).unwrap()));
@@ -514,7 +517,7 @@ mod tests {
             im4p(b"rtsc", b"trust"),
             im4p(b"krnl", &kernel),
         ];
-        let boot = wrap(&fetched, &im4m, None).unwrap();
+        let boot = wrap(&fetched, &im4m, None, None).unwrap();
         for (image, kind, payload) in [
             (&boot.devicetree, b"rdtr", &b"tree"[..]),
             (&boot.ramdisk, b"rdsk", b"disk"),
@@ -523,7 +526,16 @@ mod tests {
             assert_eq!(image, &img4::wrap(kind, payload, &im4m).unwrap());
         }
         assert_eq!(boot.kernelcache, img4::wrap_im4p(&fetched[3], b"rkrn", &im4m).unwrap());
-        assert!(wrap(&fetched[..3], &im4m, None).is_err());
+        // Another manifest is for the trust cache alone, and only where the
+        // board's own names none.
+        let manifest = |kind: &[u8]| der::write(SEQUENCE, &[der::write(IA5_STRING, b"IM4M"), der::write(IA5_STRING, kind)].concat());
+        let other = manifest(b"rtsc");
+        let lent = wrap(&fetched, &im4m, Some(&other), None).unwrap();
+        assert_eq!(lent.trustcache, img4::wrap(b"rtsc", b"trust", &other).unwrap());
+        assert_eq!((lent.devicetree, lent.ramdisk, lent.kernelcache), (boot.devicetree, boot.ramdisk, boot.kernelcache));
+        let own = wrap(&fetched, &other, Some(&im4m), None).unwrap();
+        assert_eq!(own.trustcache, lent.trustcache);
+        assert!(wrap(&fetched[..3], &im4m, None, None).is_err());
         // For a loader that hands the kernel its ramdisk itself: the ramdisk alone, unwrapped.
         assert_eq!(raw(&fetched, None).unwrap(), b"disk");
         assert!(raw(&fetched[..3], None).is_err());

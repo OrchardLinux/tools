@@ -58,6 +58,14 @@ const BORROWED_MANIFESTS: &[(&str, &str)] = &[
     ("0x8027", "0x8015"),
     ("0x8030", "0x8015"),
 ];
+/// The chips whose manifest in that set names no trust cache (`rtsc`), and
+/// the chip whose manifest a restore ramdisk's trust cache goes with instead.
+/// The A7's iBEC otherwise skips the trust cache without a word and `bootx`
+/// loads the installed system's from the storage, with which the kernel
+/// refuses the ramdisk's libSystem. The iBEC takes a second manifest only
+/// with [`iboot::manifest_lock`] patched, the step [`ANY_MANIFEST`].
+const TRUST_CACHE_MANIFESTS: &[(u32, u32)] = &[(0x8960, 0x7000)];
+const ANY_MANIFEST: &str = "ibec-any-manifest";
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The number of the build code, part of what a built set is cached under.
@@ -82,6 +90,15 @@ pub type Images = Vec<(String, Vec<u8>)>;
 #[derive(Serialize, Deserialize)]
 struct Index {
     files: Vec<(String, String)>,
+}
+
+/// The manifest to wrap a restore ramdisk's trust cache with on a chip whose
+/// own names none; `None` where the chip's own does.
+pub fn trust_cache_manifest(chip: u32, store: &Store) -> Result<Option<Vec<u8>>> {
+    match TRUST_CACHE_MANIFESTS.iter().find(|(c, _)| *c == chip) {
+        Some((_, from)) => pinned_manifest(*from, store).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// The files cached for `key`, when all of them are there and intact.
@@ -296,7 +313,17 @@ impl Plan {
                 let step = crate::catalog::BootStep { name: patcher.into(), params };
                 Some(crate::catalog::ChainRecipe {
                     firmware: build.clone(),
-                    patch: chip.stages.iter().map(|stage| (stage.clone(), vec![step.clone()])).collect(),
+                    patch: chip
+                        .stages
+                        .iter()
+                        .map(|stage| {
+                            let mut steps = vec![step.clone()];
+                            if stage == "iBEC" && TRUST_CACHE_MANIFESTS.iter().any(|(c, _)| *c == board.chip) {
+                                steps.push(crate::catalog::BootStep { name: ANY_MANIFEST.into(), params: Default::default() });
+                            }
+                            (stage.clone(), steps)
+                        })
+                        .collect(),
                     outputs: Default::default(),
                     source: "the open patcher on each stage of the chip".into(),
                 })
@@ -744,6 +771,7 @@ fn apply_step(
 ) -> Result<Vec<u8>> {
     match name {
         "hbootpatcher" => Ok(iboot::reset_check::patch(&Patcher::Arm64.patch(data, "")?)?),
+        ANY_MANIFEST => Ok(iboot::manifest_lock::patch(data)?),
         "iboot32patcher" => Patcher::Arm32.patch(data, bootargs),
         "bytes" => bytes_patch(params, data),
         "cascadia-anchor" => {
@@ -757,7 +785,7 @@ fn apply_step(
 /// The steps this version can run; others are reported before any work starts.
 fn known_step(name: &str) -> Result<()> {
     match name {
-        "hbootpatcher" | "iboot32patcher" | "bytes" | "cascadia-anchor" => Ok(()),
+        "hbootpatcher" | ANY_MANIFEST | "iboot32patcher" | "bytes" | "cascadia-anchor" => Ok(()),
         _ => Err(unsupported_step(name)),
     }
 }
@@ -870,6 +898,22 @@ mod tests {
         chips.dedup();
         assert_eq!(chips.len(), MANIFESTS.len());
         assert!(MANIFESTS.iter().all(|(c, s)| c.starts_with("0x") && s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
+
+    /// The A7's trust cache goes with the A8's manifest; every other chip's
+    /// with its own.
+    #[test]
+    fn only_the_a7_borrows_a_manifest_for_the_trust_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        for (chip, _) in MANIFESTS {
+            let chip = u32::from_str_radix(&chip[2..], 16).unwrap();
+            if chip != 0x8960 {
+                assert_eq!(trust_cache_manifest(chip, &store).unwrap(), None);
+            }
+        }
+        assert_eq!(TRUST_CACHE_MANIFESTS, [(0x8960, 0x7000)]);
+        assert!(known_step(ANY_MANIFEST).is_ok());
     }
 
     /// Every pinned manifest downloads and matches its hash (network; run with

@@ -148,11 +148,15 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         }
         (apple, _) => apple,
     };
+    let trust_im4m = match apple {
+        Some(_) => boot_firmware::trust_cache_manifest(board.chip, &store)?,
+        None => None,
+    };
     let sent = |images: &boot_firmware::Images| -> Result<Payload> {
         match (&m1n1, &apple) {
             (Some(m1n1), _) => Ok(Payload::M1n1(pack::restore(&chip, images, m1n1, &stub)?)),
             (None, Some(apple)) => {
-                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, program)?;
+                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, trust_im4m.as_deref(), program)?;
                 // The firmware iBoot loads on iOS goes along, as with m1n1.
                 // What a restore's own manifest names where it names any;
                 // else the board data's, as with m1n1.
