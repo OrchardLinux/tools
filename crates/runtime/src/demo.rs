@@ -443,7 +443,8 @@ fn locked_at(dropped: bool) -> orchard_flow::SilentAt {
 fn locked(how: &str) -> Vec<(f32, Event)> {
     match how {
         "dropped" | "replug" => vec![(0., Event::Silent(Some(locked_at(false)))), (2., Event::Silent(Some(locked_at(true))))],
-        _ => vec![(0., Event::Silent(Some(locked_at(false)))), (4., Event::Silent(None)), (4., attached(UsbMode::Normal))],
+        // (Unlocked, it answers: found, with nothing in between.)
+        _ => vec![(0., Event::Silent(Some(locked_at(false)))), (4., attached(UsbMode::Normal))],
     }
 }
 
@@ -454,8 +455,8 @@ fn locked(how: &str) -> Vec<(f32, Event)> {
 fn reconnected(how: &str, port: &str) -> Vec<(f32, Event)> {
     let port = port.to_owned();
     match how {
-        "replug" => vec![(2., Event::ReconnectEnded { port, back: false }), (8., Event::Silent(None)), (8., attached(UsbMode::Normal))],
-        _ => vec![(2., Event::ReconnectEnded { port, back: true }), (2.1, Event::Silent(Some(locked_at(false)))), (5., Event::Silent(None)), (5., attached(UsbMode::Normal))],
+        "replug" => vec![(2., Event::ReconnectEnded { port, back: false }), (8., attached(UsbMode::Normal))],
+        _ => vec![(2., Event::ReconnectEnded { port, back: true }), (2.1, Event::Silent(Some(locked_at(false)))), (5., attached(UsbMode::Normal))],
     }
 }
 
@@ -523,8 +524,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     // doesn't say which device it is until it is unlocked ([`locked`]).
     let locked_how = std::env::var("ORCHARD_DEMO_LOCKED").ok().filter(|_| opening == UsbMode::Normal && !firetv());
     if let Some(how) = &locked_how {
+        // (It is on USB from the start: nothing asks to connect one.)
         for (after, event) in locked(how) {
-            due.push((at(wait + after), event));
+            due.push((at(0.2 + after), event));
         }
     } else if !firetv() {
         due.push((at(wait), attached(opening)));
