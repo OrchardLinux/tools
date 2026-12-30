@@ -58,7 +58,7 @@ pub fn step(cx: &Cx) -> Step {
                     None => Step::fails(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("no entry {wanted} is installed")).hint(format!("There are: {}", entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>().join(", ")))),
                 };
             }
-            let rows = labels.into_iter().zip(entries).map(|(label, entry)| (label, entry.kernel.clone())).collect();
+            let rows = super::install::entry_rows(entries);
             Step::new(StepId::Entry, "entry").ask(Ask::Select { title: "System".into(), rows, on: *selected })
         }
         State::NothingInstalled { .. } => {
@@ -131,6 +131,13 @@ mod tests {
         assert!(matches!(&step.ask, Ask::Select { title, rows, on: 0 } if title == "System" && rows[1] == ("Debian".into(), "6.1.119".into())), "{step:?}");
         let cx = Cx { flow: &choose, program: &program(App::Launcher), local: &Local::default() };
         assert_eq!(act(&cx, &step, Answer::Row(1)).send, [Event::SelectEntry(1), Event::Continue]);
+        // Two of a name: told apart by the kernel beside them, said once.
+        let mut two = entries();
+        two[1] = orchard_flow::Entry { id: "omarchy-a-2".into(), title: two[0].title.clone(), kernel: "6.12.3".into(), default: false };
+        let twice = flow(State::ChooseEntry { device: device(), entries: two.clone(), selected: 0 });
+        let Ask::Select { rows, .. } = view(&twice, &program(App::Launcher), &Local::default()).ask else { panic!() };
+        assert_eq!((rows[0].0.as_str(), rows[1].0.as_str(), rows[1].1.as_str()), (two[0].title.as_str(), two[0].title.as_str(), "6.12.3"));
+        assert_ne!(rows[0].1, rows[1].1);
         // --entry starts the one it names, and says so where there is none.
         let named = |entry: &str| Program { answers: Answers { entry: Some(entry.into()), ..Default::default() }, ..program(App::Launcher) };
         assert_eq!(view(&choose, &named("debian"), &Local::default()).send, [Event::SelectEntry(1), Event::Continue]);
