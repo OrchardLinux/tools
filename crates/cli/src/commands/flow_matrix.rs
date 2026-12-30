@@ -374,6 +374,27 @@ fn a_device_held_back_is_asked_to_be_replugged_and_waited_for() {
     assert!(matches!(view(&allowed, &program, &local).end, Some(End::Reached(_))));
 }
 
+/// The one picked among several is off USB: the run says which device it
+/// waits for, with a key to choose another, and Esc leaves.
+#[test]
+fn the_chosen_device_is_waited_for_by_name() {
+    let app = App::Installer;
+    let program = Program { app, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 };
+    let other = Device { id: orchard_flow::DeviceId("beef".into()), name: "iPhone X".into(), ..dev() };
+    let several = State::Several { devices: vec![orchard_flow::Seen { device: dev(), mode: UsbMode::Normal }, orchard_flow::Seen { device: other, mode: UsbMode::Normal }] };
+    let mut flow = flow_of(State::Connect, None, None);
+    flow.state = several;
+    let (flow, _) = sent(flow, &[Event::ChooseDevice(dev().id), Event::Detached { id: dev().id }]);
+    let Some(awaited) = flow.awaits_chosen().cloned() else { panic!("{}", kind(&flow.state)) };
+    let local = Local::default();
+    let shown = view(&flow, &program, &local);
+    assert_eq!(shown.live, Some(Live::Now(format!("Waiting for your {} (c: choose another)", awaited.name))));
+    assert_eq!(act(&flow, &program, &local, &shown, Answer::Char('c')).send, vec![Event::ChooseAgain]);
+    assert!(matches!(act(&flow, &program, &local, &shown, Answer::Left).end, Some(End::Left(_))));
+    let (again, _) = sent(flow, &[Event::ChooseAgain]);
+    assert!(again.awaits_chosen().is_none());
+}
+
 /// Every state of the flow after each thing USB can do to it, as a run
 /// that `ends` so draws it: `each` gets what led there, the flow and its
 /// step.
