@@ -311,14 +311,17 @@ fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution]) -> Op
 /// Runs the flow against the script until the receiver closes.
 /// `given`: the run's options; wait_for_start (the command line's) asks for Enter before each
 /// restart into recovery mode, as its real runs do.
-pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow::Options, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
+#[allow(clippy::too_many_arguments)]
+pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, channel: Option<orchard_flow::Channel>, given: orchard_flow::Options, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
     // Events due at a time, in order.
     let mut due: Vec<(Instant, Event)> = Vec::new();
     let at = |secs: f32| Instant::now() + Duration::from_secs_f32(secs);
     let systems = demo_systems();
-    // The terminal's system, as the driver gives it.
-    let named = system.as_deref().filter(|_| !one_app).and_then(|id| crate::distributions::find(&systems, id)).map(|d| vec![d.system.clone()]).unwrap_or_default();
-    let mut flow = Flow { one_app, only_system: system, systems: named, download_boards: download_boards(), ..Flow::new() };
+    // A link's system or the terminal's, as the driver gives it; a program
+    // that named one and doesn't ask has read the list before it started
+    // (driver::start_named), so its flow has it at once.
+    let listed = !one_app && !asks_system && system.is_some();
+    let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ..Flow::new() };
     flow.options.wait_for_start = given.wait_for_start;
     flow.options.stop_in_dfu = given.stop_in_dfu;
     let mut omarchy_gb = 32;
@@ -574,7 +577,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                         orchard_flow::set_system_name(&d.system.name);
                         observer.system(d);
                     }
-                    due.push((at(0.8), Event::Systems(systems.iter().map(|d| d.system.clone()).collect())));
+                    due.push((at(if listed { 0. } else { 0.8 }), Event::Systems(systems.iter().map(|d| d.system.clone()).collect())));
                 }
                 Effect::UseSystem(chosen) => {
                     if let Some(d) = crate::distributions::find(&systems, &chosen.id) {

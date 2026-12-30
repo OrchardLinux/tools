@@ -1720,7 +1720,9 @@ pub(super) fn driver_options(app: App, global: &Global, index: Option<String>, s
 
 pub(super) fn start_with(options: Options, demo: bool) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
-    let started = if demo { driver::start_demo(options, Relay(tx)) } else { driver::start(options, Relay(tx)) };
+    // Its system is named, and its release is read from the executor as
+    // soon as the driver runs: orchard's list comes first (start_named).
+    let started = if demo { driver::start_demo(options, Relay(tx)) } else { driver::start_named(options, Relay(tx)) };
     started.map(|h| (h, rx)).map_err(|e| e.to_string())
 }
 

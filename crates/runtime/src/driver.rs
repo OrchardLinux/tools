@@ -38,6 +38,9 @@ pub struct Options {
     /// The system of orchard's list to install (`--system`): the one app
     /// lists only it; the terminal installs it.
     pub system: Option<String>,
+    /// The terminal asks which system to install, in the flow
+    /// (`Flow::asks_system`); with `system` named too, only its version.
+    pub asks_system: bool,
     /// Its channel (`--channel`); None: the system's first.
     pub channel: Option<orchard_flow::Channel>,
     /// The orchard was given (ORCHARD_VERSION, --orchard): a channel's own
@@ -86,6 +89,7 @@ impl Options {
             index: None,
             one_app: false,
             system: None,
+            asks_system: false,
             channel: None,
             orchard_pinned: false,
             local: None,
@@ -250,7 +254,8 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     // Its script touches nothing that would have to end.
     let handle = Handle { events: tx.clone(), executor, launcher: None, stop: Default::default(), ended: std::sync::Arc::new(true.into()) };
     let (app, one_app, system, given) = (options.app, options.one_app, options.system.clone(), options.flow_options.clone());
-    std::thread::spawn(move || crate::demo::run(app, one_app, system, given, observer, rx, tx));
+    let (asks_system, channel) = (options.asks_system, options.channel);
+    std::thread::spawn(move || crate::demo::run(app, one_app, system, asks_system, channel, given, observer, rx, tx));
     Ok(handle)
 }
 
@@ -285,26 +290,46 @@ fn take_system<'a>(executor: &Executor, listed: &'a [crate::distributions::Distr
 
 /// Starts the driver on its own thread. Fails before starting when the
 /// board data can't be had (no `--data`, no network and nothing cached).
+/// It never waits for orchard's list of systems: the flow asks for it
+/// (`Effect::FetchSystems`), and a system the program named is taken as
+/// the list comes in.
 pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     crate::flags::log_active();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
-    // The terminal names its system: orchard's list says where it is.
+    let flow_options = options.flow_options.clone();
+    start_on(options, flow_options, observer, executor, Vec::new(), tx, rx)
+}
+
+/// [`start`] for a program that reads the release of the system it named
+/// from the handle's executor as soon as this returns (the terminal's
+/// install until it draws the flow's own "Choose a system"): orchard's
+/// list is read first, and fails the start where it can't be read or
+/// doesn't have the system. The flow is given the same list at once.
+pub fn start_named(options: Options, observer: impl Observer) -> Result<Handle> {
+    crate::flags::log_active();
+    let (tx, rx) = mpsc::channel();
+    let executor = options.executor(tx.clone())?;
     let mut observer = observer;
     let mut listed = Vec::new();
     let mut flow_options = options.flow_options.clone();
     if let (false, Some(id)) = (options.one_app, &options.system) {
         listed = crate::distributions::fetch(&executor)?;
         let found = take_system(&executor, &listed, id, options.channel)?;
-        let channel = found.system.pick(options.channel);
         // The channel's orchard, unless one was given.
         if !options.orchard_pinned {
-            flow_options.orchard = found.system.orchard_of(channel);
+            flow_options.orchard = found.system.orchard_of(found.system.pick(options.channel));
             executor.set_orchard(&flow_options.orchard);
         }
         orchard_flow::set_system_name(&found.system.name);
         observer.system(found);
     }
+    start_on(options, flow_options, observer, executor, listed, tx, rx)
+}
+
+/// `flow_options`: the flow's options as it starts. `listed`: orchard's
+/// list where it was read already.
+fn start_on(options: Options, flow_options: orchard_flow::Options, observer: impl Observer, executor: Executor, listed: Vec<crate::distributions::Distribution>, tx: Sender<Event>, rx: Receiver<Event>) -> Result<Handle> {
     let catalog = Catalog::open(&executor.data()?)?;
     executor.check_boot()?;
     let launcher_jobs = crate::launcher::spawn(executor.clone(), tx.clone());
@@ -314,7 +339,9 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         app: options.app,
         one_app: options.one_app,
         only_system: options.system.clone(),
+        asks_system: options.asks_system,
         channel: options.channel,
+        listed: !listed.is_empty(),
         distributions: std::sync::Arc::new(std::sync::Mutex::new(listed)),
         fetch: options.fetch,
         live: options.live,
@@ -432,7 +459,11 @@ struct Driver<O: Observer> {
     one_app: bool,
     orchard_pinned: bool,
     only_system: Option<String>,
+    asks_system: bool,
     channel: Option<orchard_flow::Channel>,
+    /// orchard's list was read before the driver started (`start_named`):
+    /// the flow gets it as it asks, without a second read.
+    listed: bool,
     /// orchard's list of systems, once read.
     distributions: std::sync::Arc<std::sync::Mutex<Vec<crate::distributions::Distribution>>>,
     fetch: bool,
@@ -497,7 +528,8 @@ impl<O: Observer> Driver<O> {
         crate::flags::choose_boot(route);
         // How the tools are run, once the user changed that; until then
         // the environment's switches count.
-        if self.app_options != *o {
+        // (The orchard follows the system's channel: no choice of the user's.)
+        if (orchard_flow::Options { orchard: o.orchard.clone(), ..self.app_options.clone() }) != *o {
             crate::flags::choose(crate::flags::Chosen {
                 palera1n_two: o.palera1n == orchard_flow::Palera1n::Two,
                 port_reset: Some(Duration::from_secs(u64::from(o.port_reset.unwrap_or(0)))),
@@ -572,6 +604,8 @@ impl<O: Observer> Driver<O> {
             orchard_cache::note!("{} start left: stopping the tool that still runs for it", crate::install::stamp());
         }
         self.observer.stepped(&next);
+        // The list that was read before the start, for the flow's question.
+        let mut systems_here = None;
         for effect in effects {
             hide_secrets(&effect);
             let acts_on_device = matches!(
@@ -603,6 +637,10 @@ impl<O: Observer> Driver<O> {
                 continue;
             }
             match effect {
+                Effect::FetchSystems if self.listed => {
+                    let list = self.distributions.lock().expect("distributions");
+                    systems_here = Some(list.iter().map(|d| d.system.clone()).collect());
+                }
                 Effect::FetchSystems => {
                     // Until it can be read: every 10 s, the screen says why meanwhile.
                     let (executor, events, slot) = (self.executor.clone(), self.events.clone(), self.distributions.clone());
@@ -892,7 +930,10 @@ impl<O: Observer> Driver<O> {
             let _ = self.jobs.send(Job::Close);
         }
         self.observer.changed(&next);
-        next
+        match systems_here {
+            Some(systems) => self.feed(next, Event::Systems(systems)),
+            None => next,
+        }
     }
 
     fn run(mut self, catalog: Catalog, rx: Receiver<Event>, stop: &std::sync::atomic::AtomicBool) {
@@ -926,13 +967,11 @@ impl<O: Observer> Driver<O> {
         start.options = self.app_options.clone();
         start.one_app = self.one_app;
         start.orchard_pinned = self.orchard_pinned;
-        start.only_system = self.only_system.clone().filter(|_| self.one_app);
-        // The terminal's system, as the list has it: the flow stops on a
-        // device it isn't available for, before anything of it is downloaded.
-        if let (false, Some(id)) = (self.one_app, &self.only_system) {
-            let list = self.distributions.lock().expect("distributions").clone();
-            start.systems = crate::distributions::find(&list, id).map(|d| vec![d.system.clone()]).unwrap_or_default();
-        }
+        // A link's system, or the one the terminal names: taken as the list
+        // comes in, and the flow stops on a device it isn't available for
+        // before anything of it is downloaded.
+        start.only_system = self.only_system.clone();
+        start.asks_system = self.asks_system && !self.one_app;
         start.channel = self.channel;
         // The boards USB shows only in download mode: Connect offers their steps.
         start.download_boards = crate::download_boards(&catalog);
