@@ -7,6 +7,7 @@ use super::install::{self, Exit};
 use super::install_steps::{left, Start, Unit};
 use super::prompts::numbered;
 use super::prompts::{Key, Ui};
+use super::split_bar::{in_gb, GB};
 use super::storage::{Adds, Marked};
 use super::{resize, term};
 use orchard_cache::{Code, Error, Result};
@@ -303,7 +304,7 @@ impl Round {
                 }
                 let some = |typed: &str| if typed.is_empty() { Err("Type iOS's root password".to_owned()) } else { Ok(()) };
                 let password = ui.password("Root password of iOS", some).ok_or_else(left)?;
-                self.send(Event::EditIosPassword(password));
+                self.send(Event::EditIosPassword(password.into()));
                 self.send(Event::Continue);
             }
             State::Restarting { slow, .. } | State::WaitingForIpados { slow, .. } => {
@@ -337,11 +338,13 @@ impl Round {
                     Some(id) => id,
                     None => ui.text("Apple ID", some).ok_or_else(left)?,
                 };
+                // The next question names it.
+                orchard_cache::runlog::secret(&apple_id);
                 let password = match self.sign_in.1.take() {
                     Some(password) => password,
                     None => ui.password(&format!("Password for {}", apple_id.trim()), some).ok_or_else(left)?,
                 };
-                self.send(Event::EditSignIn { apple_id: apple_id.trim().to_owned(), password });
+                self.send(Event::EditSignIn { apple_id: apple_id.trim().to_owned().into(), password: password.into() });
                 self.send(Event::Continue);
             }
             State::HelperCode { busy: true, .. } => ui.now("Checking the code"),
@@ -351,7 +354,8 @@ impl Round {
                 }
                 let some = |typed: &str| if typed.trim().is_empty() { Err("Type the code Apple sent to your devices".to_owned()) } else { Ok(()) };
                 let code = ui.text("Code Apple sent to your devices", some).ok_or_else(left)?;
-                self.send(Event::EditCode(code.trim().to_owned()));
+                orchard_cache::runlog::secret(&code);
+                self.send(Event::EditCode(code.trim().to_owned().into()));
                 self.send(Event::Continue);
             }
             State::HelperSteps { .. } => {
@@ -652,10 +656,10 @@ fn room(ui: &Ui, unit: &Unit, round: &mut Round, wants: &Room, erases: &dyn Fn(&
     let os = &unit.os;
     let resizing = format!("Resizing {os}");
     // The size approved, while the snapshot is removed before it.
-    let mut held: Option<u32> = None;
+    let mut held: Option<u64> = None;
     let mut asked = false;
     let mut said: (Option<String>, Option<String>) = (None, None);
-    let mut change = (0, 0);
+    let mut change = (0u64, 0u64);
     let mut since = Instant::now();
     let mut gone: Vec<String> = Vec::new();
     let mut warned = false;
@@ -697,29 +701,30 @@ fn room(ui: &Ui, unit: &Unit, round: &mut Round, wants: &Room, erases: &dyn Fn(&
                 }
                 let mut disk = resize::storage(layout, os);
                 disk.removable = matches!(offer, Some(SnapshotOffer::Remove | SnapshotOffer::RestartAndRemove));
+                disk.whole = true;
                 disk.adds = Some(Adds { name: wants.name.to_owned(), needs: wants.space.minimum_gb(), recommends: wants.space.recommended_gb(), gets: orchard_flow::suggested_size(layout, &wants.space) });
                 if !disk.has_room() {
                     if let Some(named) = flow.whole_ipad_offered().then(|| erases(layout)).flatten() {
                         return Ok(Made::Erase(named));
                     }
                     let spare = disk.total.saturating_sub(disk.least(disk.removable));
-                    return Err(Error::new(Code::Refused, format!("{} needs {} GB, and {os} can spare {spare} GB", wants.name, wants.space.minimum_gb())).hint(for_device("Delete some apps or files on your iPad, then install again.")));
+                    return Err(Error::new(Code::Refused, format!("{} needs {} GB, and {os} can spare {} GB", wants.name, wants.space.minimum_gb(), in_gb(spare))).hint(for_device("Delete some apps or files on your iPad, then install again.")));
                 }
                 let known = |going: &[String]| wants.yes || going.iter().all(|thing| gone.contains(thing));
-                let at = match (held.take().filter(|gb| *gb >= disk.least(false)), wants.size) {
-                    (Some(gb), _) => Marked { size: super::split_bar::Chosen { gb, ..Default::default() }, removing: false },
+                let at = match (held.take().filter(|bytes| *bytes >= disk.least(false)), wants.size) {
+                    (Some(bytes), _) => Marked { size: super::split_bar::Chosen { bytes, ..Default::default() }, removing: false },
                     (None, Some(new)) => {
-                        let gb = disk.total.saturating_sub(new);
-                        let removing = disk.removable && (wants.remove_snapshot || gb < disk.least(false));
-                        if gb < disk.least(removing) {
-                            return Err(Error::new(Code::InvalidInput, format!("{os} can spare {} GB, not {new}", disk.total - disk.least(removing))).hint("Nothing was changed."));
+                        let bytes = disk.total.saturating_sub(u64::from(new) * GB);
+                        let removing = disk.removable && (wants.remove_snapshot || bytes < disk.least(false));
+                        if bytes < disk.least(removing) {
+                            return Err(Error::new(Code::InvalidInput, format!("{os} can spare {} GB, not {new}", in_gb(disk.total - disk.least(removing)))).hint("Nothing was changed."));
                         }
                         let going = disk.erased(removing);
                         if !known(&going) && !(going.len() == 1 && removing && wants.remove_snapshot) && !ui.erases(&going) {
                             return Err(left());
                         }
-                        ui.answered("Storage", &disk.change(gb));
-                        Marked { size: super::split_bar::Chosen { gb, ..Default::default() }, removing }
+                        ui.answered("Storage", &disk.change(bytes));
+                        Marked { size: super::split_bar::Chosen { bytes, ..Default::default() }, removing }
                     }
                     (None, None) => ui.storage(&disk, None, known).ok_or_else(left)?,
                 };
@@ -728,16 +733,16 @@ fn room(ui: &Ui, unit: &Unit, round: &mut Round, wants: &Room, erases: &dyn Fn(&
                 }
                 asked = true;
                 if at.removing {
-                    held = Some(at.size.gb);
+                    held = Some(at.size.bytes);
                     round.send(if offer == Some(SnapshotOffer::RestartAndRemove) { Event::RestartSnapshot } else { Event::RemoveSnapshot });
                     ui.now("Removing the snapshot");
                     continue;
                 }
-                change = (layout.ipados_gb, at.size.gb);
+                change = (disk.now, at.size.bytes);
                 since = Instant::now();
                 ui.now(&resizing);
                 resize::guard_interrupt();
-                round.send(Event::SetOmarchySize(layout.total_gb.saturating_sub(at.size.gb)));
+                round.send(Event::SetOmarchySize(disk.new_whole(at.size.bytes)));
                 round.send(Event::Approve(true));
                 round.send(Event::Continue);
                 // Partitions after it: the flow asks once more for them.
@@ -757,8 +762,8 @@ fn room(ui: &Ui, unit: &Unit, round: &mut Round, wants: &Room, erases: &dyn Fn(&
                 ui.done(&match change {
                     // Watched to its end from an earlier run.
                     (0, 0) => format!("Resized {os}"),
-                    (before, after) if before == after => format!("{os} has {after} GB already"),
-                    (before, after) => format!("Resized {os} from {before} GB to {after} GB in {took}"),
+                    (before, after) if in_gb(before) == in_gb(after) => format!("{os} has {} GB already", in_gb(after)),
+                    (before, after) => format!("Resized {os} from {} GB to {} GB in {took}", in_gb(before), in_gb(after)),
                 });
                 if round.demo {
                     std::env::set_var("ORCHARD_DEMO_ENV", "fresh");

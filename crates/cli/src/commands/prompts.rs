@@ -308,8 +308,8 @@ impl Screen {
     }
 
     /// The storage until a size is taken (its GB) or left.
-    fn marks(&mut self, disk: &Storage, mut at: Marked) -> (Marked, Result<u32, Left>) {
-        let size = format!("{} GB", disk.total);
+    fn marks(&mut self, disk: &Storage, mut at: Marked) -> (Marked, Result<u64, Left>) {
+        let size = format!("{} GB", split_bar::in_gb(disk.total));
         let coloured = self.term.coloured();
         let mut drawn: Option<(Marked, usize)> = None;
         loop {
@@ -335,10 +335,10 @@ impl Screen {
                 Typed::Byte(byte) => Some(byte),
                 _ => None,
             };
-            let (marked, ends) = storage::press(disk, &at, first, &mut next, room);
+            let (marked, ends) = storage::press(disk, &at, first, &mut next);
             at = marked;
             match ends {
-                Some(Ends::Taken(gb)) => return (at, Ok(gb)),
+                Some(Ends::Taken(bytes)) => return (at, Ok(bytes)),
                 Some(Ends::Left) => return (at, Err(Left::Asked)),
                 None => {}
             }
@@ -906,7 +906,11 @@ impl Ui {
         let mut screen = self.screen()?;
         screen.settle(&[]);
         term::forget_typed();
-        let mut ask = cliclack::password(strong(TITLE, title)).mask('•').validate(move |typed: &String| check(typed));
+        let mut ask = cliclack::password(strong(TITLE, title)).mask('•').validate(move |typed: &String| {
+            // Before anything is done with it, a wrong one too.
+            orchard_cache::runlog::secret(typed);
+            check(typed)
+        });
         let given = screen.term.on_stderr(|| ask.interact()).ok();
         shown(&format!("{title}: {}", if given.is_some() { "(hidden)" } else { "left" }));
         given
@@ -947,8 +951,8 @@ impl Ui {
         loop {
             let (marked, ends) = screen.marks(disk, at);
             at = marked;
-            let gb = match ends {
-                Ok(gb) => gb,
+            let bytes = match ends {
+                Ok(bytes) => bytes,
                 // Leaving gives up the whole way into the ramdisk: asked
                 // once more, unless nobody is there to answer.
                 Err(why) => {
@@ -959,23 +963,23 @@ impl Ui {
                     continue;
                 }
             };
-            at.size = Chosen { gb, ..Default::default() };
-            let above = answer_rows("Storage", &disk.change(gb));
+            at.size = Chosen { bytes, ..Default::default() };
+            let above = answer_rows("Storage", &disk.change(bytes));
             let going = disk.erased(at.removing);
             let sure = if !going.is_empty() && !approved(&going) {
                 screen.erases(&above, &going, &[])
-            } else if gb == disk.now && !at.removing && disk.parts.is_empty() {
+            } else if bytes == disk.now && !at.removing && disk.parts.is_empty() {
                 screen.settle(&above);
                 true
             } else {
-                let sure = screen.pick(&above, &format!("Resize {} to {gb} GB?", disk.os), &["Resize", "Go back"]) == Some(0);
+                let sure = screen.pick(&above, &disk.question(bytes), &["Resize", "Go back"]) == Some(0);
                 if sure {
                     screen.settle(&above);
                 }
                 sure
             };
             if sure {
-                shown(&format!("Storage: {}", disk.change(gb)));
+                shown(&format!("Storage: {}", disk.change(bytes)));
                 return Some(at);
             }
         }
@@ -1077,13 +1081,13 @@ mod tests {
         ui.now("Starting the ramdisk");
         std::thread::sleep(Duration::from_millis(900));
         ui.warn("The ramdisk is iOS 15.8.8, installed is 15.3.1. If this fails, try:\nORCHARD_RAMDISK_VERSION=15.3.1 orchard resize");
-        let disk = Storage { total: 32, os: "iOS".into(), now: 28, used: 14, floor: 20, snapshot: true, held: Some(6), removable: true, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
+        let disk = Storage { total: 32 * split_bar::GB, os: "iOS".into(), now: 28 * split_bar::GB, used: 14_300_000_000, floor: 20 * split_bar::GB, snapshot: true, held: Some(6), removable: true, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
         let disk = match std::env::var_os("ORCHARD_LOOK_BARE") {
-            Some(_) => Storage { snapshot: false, held: None, removable: false, parts: vec![], floor: 14, ..disk },
+            Some(_) => Storage { snapshot: false, held: None, removable: false, parts: vec![], floor: 14_300_000_000, ..disk },
             None => disk,
         };
         let marked = ui.storage(&disk, None, |_| false);
-        if let Some(gb) = marked.map(|at| at.size.gb) {
+        if let Some(gb) = marked.map(|at| split_bar::in_gb(at.size.bytes)) {
             for percent in 0..=100 {
                 ui.percent("Resizing iOS", percent);
                 std::thread::sleep(Duration::from_millis(20));
@@ -1121,7 +1125,7 @@ mod tests {
             field("Repeat password", format!("{}{}", ink(BLUE, "•••••"), ink(TITLE, "▏"))),
             field("SSH", format!("{} {}   {} {}", ink(BLUE, "●"), ink(TITLE, "From this Mac"), ink(MUTED, "○"), ink(SUB, "Off"))),
         ])]);
-        let disk = Storage { total: 32, os: "iOS".into(), now: 27, used: 14, floor: 14, parts: vec![("Fedora Remix".into(), 5)], ..Default::default() };
+        let disk = Storage { total: 32 * split_bar::GB, os: "iOS".into(), now: 27 * split_bar::GB, used: 14 * split_bar::GB, floor: 14 * split_bar::GB, parts: vec![("Fedora Remix".into(), 5)], ..Default::default() };
         let rows: Vec<String> = storage::screen(&disk, &disk.start(), 88)
             .into_iter()
             .map(|line| line.painted)

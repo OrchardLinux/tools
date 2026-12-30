@@ -201,6 +201,9 @@ impl Form {
     pub fn account(&self) -> Account {
         let password = self.known.password.clone().unwrap_or_else(|| self.password[0].clone());
         let pin = self.known.pin.clone().filter(|_| self.known.wants_pin).unwrap_or_else(|| self.pin[0].clone());
+        for secret in [&password, &pin] {
+            orchard_cache::runlog::secret(secret);
+        }
         Account { username: self.known.user.clone(), password_again: password.clone(), password, pin_again: pin.clone(), pin, ssh: self.ssh, pin_asked: self.known.wants_pin }
     }
 }

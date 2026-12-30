@@ -713,8 +713,8 @@ impl Installer {
                     self.focus_sign_in = true;
                 }
                 let typed: Vec<String> = self.sign_in.as_ref().unwrap().iter().map(|i| i.read(cx).text().to_string()).collect();
-                if typed[0] != *apple_id || typed[1] != *password {
-                    self.send(Event::EditSignIn { apple_id: typed[0].clone(), password: typed[1].clone() });
+                if typed[0] != apple_id.expose() || typed[1] != password.expose() {
+                    self.send(Event::EditSignIn { apple_id: typed[0].as_str().into(), password: typed[1].as_str().into() });
                 }
             }
             orchard_flow::State::KdfuPassword { password, .. } => {
@@ -727,8 +727,8 @@ impl Installer {
                     self.focus_sign_in = true;
                 }
                 let typed = self.ios_password.as_ref().unwrap().read(cx).text().to_string();
-                if typed != *password {
-                    self.send(Event::EditIosPassword(typed));
+                if typed != password.expose() {
+                    self.send(Event::EditIosPassword(typed.into()));
                 }
             }
             orchard_flow::State::HelperCode { code, .. } => {
@@ -738,8 +738,8 @@ impl Installer {
                     self.focus_sign_in = true;
                 }
                 let typed = self.sign_in_code.as_ref().unwrap().read(cx).text().to_string();
-                if typed != *code {
-                    self.send(Event::EditCode(typed));
+                if typed != code.expose() {
+                    self.send(Event::EditCode(typed.into()));
                 }
             }
             _ => {
@@ -1630,7 +1630,7 @@ mod tests {
     /// while the install waits for a download, gone once nothing does.
     #[test]
     fn the_download_percent_shows_while_the_install_waits_for_a_download() {
-        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
+        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
         let account = |env| Flow {
             state: State::CreateAccount { device: ipad(), account: Default::default(), env, erase_approved: false, slow: false },
             ..Flow::new()

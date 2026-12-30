@@ -312,6 +312,8 @@ pub struct Term {
     /// The question being typed into while the run goes on (see
     /// `open_prompt`): lines print above it, and it is drawn again below.
     prompt: Option<Prompt>,
+    /// The question asked is answered with a secret shown as typed.
+    private: bool,
 }
 
 impl Term {
@@ -353,7 +355,7 @@ impl Term {
                 }
             }
         }
-        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None }
+        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None, private: false }
     }
 
     /// The terminal as it is, for a command that prints its own lines and
@@ -361,7 +363,7 @@ impl Term {
     pub fn beside() -> Term {
         let tty = interactive();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
-        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None }
+        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false }
     }
 
     /// A terminal that writes to OUT, plain, as a terminal (tests). Its
@@ -374,7 +376,7 @@ impl Term {
     /// As [`Term::to`], COLUMNS wide.
     #[cfg(test)]
     pub fn wide(out: Box<dyn Write + Send>, columns: Option<usize>) -> Term {
-        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None }
+        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false }
     }
 
     fn paint(&self, spans: &[Span]) -> String {
@@ -673,6 +675,18 @@ impl Term {
         Some(typed)
     }
 
+    /// As [`Term::ask`], shown as it is typed, for an answer that is a
+    /// secret all the same (an Apple ID, a code): the run log never has it.
+    pub fn ask_private(&mut self, prompt: Vec<Span>) -> Option<String> {
+        self.private = true;
+        let typed = self.ask(prompt, false);
+        self.private = false;
+        if let Some(typed) = &typed {
+            orchard_cache::runlog::secret(typed);
+        }
+        typed
+    }
+
     /// A plain line, where the terminal can't give single keys.
     fn ask_line(&mut self, prompt: Vec<Span>) -> Option<String> {
         self.clear_live();
@@ -740,6 +754,11 @@ impl Term {
         };
         let _ = if answered { writeln!(self.out) } else { write!(self.out, "\r\x1b[2K") };
         let _ = self.out.flush();
+        // A password's, an Apple ID's or a code's answer is hidden in the
+        // run log from now on, wherever it shows up again.
+        if answered && (prompt.secret || self.private) {
+            orchard_cache::runlog::secret(&prompt.typed());
+        }
         if self.log && answered {
             orchard_cache::runlog::line("shown", &format!("{}{}", prompt.plain, if prompt.secret { "(hidden)".into() } else { prompt.typed() }));
         }
@@ -838,7 +857,7 @@ impl Term {
     /// GB for the system, or None when the person left (or this is no
     /// terminal with colours to draw it on: the caller asks in words then).
     pub fn choose_split(&mut self, view: &super::split_bar::View, start: u32) -> Option<u32> {
-        use super::split_bar::{apply, bar_width, chooser, press, Chosen, Ends};
+        use super::split_bar::{apply, chooser, press, Chosen, Ends, GB};
         if !self.tty || !self.color {
             return None;
         }
@@ -848,19 +867,19 @@ impl Term {
         let live = self.live.take();
         let saved = cbreak()?;
         forget_typed();
-        let mut at = Chosen { gb: start.clamp(view.least, view.most), ..Default::default() };
+        let mut at = Chosen { bytes: u64::from(start.clamp(view.least, view.most)) * GB, ..Default::default() };
         let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
         self.cursor(false);
         let ended = loop {
             let room = self.room().unwrap_or(79);
-            let lines = chooser(view, at.gb, &at.typed, at.note.as_deref(), room);
+            let lines = chooser(view, at.gb(), &at.typed, at.note.as_deref(), room);
             let screen: Vec<String> = lines.into_iter().map(|line| line.painted).collect();
             self.redraw(drawn, &screen);
             drawn = screen.len();
             let Some(first) = terminal_byte() else { break Ends::Left };
             let key = press(first, &mut || if waiting_byte() { terminal_byte() } else { None });
-            let (next, ends) = apply(view, &at, key, bar_width(room));
+            let (next, ends) = apply(view, &at, key);
             at = next;
             if let Some(ends) = ends {
                 break ends;
@@ -868,7 +887,7 @@ impl Term {
         };
         // What was chosen stays; the message's line and the keys go.
         let room = self.room().unwrap_or(79);
-        let last = chooser(view, at.gb, "", None, room);
+        let last = chooser(view, at.gb(), "", None, room);
         let keep = last.len() - 2;
         let screen: Vec<String> = last[..keep].iter().map(|line| line.painted.clone()).collect();
         self.redraw(drawn, &screen);
@@ -881,7 +900,7 @@ impl Term {
         }
         self.live = live;
         match ended {
-            Ends::Taken(gb) => Some(gb),
+            Ends::Taken(_) => Some(at.gb()),
             Ends::Left => None,
         }
     }

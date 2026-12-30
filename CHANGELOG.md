@@ -45,6 +45,21 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   iPhone or iPad now also appears when it is connected through a USB hub.
   Orchard only looked at devices plugged straight into the computer (on a
   Mac).
+- `orchard devices` shows the ECID and board of an iPhone or iPad that has
+  just been unlocked after a restart. It gave the device 0.3 seconds to
+  answer and showed a dash after that; now it waits until the device
+  answers, and says "still starting" if that takes longer than 5 seconds.
+  `--device` and `--ecid` find such a device too.
+- When a start stops while the device unwraps the firmware keys, `orchard`
+  says at which step, instead of "tool exited with exit status: 1".
+- Run logs and the logs of the tools Orchard runs no longer contain your
+  Apple ID, its password or the code Apple sends, nor the password and PIN
+  you choose for the installed system or iOS's root password. They are
+  hidden from the moment you type or give them, so a log can be shared as
+  it is. Your Apple ID also no longer appears on xtool's command line.
+- `orchard run` compresses the firmware it adds to a RAM payload. A payload
+  that grew too large was refused by iBoot on the ibss route, and the
+  device started iOS instead: a J317's with its camera firmware, 39 MiB.
 - iPhone 8, 8 Plus and X: the ibss route no longer ends in iOS again about
   20 seconds after the exploit. Apple's iBSS could take the start for one
   after an abnormal reset and restart the phone before it came up on USB;
@@ -72,6 +87,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard resize` waits for a person without a time limit, and guides the
   device into DFU mode through recovery mode or with the buttons only.
 - A key pressed before a question shows no longer answers it.
+- `orchard resize` and the installer let iOS go down to what it really needs
+  plus 0.5 GB, not rounded up by gigabytes: the leftmost size is that exact
+  minimum, the rightmost the whole disk, and between them the arrows go in
+  steps of 1 and 10 GB.
+- On iOS 12 to 14 a system snapshot that will be removed no longer holds the
+  smallest size at nearly the whole disk.
 - The ibss route no longer stops with "DFU clear status: unknown (error
   0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
   silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
@@ -288,6 +309,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The installer's run log no longer contains your Apple ID, its password or
+  the code Apple sends, nor the system's password and PIN or iOS's root
+  password: a log can be shared as it is.
 - The launcher starts the device the same way: several installed systems are
   chosen on the device's own screen, no longer in the window.
 - After "Use the whole iPad instead" the end no longer says that iPadOS

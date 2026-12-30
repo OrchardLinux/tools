@@ -890,8 +890,15 @@ fn with_xtool(executor: &Executor, prepared: &Prepared, work: &Path, udid: &str,
         }
         say("Sign in with your Apple ID. xtool keeps the session for later runs.");
         // In the person's terminal, as it is: what they type stays there.
+        // Its stderr too, not the run log's capture of it: xtool's errors
+        // may repeat what was typed.
         orchard_cache::runlog::line("xtool", "auth login, in the terminal");
-        let status = xtool_command(&xtool).args(["auth", "login", "--mode", "password"]).status()?;
+        let mut command = xtool_command(&xtool);
+        command.args(["auth", "login", "--mode", "password"]);
+        if let Some(terminal) = orchard_cache::runlog::terminal_stderr() {
+            command.stderr(terminal);
+        }
+        let status = command.status()?;
         orchard_cache::runlog::line("xtool", &std::format!("auth login ended ({status})"));
         if !status.success() {
             return Err(fail("signing in to your Apple ID failed"));
@@ -1003,10 +1010,11 @@ pub enum Asked {
     Refused(String),
 }
 
-/// A sign-in with xtool under way, without a terminal: the Apple ID goes
-/// in as an option, the password and the code on its input, where xtool
-/// asks for them when no terminal is there. Both go to Apple only: they
-/// are never written anywhere, and left out of what xtool says should it
+/// A sign-in with xtool under way, without a terminal: the Apple ID, the
+/// password and the code go in on its input, where xtool asks for them
+/// (`Console.prompt`, 2.0.0-beta.6), never on its command line. They go to
+/// Apple only: never written anywhere (the run log hides them from the
+/// moment they are given), and left out of what xtool says should it
 /// repeat them.
 pub struct Login {
     child: std::process::Child,
@@ -1016,25 +1024,32 @@ pub struct Login {
     seen: usize,
     /// How much of it is in the run log.
     logged: usize,
-    /// The password and the codes given.
+    /// The Apple ID, the password and the codes given.
     secrets: Vec<String>,
 }
 
 pub fn login(executor: &Executor, apple_id: &str, password: &str) -> Result<Login> {
     let xtool = xtool(executor)?;
-    let mut command = xtool_command(&xtool);
-    command.args(["auth", "login", "--mode", "password", "--username", apple_id]);
-    let mut login = Login::start(&mut command, password)?;
-    login.secrets.push(apple_id.to_owned());
-    Ok(login)
+    Login::start(&mut login_command(&xtool), apple_id, password)
+}
+
+/// `xtool auth login` for [`login`]: nothing of the sign-in on its command
+/// line, which other programs on the computer can read.
+fn login_command(xtool: &Path) -> Command {
+    let mut command = xtool_command(xtool);
+    command.args(["auth", "login", "--mode", "password"]);
+    command
 }
 
 impl Login {
-    fn start(command: &mut Command, password: &str) -> Result<Login> {
+    /// xtool asks "Apple ID: ", then "Password: ": both answered at once.
+    fn start(command: &mut Command, apple_id: &str, password: &str) -> Result<Login> {
         use std::io::{Read, Write};
+        orchard_cache::runlog::secret(apple_id);
+        orchard_cache::runlog::secret(password);
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let mut input = child.stdin.take().expect("piped");
-        input.write_all(std::format!("{password}\n").as_bytes())?;
+        input.write_all(std::format!("{}\n{password}\n", apple_id.trim()).as_bytes())?;
         let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         for mut stream in [Box::new(child.stdout.take().expect("piped")) as Box<dyn Read + Send>, Box::new(child.stderr.take().expect("piped"))] {
             let said = said.clone();
@@ -1046,7 +1061,7 @@ impl Login {
             });
         }
         orchard_cache::runlog::line("xtool", "auth login, signing in with the Apple ID given in the window");
-        Ok(Login { child, input, said, seen: 0, logged: 0, secrets: vec![password.to_owned()] })
+        Ok(Login { child, input, said, seen: 0, logged: 0, secrets: vec![apple_id.trim().to_owned(), password.to_owned()] })
     }
 
     /// What xtool said so far, without the secrets and the Apple ID; its
@@ -1119,6 +1134,7 @@ impl Login {
 
     pub fn code(&mut self, code: &str) -> Result<()> {
         use std::io::Write;
+        orchard_cache::runlog::secret(code.trim());
         self.secrets.push(code.trim().to_owned());
         self.input.write_all(std::format!("{}\n", code.trim()).as_bytes())?;
         Ok(())
@@ -1262,17 +1278,21 @@ mod tests {
     #[test]
     fn the_password_and_the_code_are_never_in_what_xtool_said() {
         let mut command = Command::new("sh");
-        command.args(["-c", "read p; echo \"Logging in as someone@example.com with $p\"; printf 'Code:'; read c; echo \"Error: code $c refused for $p\"; exit 1"]);
-        let mut login = Login::start(&mut command, "hunter2-secret").unwrap();
+        command.args(["-c", "printf 'Apple ID: '; read u; printf 'Password: '; read p; echo; echo \"Logging in as $u with $p\"; printf 'Code:'; read c; echo \"Error: code $c refused for $p and $u\"; exit 1"]);
+        let mut login = Login::start(&mut command, " Some.One@example.com ", "hunter2-secret").unwrap();
         assert_eq!(login.next(Duration::from_secs(20)), Asked::Code);
         login.code("123456").unwrap();
         let Asked::Refused(why) = login.next(Duration::from_secs(20)) else { panic!("refused") };
         let captured = login.captured();
         for text in [&why, &captured] {
-            assert!(!text.contains("hunter2-secret") && !text.contains("123456") && !text.contains("someone@"), "{text}");
+            assert!(!text.contains("hunter2-secret") && !text.contains("123456") && !text.to_lowercase().contains("someone@"), "{text}");
         }
-        assert!(captured.contains("Logging in as <Apple ID> with •••"), "{captured}");
-        assert_eq!(why, "code ••• refused for •••");
+        assert!(captured.contains("Logging in as ••• with •••"), "{captured}");
+        assert_eq!(why, "code ••• refused for ••• and •••");
+        // Nor on xtool's command line, which `ps` shows.
+        let command = login_command(Path::new("xtool"));
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["auth", "login", "--mode", "password"]);
     }
 
     /// `xtool install` played by the shell, with its prompts as its
@@ -1283,6 +1303,21 @@ mod tests {
         let command = crate::terminal::command(Path::new("/bin/sh"), &["-c", script]);
         let watch = crate::chain::Watch { label: "xtool", limit: Duration::from_secs(30), question: Some(Duration::from_millis(500)), clean: xtool_clean, answers: XTOOL_ANSWERS };
         crate::chain::run_followed(command, (std::fs::File::create(&path).unwrap(), path), &watch, say).unwrap()
+    }
+
+    /// `xtool auth status` as its source prints it (AuthCommand,
+    /// 2.0.0-beta.6): the Apple ID stays out of xtool's own file, kept in
+    /// the cache's logs next to the run log.
+    #[test]
+    fn the_apple_id_is_left_out_of_xtools_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xtool.log");
+        let command = crate::terminal::command(Path::new("/bin/sh"), &["-c", "printf 'Logged in.\\n- Apple ID: some.one@icloud.com\\n- Team ID: AAAA\\n'"]);
+        let watch = crate::chain::Watch { label: "xtool", limit: Duration::from_secs(30), question: None, clean: xtool_clean, answers: &[] };
+        let ran = crate::chain::run_followed(command, (std::fs::File::create(&path).unwrap(), path.clone()), &watch, &|_| {}).unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("- Apple ID: <Apple ID>") && !kept.contains("some.one"), "{kept}");
+        assert!(ran.lines.iter().all(|l| !l.contains("some.one")), "{:?}", ran.lines);
     }
 
     const REVOKE: &str = "echo 'Installing to device: iPhone (udid: 0000)'; printf '\\n[Logging in] ...'; \
@@ -1313,8 +1348,8 @@ mod tests {
     #[test]
     fn the_sign_in_takes_the_first_team_of_several() {
         let mut command = Command::new("sh");
-        command.args(["-c", "read p; echo 'Logging in...'; printf '\\nSelect a team\\n0: Me (AAAA)\\n1: Work (BBBB)\\n'; printf 'Choice (0-1): '; read t; [ \"$t\" = 0 ]"]);
-        let mut login = Login::start(&mut command, "hunter2-secret").unwrap();
+        command.args(["-c", "read u; read p; echo 'Logging in...'; printf '\\nSelect a team\\n0: Me (AAAA)\\n1: Work (BBBB)\\n'; printf 'Choice (0-1): '; read t; [ \"$t\" = 0 ]"]);
+        let mut login = Login::start(&mut command, "me@example.com", "hunter2-secret").unwrap();
         assert_eq!(login.next(Duration::from_secs(20)), Asked::Done);
     }
 

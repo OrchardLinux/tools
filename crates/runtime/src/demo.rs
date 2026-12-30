@@ -148,6 +148,7 @@ fn ipados_layout() -> Layout {
             ipados_gb: total,
             ipados_used_gb: used,
             ipados_floor_gb: if gone { used } else { used + held },
+            exact: None,
             snapshot: (!gone).then(|| orchard_flow::HeldSnapshot {
                 name: if renamed { "orig-fs".into() } else { "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483".into() },
                 frees_gb: Some(held),
@@ -162,12 +163,12 @@ fn ipados_layout() -> Layout {
     }
     // ORCHARD_DEMO_SMALL=1: the 16 GB iPad of the design (8.3, 8.20), 14 GB used.
     if std::env::var_os("ORCHARD_DEMO_SMALL").is_some() {
-        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] };
+        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] };
     }
     if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), goes: None, outside_bytes: 0, stays: vec![] };
+        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: earlier_system(32), goes: None, outside_bytes: 0, stays: vec![] };
     }
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }
 }
 
 /// ORCHARD_DEMO_ENV: the disk the install system finds. `fresh`: 32 GB free
@@ -191,7 +192,7 @@ fn env_disk(kind: &str) -> Option<Layout> {
         replaces,
         boot: (!outside.is_empty()).then_some(0),
     });
-    Some(Layout { total_gb: total, ipados_gb: total - room, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes, outside_bytes: gb(room), stays: vec![] })
+    Some(Layout { total_gb: total, ipados_gb: total - room, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside, goes, outside_bytes: gb(room), stays: vec![] })
 }
 
 /// The disk ORCHARD_DEMO_ENV names, as a running Linux lists it.
@@ -218,6 +219,7 @@ fn env_layout(omarchy_gb: u32) -> Layout {
         ipados_gb: 128 - omarchy_gb,
         ipados_used_gb: 41,
         ipados_floor_gb: 0,
+        exact: None,
         snapshot: None,
         outside: if split { Vec::new() } else { earlier_system(omarchy_gb) },
         goes: Some(goes), outside_bytes: 0,
@@ -230,7 +232,7 @@ fn erased_layout() -> Layout {
     let total = ipados_layout().total_gb;
     let bytes = u64::from(total) * 1_000_000_000;
     let goes = orchard_flow::Goes { bytes: bytes - orchard_flow::BOOT_BYTES, replaces: None, boot: None };
-    Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: Some(goes), outside_bytes: bytes, stays: vec![] }
+    Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: Some(goes), outside_bytes: bytes, stays: vec![] }
 }
 
 /// orchard's list as the demo has it: Omarchy A and Minimal Alpine;
@@ -478,7 +480,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                 Effect::BootInstallEnv(_) if firetv() => {
                     due.push((at(1.5), Event::Detached { id: stick().id }));
                     due.push((at(15.), attached(UsbMode::Install)));
-                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] };
+                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] };
                     due.push((at(17.), Event::EnvReady { layout }));
                 }
                 Effect::BootInstallEnv(_) => {

@@ -346,6 +346,22 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     Ok(handle)
 }
 
+/// The secrets an effect carries (the Apple ID, its password and code,
+/// iOS's root password, the account's password and PIN) never reach the run
+/// log from here on: before the effect is logged or carried out.
+fn hide_secrets(effect: &Effect) {
+    let secrets: Vec<&str> = match effect {
+        Effect::SignIn { apple_id, password } => vec![apple_id.expose(), password.expose()],
+        Effect::SubmitCode(code) => vec![code.expose()],
+        Effect::EnterKdfu { password: Some(password), .. } => vec![password.expose()],
+        Effect::StartInstall(account) => vec![&account.password, &account.pin],
+        _ => Vec::new(),
+    };
+    for secret in secrets {
+        orchard_cache::runlog::secret(secret);
+    }
+}
+
 /// What the sign-in screens say when Apple, or the way to it, said no.
 fn refusal(why: &str, code: bool) -> String {
     let lower = why.to_lowercase();
@@ -557,6 +573,7 @@ impl<O: Observer> Driver<O> {
         }
         self.observer.stepped(&next);
         for effect in effects {
+            hide_secrets(&effect);
             let acts_on_device = matches!(
                 effect,
                 Effect::BootInstallEnv(_)
@@ -761,7 +778,7 @@ impl<O: Observer> Driver<O> {
                             lines.push(step.to_owned());
                             let _ = events.send(Event::StartLog("kloader".into(), lines.clone()));
                         };
-                        let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, purpose, password, &say);
+                        let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, purpose, password.map(|p| p.expose().to_owned()), &say);
                         orchard_cache::note!("{} kdfu: {outcome:?}", crate::install::stamp());
                         let _ = events.send(match outcome {
                             crate::kloader::Outcome::Launched => Event::KdfuLaunched,
@@ -820,7 +837,7 @@ impl<O: Observer> Driver<O> {
                 Effect::SignIn { apple_id, password } => {
                     let (executor, events, slot) = (self.executor.clone(), self.events.clone(), self.login.clone());
                     std::thread::spawn(move || {
-                        let event = match crate::access_dopamine::login(&executor, &apple_id, &password) {
+                        let event = match crate::access_dopamine::login(&executor, apple_id.expose(), password.expose()) {
                             Ok(mut login) => match login.next(Duration::from_secs(120)) {
                                 crate::access_dopamine::Asked::Code => {
                                     *slot.lock().expect("login") = Some(login);
@@ -841,7 +858,7 @@ impl<O: Observer> Driver<O> {
                             let _ = events.send(Event::SignInRefused("The sign-in ended. Sign in again.".into()));
                             return;
                         };
-                        let event = match login.code(&code).map(|()| login.next(Duration::from_secs(120))) {
+                        let event = match login.code(code.expose()).map(|()| login.next(Duration::from_secs(120))) {
                             Ok(crate::access_dopamine::Asked::Done) => Event::SignedIn,
                             // Asked again: that code wasn't it.
                             Ok(crate::access_dopamine::Asked::Code) => {

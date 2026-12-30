@@ -242,7 +242,10 @@ impl KdfuFlags {
             kloader::set_resize_helper(Some(path.clone()));
         }
         let password = match (&self.ios_password, &self.ios_password_file) {
-            (Some(p), _) => Some(p.clone()),
+            (Some(p), _) => {
+                orchard_cache::runlog::secret(p);
+                Some(p.clone())
+            }
             (None, Some(file)) => Some(read_secret(file)?),
             (None, None) => None,
         };
@@ -796,7 +799,9 @@ pub(super) fn read_secret(path: &PathBuf) -> Result<String, String> {
     } else {
         std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
     };
-    Ok(text.lines().next().unwrap_or("").to_owned())
+    let secret = text.lines().next().unwrap_or("").to_owned();
+    orchard_cache::runlog::secret(&secret);
+    Ok(secret)
 }
 
 /// The DFU steps: words with the buttons in blue, and how long each takes.
@@ -2261,7 +2266,7 @@ impl Shared {
                     out.fail("iOS turned down its default root password (alpine) and no key signs in. Run again with --ios-password-file FILE (or - for stdin), or add Orchard's key to root's authorized_keys");
                     return Some(finish(out, Exit::NeedsInput, "needs-input", "--ios-password-file"));
                 };
-                send(Event::EditIosPassword(password));
+                send(Event::EditIosPassword(password.into()));
                 send(Event::Continue);
             }
             _ => {}
@@ -2992,6 +2997,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut code = Asked::default();
     let mut pwned_failed = 0u32;
     // --apple-password-file, read when the sign-in asks.
+    if let Some(apple_id) = &args.apple_id {
+        orchard_cache::runlog::secret(apple_id);
+    }
     let mut apple_password = args.apple_password_file.as_ref().map(read_secret);
     let mut split_done = false;
     // The reason a split was refused, as last said (it is asked again after it),
@@ -3249,7 +3257,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     // The flags answer once; after a refusal it is asked.
                     let given = !sign_in.asked;
                     sign_in = Asked { asked: true, busy: false };
-                    let apple_id = args.apple_id.clone().filter(|_| given).or_else(|| out.term.ask(vec![s(format!("  {:<19}", "Apple ID"), SUB)], false)).filter(|v| !v.trim().is_empty());
+                    let apple_id = args.apple_id.clone().filter(|_| given).or_else(|| out.term.ask_private(vec![s(format!("  {:<19}", "Apple ID"), SUB)])).filter(|v| !v.trim().is_empty());
                     let password = match (&apple_id, apple_password.take().filter(|_| given)) {
                         (None, _) => None,
                         (Some(_), Some(Ok(password))) => Some(password),
@@ -3264,7 +3272,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.fail("Run again with --apple-id ID and --apple-password-file FILE (or - for stdin)");
                         return finish(&mut out, Exit::Usage, "input", "no Apple ID");
                     };
-                    send(Event::EditSignIn { apple_id: apple_id.trim().to_owned(), password });
+                    send(Event::EditSignIn { apple_id: apple_id.trim().into(), password: password.into() });
                     send(Event::Continue);
                 }
             }
@@ -3283,12 +3291,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.warn(problem);
                     }
                     code = Asked { asked: true, busy: false };
-                    let Some(typed) = out.term.ask(vec![s(format!("  {:<19}", "Code"), SUB)], false).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else {
+                    let Some(typed) = out.term.ask_private(vec![s(format!("  {:<19}", "Code"), SUB)]).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else {
                         out.event(json!({"event": "needs", "action": "input", "what": "apple-code"}));
                         out.fail("Apple asks for a code it sent to your devices: run this in a terminal to type it");
                         return finish(&mut out, Exit::Usage, "input", "no code");
                     };
-                    send(Event::EditCode(typed));
+                    send(Event::EditCode(typed.into()));
                     send(Event::Continue);
                 }
             }
@@ -5594,7 +5602,7 @@ channels = [{ name = "stable" }]
         use orchard_flow::assets::{Asset, AssetState};
         let device = run(Sequence::HomePower, Phase::ready()).device;
         let installing = |percent, streamed| State::Installing { device: device.clone(), percent, link: Link::Up, streamed, step: None };
-        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
+        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
         let account = |env| State::CreateAccount { device: device.clone(), account: Default::default(), env, erase_approved: false, slow: false };
         let mut flow = Flow::new();
         for asset in [Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage] {
@@ -5872,8 +5880,10 @@ channels = [{ name = "stable" }]
     /// The storage of the run of 2026-12-16: 64 GB of iPadOS and an
     /// earlier Debian after it.
     fn split_layout() -> Layout {
+        // The words depend on the device kind, which other tests set too.
+        orchard_flow::set_device_model(orchard_flow::Model::IpadHome);
         let part = |name: &str, filesystem: &str, gb| orchard_flow::Partition { name: name.into(), filesystem: filesystem.into(), gb };
-        Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], goes: None, outside_bytes: 0, stays: vec![] }
+        Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], goes: None, outside_bytes: 0, stays: vec![] }
     }
 
     /// The long lines of that run, which the terminal broke mid-word
@@ -6316,7 +6326,7 @@ channels = [{ name = "stable" }]
 
     #[test]
     fn the_layout_bars_fill_their_width() {
-        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
+        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);

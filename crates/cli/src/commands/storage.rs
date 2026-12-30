@@ -7,7 +7,7 @@
 //!
 //! Plain functions of the storage and a width; the terminal's side is
 //! [`super::prompts::Ui::storage`].
-use super::split_bar::{self, bar_width, handle_at, handle_row, step_of, Chosen, Ends, Line, Pen, Range, Rgb, EMPTY, FG, FROM, HANDLE, INDENT, MUTED, SPARE, TO, YELLOW};
+use super::split_bar::{self, bar_width, handle_at, handle_row, in_gb, Chosen, Ends, Line, Pen, Range, Rgb, EMPTY, FG, FROM, GB, HANDLE, INDENT, MUTED, NEAR, SPARE, TO, YELLOW};
 
 /// Other partitions, the snapshot, what is taken away, and Apple's own.
 const OTHER: Rgb = (84, 158, 152);
@@ -25,15 +25,16 @@ const WIDEST: usize = 100;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Storage {
-    /// What the system and the space after it share, in GB.
-    pub total: u32,
+    /// What the system and the space after it share, in bytes, as every
+    /// size here but the others' whole GB.
+    pub total: u64,
     /// The device's own system: its name, its size and what it uses without
     /// its snapshot.
     pub os: String,
-    pub now: u32,
-    pub used: u32,
+    pub now: u64,
+    pub used: u64,
     /// What it can't go below now.
-    pub floor: u32,
+    pub floor: u64,
     /// Its system snapshot, where there is one, and the GB only it holds
     /// (None: less than one, or not known).
     pub snapshot: bool,
@@ -45,6 +46,8 @@ pub struct Storage {
     pub stays: Vec<(String, String)>,
     /// The system that is installed into the space after it.
     pub adds: Option<Adds>,
+    /// Only whole GB can be freed: an app on the device is told so many.
+    pub whole: bool,
 }
 
 /// A system an install puts after the device's own.
@@ -67,26 +70,33 @@ pub struct Marked {
 }
 
 impl Storage {
-    fn held(&self, removing: bool) -> u32 {
-        if removing { 0 } else { self.held.unwrap_or(0) }
+    fn held(&self, removing: bool) -> u64 {
+        if removing { 0 } else { u64::from(self.held.unwrap_or(0)) * GB }
     }
 
     /// The smallest size: what it needs and room to run in; the size it has
     /// always fits.
-    pub fn least(&self, removing: bool) -> u32 {
-        let needs = if removing { self.floor.saturating_sub(self.held.unwrap_or(0)) } else { self.floor };
-        (needs + orchard_flow::HEADROOM_GB).min(self.now)
+    pub fn least(&self, removing: bool) -> u64 {
+        // With a snapshot there, the floor is APFS's own: where the
+        // snapshot's blocks lie, near the end on iOS 12 to 14, however
+        // little is used. It says nothing about the size without it; what
+        // is used does, and the device is asked again once it is gone.
+        let needs = if removing { self.used } else { self.floor };
+        let least = orchard_flow::smallest_ipados(needs);
+        // The disk's own size is a few blocks short of whole GB.
+        let least = if self.whole { self.total.saturating_sub((self.total + NEAR).saturating_sub(least) / GB * GB) } else { least };
+        least.min(self.now)
     }
 
     fn range(&self, removing: bool) -> Range {
         let least = self.least(removing);
         let over = self.adds.as_ref().map(|new| format!("{} needs {} GB.", new.name, new.needs));
-        Range { least, most: self.most(), under: Some(format!("{} can't go below {least} GB.", self.os)), over, grows_left: false }
+        Range { least, most: self.most(), under: Some(format!("{} can't go below {} GB.", self.os, in_gb(least))), over, grows_left: false }
     }
 
     /// The largest size: what a new system needs stays free for it.
-    pub fn most(&self) -> u32 {
-        self.total.saturating_sub(self.adds.as_ref().map_or(0, |new| new.needs))
+    pub fn most(&self) -> u64 {
+        self.total.saturating_sub(self.adds.as_ref().map_or(0, |new| u64::from(new.needs) * GB))
     }
 
     /// Whether what is installed has room at all.
@@ -94,16 +104,21 @@ impl Storage {
         self.least(self.snapshot && self.removable) <= self.most()
     }
 
-    /// The size as it goes from `now` to `gb`: "iOS 28 GB → 23 GB".
-    pub fn change(&self, gb: u32) -> String {
-        let own = match gb == self.now {
-            true => format!("{} {gb} GB, as now", self.os),
-            false => format!("{} {} GB → {gb} GB", self.os, self.now),
+    /// The size as it goes from `now` to `bytes`: "iOS 28 GB → 23 GB".
+    pub fn change(&self, bytes: u64) -> String {
+        let own = match bytes == self.now {
+            true => format!("{} {} GB, as now", self.os, in_gb(bytes)),
+            false => format!("{} {} GB → {} GB", self.os, in_gb(self.now), in_gb(bytes)),
         };
         match &self.adds {
-            Some(new) => format!("{own}, {} {} GB", new.name, self.new_gb(gb)),
+            Some(new) => format!("{own}, {} {} GB", new.name, self.new_gb(bytes)),
             None => own,
         }
+    }
+
+    /// The last question before it: "Resize iOS to 5.3 GB?".
+    pub fn question(&self, bytes: u64) -> String {
+        format!("Resize {} to {} GB?", self.os, in_gb(bytes))
     }
 
     /// Everything a resize takes away, as its confirmation names it.
@@ -116,29 +131,28 @@ impl Storage {
     }
 
     /// The new system's own GB beside its boot partition, for this size.
-    fn new_gb(&self, gb: u32) -> String {
-        shown_gb(u64::from(self.total.saturating_sub(gb)) * GB - orchard_flow::BOOT_BYTES.min(u64::from(self.total.saturating_sub(gb)) * GB))
+    fn new_gb(&self, bytes: u64) -> String {
+        in_gb(self.total.saturating_sub(bytes).saturating_sub(orchard_flow::BOOT_BYTES))
+    }
+
+    /// The whole GB after this size, as an app on the device is told them.
+    pub fn new_whole(&self, bytes: u64) -> u32 {
+        ((self.total.saturating_sub(bytes) + GB / 2) / GB) as u32
     }
 
     /// As it is, with nothing marked but what every resize erases; with a
     /// new system, the size that makes its room.
     pub fn start(&self) -> Marked {
         let Some(new) = &self.adds else {
-            return Marked { size: Chosen { gb: self.now, ..Default::default() }, removing: false };
+            return Marked { size: Chosen { bytes: self.now, ..Default::default() }, removing: false };
         };
         // The snapshot is marked only where there is no room beside it.
         let removing = self.least(false) > self.most() && self.snapshot && self.removable;
-        let gb = self.total.saturating_sub(new.gets).min(self.most()).max(self.least(removing));
-        Marked { size: Chosen { gb, ..Default::default() }, removing }
+        let bytes = self.total.saturating_sub(u64::from(new.gets) * GB).min(self.most()).max(self.least(removing));
+        // The split that is there is kept, not moved by a part of a GB.
+        let bytes = if bytes.abs_diff(self.now) < GB && self.now <= self.most() { self.now } else { bytes };
+        Marked { size: Chosen { bytes, ..Default::default() }, removing }
     }
-}
-
-const GB: u64 = 1_000_000_000;
-
-/// Bytes as GB, with a decimal where they have one: "5", "31.5".
-fn shown_gb(bytes: u64) -> String {
-    let text = format!("{:.1}", bytes as f64 / GB as f64);
-    text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
 }
 
 /// A row of the list: its colour, name, size and note. `widest`: the names'
@@ -160,14 +174,17 @@ impl Rows {
         let columns = super::term::text_width;
         let name = super::term::cut_end(name, self.widest);
         let left = self.room.saturating_sub(columns(INDENT) + 2 + self.widest + 2 + self.digits + 5);
-        Pen::default()
+        let row = Pen::default()
             .text(INDENT, FG)
             .text("■ ", mark)
             .text(&format!("{name}{}  ", " ".repeat(self.widest - columns(&name).min(self.widest))), FG)
             .text(&format!("{size:>digits$}", digits = self.digits), tint)
-            .text(" GB  ", FG)
-            .text(&super::term::cut_end(note, left), says)
-            .done()
+            .text(" GB", FG);
+        // No room for a word of the note: none of it.
+        if note.is_empty() || left < 4 {
+            return row.done();
+        }
+        row.text("  ", FG).text(&super::term::cut_end(note, left), says).done()
     }
 }
 
@@ -221,9 +238,9 @@ impl Place {
     /// The step's answer: "Fedora Remix 5 GB, iOS stays 27 GB".
     pub fn answer(&self) -> String {
         if self.now == 0 {
-            return format!("{} {} GB", self.name, shown_gb(self.bytes));
+            return format!("{} {} GB", self.name, in_gb(self.bytes));
         }
-        format!("{} {} GB, {} stays {} GB", self.name, shown_gb(self.bytes), self.os, self.now)
+        format!("{} {} GB, {} stays {} GB", self.name, in_gb(self.bytes), self.os, self.now)
     }
 
     /// The disk as the install leaves it.
@@ -251,13 +268,13 @@ impl Place {
             lines.push(rows.row(split_bar::mix(FROM, TO, 0.3), &self.os, &self.now.to_string(), FG, "stays", MUTED));
         }
         lines.push(rows.row(NEW, "boot", BOOT, FG, if self.boot_new { "new" } else { "stays" }, if self.boot_new { NEW } else { MUTED }));
-        lines.push(rows.row(NEW, &self.name, &shown_gb(self.bytes), FG, "new", NEW));
+        lines.push(rows.row(NEW, &self.name, &in_gb(self.bytes), FG, "new", NEW));
         for (name, gb, erased) in &self.others {
             let (note, says) = if *erased { ("will be erased", RED) } else { ("stays", MUTED) };
             lines.push(rows.row(if *erased { RED } else { OTHER }, name, &gb.to_string(), FG, note, says));
         }
         if self.free >= GB {
-            lines.push(rows.row(SPARE, "free", &shown_gb(self.free), FG, "", MUTED));
+            lines.push(rows.row(SPARE, "free", &in_gb(self.free), FG, "", MUTED));
         }
         lines.push(Pen::default().done());
         let left = room.saturating_sub(INDENT.len());
@@ -281,21 +298,21 @@ fn width(d: &Storage, room: usize) -> usize {
 
 /// What a key makes of what is marked. `first` is its first byte, `next`
 /// gives the rest of an arrow key's sequence.
-pub fn press(d: &Storage, at: &Marked, first: u8, next: &mut dyn FnMut() -> Option<u8>, room: usize) -> (Marked, Option<Ends>) {
+pub fn press(d: &Storage, at: &Marked, first: u8, next: &mut dyn FnMut() -> Option<u8>) -> (Marked, Option<Ends>) {
     match first {
         b's' | b'S' if d.snapshot && d.removable => {
             let removing = !at.removing;
             // Kept again: the size goes back up to what the snapshot needs.
-            let gb = at.size.gb.max(d.least(removing));
-            if gb > d.most() {
+            let bytes = at.size.bytes.max(d.least(removing));
+            if bytes > d.most() {
                 return (Marked { size: Chosen { note: Some("There is no room beside the snapshot.".into()), ..at.size.clone() }, ..at.clone() }, None);
             }
-            (Marked { size: Chosen { gb, ..Default::default() }, removing }, None)
+            (Marked { size: Chosen { bytes, ..Default::default() }, removing }, None)
         }
-        b'm' | b'M' => (Marked { size: Chosen { gb: d.least(at.removing), ..Default::default() }, ..at.clone() }, None),
+        b'm' | b'M' => (Marked { size: Chosen { bytes: d.least(at.removing), ..Default::default() }, ..at.clone() }, None),
         _ => {
             let key = split_bar::press(first, next);
-            let (size, ends) = split_bar::turn(&d.range(at.removing), &at.size, key, step_of(d.total, width(d, room)));
+            let (size, ends) = split_bar::turn(&d.range(at.removing), &at.size, key);
             (Marked { size, removing: at.removing }, ends)
         }
     }
@@ -303,13 +320,13 @@ pub fn press(d: &Storage, at: &Marked, first: u8, next: &mut dyn FnMut() -> Opti
 
 /// The disk with what is marked on it: always the same number of lines.
 pub fn screen(d: &Storage, at: &Marked, room: usize) -> Vec<Line> {
-    let (width, os) = (width(d, room), at.size.gb);
-    let cell = |gb: u32| ((f64::from(gb) / f64::from(d.total.max(1))) * width as f64).round() as usize;
+    let (width, os) = (width(d, room), at.size.bytes);
+    let cell = |bytes: u64| ((bytes as f64 / d.total.max(1) as f64) * width as f64).round() as usize;
     let (used, held) = (cell(d.used), cell(d.used + d.held(at.removing)));
     let handle = handle_at(d.total, os, width);
     let (start, shifted) = (handle / 2, handle % 2 == 1);
     // What lies after the system now stays where it is on the bar.
-    let others = cell(d.now)..cell(d.now + d.parts.iter().map(|p| p.1).sum::<u32>());
+    let others = cell(d.now)..cell(d.now + d.parts.iter().map(|p| u64::from(p.1) * GB).sum::<u64>());
     let behind = |i: usize| match others.contains(&i) {
         _ if d.adds.is_some() => NEW,
         true => OTHER,
@@ -342,24 +359,24 @@ pub fn screen(d: &Storage, at: &Marked, room: usize) -> Vec<Line> {
     }
     let columns = |text: &str| super::term::text_width(text);
     let names = d.parts.iter().map(|p| p.0.as_str()).chain(d.stays.iter().map(|p| p.0.as_str())).chain(d.adds.iter().map(|new| new.name.as_str())).chain([d.os.as_str(), "snapshot"]);
-    let rows = Rows::of(room, if d.adds.is_some() { 5 } else { 3 }, names);
+    let rows = Rows::of(room, if d.adds.is_some() { 5 } else { 4 }, names);
     let row = |mark, name: &str, size: &str, tint, note: &str, says| rows.row(mark, name, size, tint, note, says);
     let change = match os.cmp(&d.now) {
-        std::cmp::Ordering::Greater => format!("+{} GB", os - d.now),
-        std::cmp::Ordering::Less => format!("−{} GB", d.now - os),
+        std::cmp::Ordering::Greater => format!("+{} GB", in_gb(os - d.now)),
+        std::cmp::Ordering::Less => format!("−{} GB", in_gb(d.now - os)),
         std::cmp::Ordering::Equal => "as now".to_owned(),
     };
     let mut lines = vec![handle_row(d.total, os, width, true), bar.done(), handle_row(d.total, os, width, false)];
     // A size being typed stands in the size's own place.
-    let (size, tint) = if at.size.typed.is_empty() { (os.to_string(), FG) } else { (at.size.typed.clone(), FROM) };
-    lines.push(row(split_bar::mix(FROM, TO, 0.3), &d.os, &size, tint, &format!("{change:<8} {} GB used", d.used), MUTED));
+    let (size, tint) = if at.size.typed.is_empty() { (in_gb(os), FG) } else { (at.size.typed.clone(), FROM) };
+    lines.push(row(split_bar::mix(FROM, TO, 0.3), &d.os, &size, tint, &format!("{change:<9} {} GB used", in_gb(d.used)), MUTED));
     if d.snapshot {
         let (note, says) = if at.removing { ("will be removed", RED) } else { ("inside it, a system snapshot", MUTED) };
         lines.push(row(HELD, "snapshot", &d.held.map_or("<1".to_owned(), |gb| gb.to_string()), FG, note, says));
     }
     if let Some(new) = &d.adds {
         lines.push(row(NEW, "boot", BOOT, FG, "new", NEW));
-        let (note, says) = match d.total.saturating_sub(os) < new.recommends {
+        let (note, says) = match d.total.saturating_sub(os) + NEAR < u64::from(new.recommends) * GB {
             true => (format!("new, {} GB recommended", new.recommends), YELLOW),
             false => ("new".to_owned(), NEW),
         };
@@ -369,7 +386,7 @@ pub fn screen(d: &Storage, at: &Marked, room: usize) -> Vec<Line> {
         lines.push(row(OTHER, name, &gb.to_string(), FG, "will be erased", RED));
     }
     if d.adds.is_none() {
-        lines.push(row(SPARE, "free", &d.total.saturating_sub(os).to_string(), FG, "", MUTED));
+        lines.push(row(SPARE, "free", &in_gb(d.total.saturating_sub(os)), FG, "", MUTED));
     }
     for (name, size) in &d.stays {
         lines.push(row(APPLE, name, size, FG, "Apple's, stays", MUTED));
@@ -391,16 +408,16 @@ mod tests {
     use super::*;
 
     fn phone() -> Storage {
-        Storage { total: 32, os: "iOS".into(), now: 28, used: 21, floor: 21, parts: vec![("omarchy-a".into(), 4)], ..Default::default() }
+        Storage { total: 32 * GB, os: "iOS".into(), now: 28 * GB, used: 21 * GB, floor: 21 * GB, parts: vec![("omarchy-a".into(), 4)], ..Default::default() }
     }
 
     fn tablet() -> Storage {
-        Storage { total: 32, os: "iOS".into(), now: 32, used: 14, floor: 20, snapshot: true, held: Some(6), removable: true, ..Default::default() }
+        Storage { total: 32 * GB, os: "iOS".into(), now: 32 * GB, used: 14 * GB, floor: 20 * GB, snapshot: true, held: Some(6), removable: true, ..Default::default() }
     }
 
     fn key(d: &Storage, at: &Marked, bytes: &[u8]) -> (Marked, Option<Ends>) {
         let mut rest = bytes[1..].iter().copied();
-        press(d, at, bytes[0], &mut || rest.next(), 80)
+        press(d, at, bytes[0], &mut || rest.next())
     }
 
     fn plain(d: &Storage, at: &Marked, room: usize) -> Vec<String> {
@@ -411,16 +428,18 @@ mod tests {
     fn the_whole_disk_shows_before_anything_is_changed() {
         let d = phone();
         let rows = plain(&d, &d.start(), 80);
-        assert_eq!(rows[3..], ["  ■ iOS         28 GB  as now   21 GB used", "  ■ omarchy-a    4 GB  will be erased", "  ■ free         4 GB", "", "  ← → size · m smallest · Enter apply · Esc cancel"]);
+        assert_eq!(rows[3..], ["  ■ iOS          28 GB  as now    21 GB used", "  ■ omarchy-a     4 GB  will be erased", "  ■ free          4 GB", "", "  ← → size · m smallest · Enter apply · Esc cancel"]);
         assert!(rows[1].contains('▓') && rows[1].contains('▒') && rows[1].ends_with('█'), "{}", rows[1]);
     }
 
     #[test]
     fn enter_applies_whatever_the_size() {
         let d = phone();
-        assert_eq!(key(&d, &d.start(), b"\r").1, Some(Ends::Taken(28)));
-        assert_eq!(d.change(28), "iOS 28 GB, as now");
-        assert_eq!(d.change(23), "iOS 28 GB → 23 GB");
+        assert_eq!(key(&d, &d.start(), b"\r").1, Some(Ends::Taken(28 * GB)));
+        assert_eq!(d.change(28 * GB), "iOS 28 GB, as now");
+        assert_eq!(d.change(23 * GB), "iOS 28 GB → 23 GB");
+        assert_eq!(d.change(5_300_000_000), "iOS 28 GB → 5.3 GB");
+        assert_eq!(d.question(5_300_000_000), "Resize iOS to 5.3 GB?");
         assert_eq!(d.erased(false), ["omarchy-a (4 GB)"]);
     }
 
@@ -428,40 +447,40 @@ mod tests {
     fn the_size_goes_from_what_it_needs_to_the_whole_disk() {
         let d = phone();
         let at = key(&d, &d.start(), b"\x1b[C").0;
-        assert_eq!(at.size.gb, 29);
-        assert_eq!(key(&d, &d.start(), b"\x1b[D").0.size.gb, 27);
-        assert_eq!(key(&d, &d.start(), b"\x1b[F").0.size.gb, 32);
+        assert_eq!(at.size.bytes, 29 * GB);
+        assert_eq!(key(&d, &d.start(), b"\x1b[D").0.size.bytes, 27 * GB);
+        assert_eq!(key(&d, &d.start(), b"\x1b[F").0.size.bytes, 32 * GB);
         let small = key(&d, &at, b"m").0;
-        assert_eq!((small.size.gb, small.size.note.clone()), (23, None));
+        assert_eq!((small.size.bytes, small.size.note.clone()), (21_500_000_000, None));
         let under = key(&d, &small, b"\x1b[D").0;
-        assert_eq!((under.size.gb, under.size.note.as_deref()), (23, Some("iOS can't go below 23 GB.")));
+        assert_eq!((under.size.bytes, under.size.note.as_deref()), (21_500_000_000, Some("iOS can't go below 21.5 GB.")));
         // A typed size is the system's own.
         let typed = key(&d, &key(&d, &d.start(), b"2").0, b"5").0;
-        assert_eq!((typed.size.gb, key(&d, &typed, b"\r").1), (25, Some(Ends::Taken(25))));
+        assert_eq!((typed.size.bytes, key(&d, &typed, b"\r").1), (25 * GB, Some(Ends::Taken(25 * GB))));
         let wrong = key(&d, &d.start(), b"9").0;
-        assert_eq!(key(&d, &wrong, b"\r"), (Marked { size: Chosen { note: Some("Between 23 and 32 GB.".into()), ..wrong.size.clone() }, removing: false }, None));
+        assert_eq!(key(&d, &wrong, b"\r"), (Marked { size: Chosen { note: Some("Between 21.5 and 32 GB.".into()), ..wrong.size.clone() }, removing: false }, None));
         assert_eq!(key(&d, &d.start(), b"\x1b").1, Some(Ends::Left));
     }
 
     #[test]
     fn a_full_system_can_stay_as_it_is() {
-        let d = Storage { now: 22, ..phone() };
-        assert_eq!(d.least(false), 22);
-        assert_eq!(key(&d, &d.start(), b"\r").1, Some(Ends::Taken(22)));
+        let d = Storage { now: 21_200_000_000, ..phone() };
+        assert_eq!(d.least(false), d.now);
+        assert_eq!(key(&d, &d.start(), b"\r").1, Some(Ends::Taken(d.now)));
     }
 
     #[test]
     fn the_snapshot_is_marked_on_the_same_screen() {
         let d = tablet();
         let kept = key(&d, &d.start(), b"m").0;
-        assert_eq!(key(&d, &kept, b"\x1b[D").0.size.note.as_deref(), Some("iOS can't go below 22 GB."));
+        assert_eq!(key(&d, &kept, b"\x1b[D").0.size.note.as_deref(), Some("iOS can't go below 20.5 GB."));
         let gone = key(&d, &kept, b"s").0;
-        assert!(gone.removing && plain(&d, &gone, 80)[4].ends_with("snapshot    6 GB  will be removed"));
+        assert!(gone.removing && plain(&d, &gone, 80)[4].ends_with("snapshot     6 GB  will be removed"));
         assert!(plain(&d, &gone, 80).last().unwrap().contains("s keep snapshot"));
         let small = key(&d, &gone, b"m").0;
-        assert_eq!(small.size.gb, 16);
+        assert_eq!(small.size.bytes, 14_500_000_000);
         // Kept again, the size is one that fits with it.
-        assert_eq!(key(&d, &small, b"s").0.size.gb, 22);
+        assert_eq!(key(&d, &small, b"s").0.size.bytes, 20_500_000_000);
         assert_eq!(d.erased(true), ["the system snapshot (6 GB)"]);
         // One nothing can remove is shown, without the key.
         let fixed = Storage { removable: false, ..tablet() };
@@ -476,14 +495,14 @@ mod tests {
     fn an_install_shows_what_it_adds_and_keeps_its_room() {
         // iOS needs 23 of the 32 GB: the new system gets what is left.
         let d = with_new();
-        assert_eq!((d.start().size.gb, d.most(), d.has_room()), (23, 25, true));
+        assert_eq!((d.start().size.bytes, d.most(), d.has_room()), (21_500_000_000, 25 * GB, true));
         let rows = plain(&d, &d.start(), 80);
-        assert_eq!(rows[3..8], ["  ■ iOS              23 GB  −5 GB    21 GB used", "  ■ boot            0.5 GB  new", "  ■ Fedora Remix    8.5 GB  new, 12 GB recommended", "  ■ omarchy-a         4 GB  will be erased", ""]);
-        assert_eq!(d.change(23), "iOS 28 GB → 23 GB, Fedora Remix 8.5 GB");
+        assert_eq!(rows[3..8], ["  ■ iOS            21.5 GB  −6.5 GB   21 GB used", "  ■ boot            0.5 GB  new", "  ■ Fedora Remix     10 GB  new, 12 GB recommended", "  ■ omarchy-a         4 GB  will be erased", ""]);
+        assert_eq!(d.change(23 * GB), "iOS 28 GB → 23 GB, Fedora Remix 8.5 GB");
         let end = key(&d, &d.start(), b"\x1b[F").0;
-        assert_eq!(end.size.gb, 25);
+        assert_eq!(end.size.bytes, 25 * GB);
         assert_eq!(key(&d, &end, b"\x1b[C").0.size.note.as_deref(), Some("Fedora Remix needs 7 GB."));
-        assert!(!Storage { used: 30, floor: 30, now: 32, ..with_new() }.has_room());
+        assert!(!Storage { used: 30 * GB, floor: 30 * GB, now: 32 * GB, ..with_new() }.has_room());
     }
 
     /// Room only without the snapshot: it is marked, and can't be kept.
@@ -491,14 +510,14 @@ mod tests {
     fn a_snapshot_in_the_way_of_an_install_is_marked() {
         let d = Storage { adds: Some(Adds { name: "Debian".into(), needs: 12, recommends: 12, gets: 12 }), ..tablet() };
         let at = d.start();
-        assert!(at.removing && d.has_room() && at.size.gb == 20);
+        assert!(at.removing && d.has_room() && at.size.bytes == 20 * GB);
         let kept = key(&d, &at, b"s").0;
         assert!(kept.removing && kept.size.note.is_some());
     }
 
     fn place(outside: &[(&str, u32)], goes: orchard_flow::Goes, ios: u32) -> Place {
         let outside = outside.iter().map(|(name, gb)| orchard_flow::Partition { name: (*name).into(), filesystem: "ext4".into(), gb: *gb }).collect();
-        let layout = orchard_flow::Layout { total_gb: 64, ipados_gb: ios, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes: Some(goes), outside_bytes: u64::from(64 - ios) * GB, stays: vec![] };
+        let layout = orchard_flow::Layout { total_gb: 64, ipados_gb: ios, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside, goes: Some(goes), outside_bytes: u64::from(64 - ios) * GB, stays: vec![] };
         Place::of(&layout, "iOS", "Fedora Remix").unwrap()
     }
 
@@ -530,15 +549,93 @@ mod tests {
     #[test]
     fn erasing_its_own_system_names_everything_on_the_disk() {
         let outside = vec![orchard_flow::Partition { name: "Debian".into(), filesystem: "ext4".into(), gb: 31 }];
-        let layout = orchard_flow::Layout { total_gb: 64, ipados_gb: 33, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes: None, outside_bytes: 0, stays: vec![] };
+        let layout = orchard_flow::Layout { total_gb: 64, ipados_gb: 33, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside, goes: None, outside_bytes: 0, stays: vec![] };
         assert_eq!(all_of(&layout, "iOS"), ["iOS (33 GB), your apps and data", "Debian (31 GB)"]);
+    }
+
+    /// An app on the device is told the new system's whole GB: every size
+    /// offered is one it can make, and the smallest is what the disk has
+    /// beside whole GB.
+    #[test]
+    fn an_app_is_offered_only_sizes_it_can_make() {
+        let d = Storage { floor: 4_800_000_000, snapshot: false, removable: false, whole: true, adds: Some(Adds { name: "Debian".into(), needs: 10, recommends: 10, gets: 10 }), ..air() };
+        assert_eq!((d.least(false), d.most(), d.has_room()), (5_999_946_752, 5_999_946_752, true));
+        assert_eq!((d.start().size.bytes, d.new_whole(d.start().size.bytes)), (5_999_946_752, 10));
+        assert!(plain(&d, &d.start(), 80).iter().any(|row| row.ends_with("9.5 GB  new")));
+        assert!(!Storage { floor: 5_600_000_000, ..d }.has_room());
+    }
+
+    /// The split of an earlier install stays as it is, whatever its odd size.
+    #[test]
+    fn a_split_that_is_there_starts_as_now() {
+        let d = Storage { now: 24_700_000_000, adds: Some(Adds { name: "Debian".into(), needs: 5, recommends: 5, gets: 7 }), ..phone() };
+        assert_eq!((d.start().size.bytes, d.new_whole(d.now)), (d.now, 7));
+    }
+
+    /// An iPad Air on iPadOS 12.5.5 (2026-12-29): 4.6 of 16 GB used, and
+    /// APFS's minimum with the restore's snapshot is 15.85 GB. Nothing tells
+    /// what the snapshot holds. The size must be free once it is marked.
+    #[test]
+    fn a_snapshot_at_the_disks_end_holds_no_size_once_it_goes() {
+        let d = air();
+        assert_eq!(d.least(false), d.now);
+        let gone = key(&d, &d.start(), b"s").0;
+        assert!(gone.removing);
+        let small = key(&d, &gone, b"m").0;
+        assert_eq!((in_gb(small.size.bytes).as_str(), small.size.note.clone()), ("5.1", None));
+        let typed = key(&d, &gone, b"8").0;
+        assert_eq!(key(&d, &typed, b"\r").1, Some(Ends::Taken(8 * GB)));
+    }
+
+    fn air() -> Storage {
+        Storage { total: 15_999_946_752, os: "iPadOS".into(), now: 15_999_926_272, used: 4_613_324_800, floor: 15_846_080_512, snapshot: true, held: None, removable: true, ..Default::default() }
+    }
+
+    /// The same iPad with the snapshot gone: whole GB between the smallest
+    /// size and the disk's last block, both exact.
+    #[test]
+    fn both_ends_are_exact_and_whole_gb_lie_between() {
+        let d = Storage { floor: 4_800_000_000, snapshot: false, removable: false, ..air() };
+        let go = |at: &Marked, bytes: &[u8]| key(&d, at, bytes).0;
+        let (left, right, up, down) = (&b"\x1b[D"[..], &b"\x1b[C"[..], &b"\x1b[A"[..], &b"\x1b[B"[..]);
+        let mut at = d.start();
+        let mut seen = vec![in_gb(at.size.bytes)];
+        for _ in 0..11 {
+            at = go(&at, left);
+            seen.push(in_gb(at.size.bytes));
+        }
+        assert_eq!(seen, ["16", "15", "14", "13", "12", "11", "10", "9", "8", "7", "6", "5.3"]);
+        assert_eq!((at.size.bytes, at.size.note.clone()), (5_300_000_000, None));
+        let rows = plain(&d, &at, 80);
+        assert_eq!(rows[3..5], ["  ■ iPadOS     5.3 GB  −10.7 GB  4.6 GB used", "  ■ free      10.7 GB"]);
+        let still = go(&at, left);
+        assert_eq!((still.size.bytes, still.size.note.as_deref()), (at.size.bytes, Some("iPadOS can't go below 5.3 GB.")));
+        assert_eq!(go(&at, right).size.bytes, 6 * GB);
+        let far = go(&at, up);
+        assert_eq!(far.size.bytes, 15 * GB);
+        // The whole disk, nothing left over; the other way from there.
+        for end in [go(&far, up), go(&far, right), go(&at, b"\x1b[F"), go(&go(&at, b"1"), b"6")] {
+            assert_eq!(end.size.bytes, d.total);
+            assert!(plain(&d, &end, 80)[4].ends_with("    0 GB"));
+            assert_eq!((go(&end, left).size.bytes, go(&end, down).size.bytes), (15 * GB, 6 * GB));
+        }
+        assert_eq!(go(&at, b"5").size.note.as_deref(), Some("Between 5.3 and 16 GB."));
+        // The columns stay where they are at every stop.
+        let column = |at: &Marked| plain(&d, at, 80)[3].find(" GB  ");
+        assert_eq!(column(&at), column(&far));
+        // A size off the whole GB (split elsewhere): to the next on each side.
+        let odd = Storage { now: 9_400_000_000, ..d.clone() };
+        assert_eq!([left, right].map(|k| key(&odd, &odd.start(), k).0.size.bytes), [9 * GB, 10 * GB]);
+        // A disk a little over whole GB: no press that changes nothing.
+        let over = Storage { total: 16_020_000_000, now: 16_020_000_000, ..d.clone() };
+        assert_eq!(key(&over, &over.start(), left).0.size.bytes, 15 * GB);
     }
 
     #[test]
     fn what_apple_keeps_at_the_end_stays() {
-        let d = Storage { total: 32, os: "tvOS".into(), now: 32, used: 9, floor: 9, stays: vec![("recovery".into(), "0.3".into())], ..Default::default() };
+        let d = Storage { total: 32 * GB, os: "tvOS".into(), now: 32 * GB, used: 9 * GB, floor: 9 * GB, stays: vec![("recovery".into(), "0.3".into())], ..Default::default() };
         let rows = plain(&d, &d.start(), 80);
-        assert!(rows[1].ends_with(" ██") && rows[5] == "  ■ recovery  0.3 GB  Apple's, stays", "{rows:?}");
+        assert!(rows[1].ends_with(" ██") && rows[5] == "  ■ recovery   0.3 GB  Apple's, stays", "{rows:?}");
     }
 
     #[test]

@@ -92,6 +92,10 @@ impl Report for Devices {
                 if r.device.approval_pending {
                     let shown = r.name.clone().or_else(|| r.device.product.clone()).unwrap_or_else(|| "device".into());
                     r.name = Some(format!("{shown} (click Allow on this Mac)"));
+                } else if r.device.mode == Mode::Normal && r.model.is_none() && !r.ramdisk {
+                    // On USB, but iOS has not said yet which device it is.
+                    let shown = r.device.product.clone().unwrap_or_else(|| "device".into());
+                    r.name = Some(format!("{shown} (still starting)"));
                 }
                 r
             })
@@ -153,37 +157,62 @@ pub fn wait(global: &Global, mode: Mode, timeout: Duration) -> Result<Output> {
     report(global, vec![device], true)
 }
 
-/// How long a listing waits for devices running iOS to say who they are.
-/// One that has just been plugged in answers a moment later; the listing
-/// then shows it as USB does and the next one knows it.
-const ASKING: Duration = Duration::from_millis(300);
+/// How long a device running iOS gets to say who it is. One that answers
+/// takes a few milliseconds and ends the wait. One unlocked for the first
+/// time since its start is on USB before its services answer: by 0.1 s
+/// in one start of an iPad 6, by 3.7 s in another.
+pub(crate) const ASKING: Duration = Duration::from_secs(5);
+
+/// The same for one that was already waited for that long in this run.
+pub(crate) const BRIEFLY: Duration = Duration::from_millis(300);
+
+/// The pause before a device that gave no answer is asked again.
+const AGAIN: Duration = Duration::from_millis(100);
 
 /// Asks every device running iOS for its product type and ECID, all at
-/// once, and returns what came back in time, by UDID. It reads two values
-/// of the device and changes nothing on it.
+/// once and again until each has answered, and returns what came back
+/// within [`ASKING`], by UDID. It reads two values of the device and changes
+/// nothing on it.
 pub(crate) fn ask(devices: &[Device]) -> HashMap<String, Told> {
+    ask_for(devices, ASKING)
+}
+
+/// [`ask`], for at most `patience`.
+pub(crate) fn ask_for(devices: &[Device], patience: Duration) -> HashMap<String, Told> {
+    ask_within(devices, patience, |udid| {
+        let socket = std::path::Path::new(usbmux::SOCKET);
+        match lockdown::ask(socket, udid) {
+            // iOS that keeps its product type to itself is not ready yet.
+            Ok(answers) => answers.product.is_some().then_some(Told::Ios(answers)),
+            Err(_) => orchard_runtime::ramdisk_access::is_ramdisk(socket, udid).then_some(Told::Ramdisk),
+        }
+    })
+}
+
+/// [`ask_for`], with `question` asking one device.
+fn ask_within(devices: &[Device], patience: Duration, question: impl Fn(&str) -> Option<Told> + Clone + Send + 'static) -> HashMap<String, Told> {
     let (sender, answers) = std::sync::mpsc::channel();
+    let until = Instant::now() + patience;
     let mut asked = 0;
     for udid in devices.iter().filter(|d| d.mode == Mode::Normal).filter_map(|d| d.identity.udid.clone()) {
         asked += 1;
-        let sender = sender.clone();
-        std::thread::spawn(move || {
-            let socket = std::path::Path::new(usbmux::SOCKET);
-            let said = match lockdown::ask(socket, &udid) {
-                Ok(answers) => Some(Told::Ios(answers)),
-                Err(_) if orchard_runtime::ramdisk_access::is_ramdisk(socket, &udid) => Some(Told::Ramdisk),
-                Err(_) => None,
-            };
-            let _ = sender.send((udid, said));
+        let (sender, question) = (sender.clone(), question.clone());
+        std::thread::spawn(move || loop {
+            if let Some(said) = question(&udid) {
+                let _ = sender.send((udid, said));
+                return;
+            }
+            if Instant::now() + AGAIN >= until {
+                return;
+            }
+            std::thread::sleep(AGAIN);
         });
     }
-    let (mut told, until) = (HashMap::new(), Instant::now() + ASKING);
+    drop(sender);
+    let mut told = HashMap::new();
     while told.len() < asked {
         match answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok((udid, Some(said))) => {
-                told.insert(udid, said);
-            }
-            Ok((_, None)) => asked -= 1,
+            Ok((udid, said)) => drop(told.insert(udid, said)),
             Err(_) => break,
         }
     }
@@ -285,6 +314,30 @@ mod tests {
         let started = Instant::now();
         assert!(ask(&[row(Mode::Dfu, None, "CPID:8010 BDID:0C ECID:1", None).device]).is_empty());
         assert!(started.elapsed() < ASKING);
+    }
+
+    #[test]
+    fn a_device_that_is_still_starting_is_asked_again_and_said_so() {
+        let mut ipad = row(Mode::Normal, None, "", None).device;
+        ipad.identity = Identity::from_udid("00008030-001A2B3C4D5E6F70");
+        ipad.product = Some("iPad".into());
+        let udid = ipad.identity.udid.clone().unwrap();
+        // It answers the third time it is asked, and that ends the wait.
+        let times = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Instant::now();
+        let told = ask_within(std::slice::from_ref(&ipad), Duration::from_secs(60), {
+            let times = times.clone();
+            move |_| (times.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2).then(|| Told::Ios(Answers { product: Some("iPad7,5".into()), ..Answers::default() }))
+        });
+        assert!(told.contains_key(&udid) && started.elapsed() < Duration::from_secs(30));
+        assert_eq!(times.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // One that never does ends the wait too, and the table says why its
+        // ECID and board are missing.
+        let told = ask_within(std::slice::from_ref(&ipad), Duration::from_millis(50), |_| None);
+        assert!(told.is_empty());
+        let (device, model, ramdisk) = with_answers(ipad, &told);
+        let table = text(vec![Row { device, board: None, name: None, model, serial_port: None, ramdisk }]);
+        assert!(table.contains("iPad (still starting)"), "{table}");
     }
 
     #[test]

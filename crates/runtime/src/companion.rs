@@ -308,6 +308,12 @@ impl StorageLayout {
             ipados_gb: gb((apfs.last_lba - apfs.first_lba + 1) * self.sector_size),
             ipados_used_gb: up(self.allocated_bytes),
             ipados_floor_gb: up(floor),
+            exact: Some(orchard_flow::Exact {
+                total: self.splittable_bytes().max(0) as u64,
+                ipados: ((apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
+                used: self.allocated_bytes.max(0) as u64,
+                floor: floor.max(0) as u64,
+            }),
             snapshot,
             outside,
             goes: None, outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
@@ -335,7 +341,13 @@ impl StorageLayout {
 
     /// The container size that leaves `omarchy_gb` for Omarchy A.
     pub fn apfs_bytes_for(&self, omarchy_gb: u32) -> Result<i64> {
-        let bytes = self.splittable_bytes() - i64::from(omarchy_gb) * 1_000_000_000;
+        self.apfs_bytes(self.splittable_bytes() - i64::from(omarchy_gb) * 1_000_000_000)
+    }
+
+    /// The container size of `bytes`: refused below what iPadOS needs, no
+    /// more than there is, in whole blocks.
+    pub fn apfs_bytes(&self, bytes: i64) -> Result<i64> {
+        let bytes = bytes.min(self.splittable_bytes());
         let floor = self.allocated_bytes.max(self.minimum_container_bytes.unwrap_or(0));
         if bytes < floor {
             return Err(Error::new(Code::InvalidInput, "iPadOS can't give up that much space"));
@@ -473,6 +485,8 @@ pub enum Job {
     Attach { udid: String, device: Device, token: String, port: u16 },
     /// Split, leaving `omarchy_gb` for Omarchy A.
     Split { omarchy_gb: u32 },
+    /// Split, giving iPadOS `ipados` bytes.
+    Resize { ipados: u64 },
     /// Continue a split a restart interrupted, at exactly this container
     /// size, on the storage it was approved on (`splittable_bytes`).
     ContinueSplit { apfs_bytes: u64, splittable_bytes: u64 },
@@ -613,9 +627,13 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     next_try = Instant::now();
                 }
             }
-            Some(Job::Split { omarchy_gb }) => {
+            Some(job @ (Job::Split { .. } | Job::Resize { .. })) => {
                 let result = session.as_mut().ok_or_else(|| fail("the companion is not connected")).and_then(|s| {
-                    let bytes = s.layout.apfs_bytes_for(omarchy_gb)?;
+                    let bytes = match job {
+                        Job::Split { omarchy_gb } => s.layout.apfs_bytes_for(omarchy_gb)?,
+                        Job::Resize { ipados } => s.layout.apfs_bytes(ipados as i64)?,
+                        _ => unreachable!("matched above"),
+                    };
                     let replacing = s.layout.following();
                     // Already split exactly so (only free space after APFS, the
                     // same size, e.g. after an accidental close): nothing to do.
@@ -1008,7 +1026,7 @@ mod tests {
         assert_eq!(l.ipados_kept_gb(), 20, "iPadOS keeps APFS's minimum");
         assert!(l.outside.is_empty());
         assert!(l.snapshot.is_none());
-        assert_eq!(l.max_omarchy_gb(), 10);
+        assert_eq!(l.max_omarchy_gb(), 11);
     }
 
     /// Ionuț's iPad Air (J71, iPadOS 12.5.8, checkra1n 0.12.4), as its
@@ -1126,7 +1144,7 @@ mod tests {
         let s = parse(raw);
         let l = s.layout.flow_layout();
         assert!(l.snapshot.is_none());
-        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 13, 1));
+        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 13, 2));
         assert!(orchard_flow::no_room_hint(&l).is_some_and(|h| h.starts_with("Delete some apps or files on your")));
     }
 
@@ -1142,6 +1160,24 @@ mod tests {
         assert!(!hint.contains("orchard resize"));
     }
 
+    /// `orchard resize` gives sizes in bytes: the smallest one and the whole
+    /// disk to its last block, in whole APFS blocks, and never below what
+    /// APFS needs.
+    #[test]
+    fn a_size_in_bytes_reaches_both_ends() {
+        let mut raw = j71_ios12();
+        raw["layout"]["minimumContainerBytes"] = json!(12_713_000_960u64);
+        raw["layout"]["systemSnapshot"] = Value::Null;
+        let s = parse(raw);
+        let exact = s.layout.flow_layout().bytes();
+        assert_eq!((exact.total as i64, exact.floor), (s.layout.splittable_bytes(), 12_713_000_960));
+        let most = s.layout.apfs_bytes(i64::MAX).unwrap();
+        assert!(most % 4096 == 0 && s.layout.splittable_bytes() - most < 4096);
+        let least = s.layout.apfs_bytes(orchard_flow::smallest_ipados(exact.floor) as i64).unwrap();
+        assert!(least % 4096 == 0 && least >= 12_713_000_960 && least <= 13_213_000_960);
+        assert!(s.layout.apfs_bytes(12_713_000_959).is_err());
+    }
+
     #[test]
     fn once_the_snapshot_is_gone_the_split_has_room() {
         let mut raw = j71_ios12();
@@ -1149,9 +1185,9 @@ mod tests {
         raw["layout"]["systemSnapshot"] = Value::Null;
         let s = parse(raw);
         let l = s.layout.flow_layout();
-        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 13, 17));
+        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 13, 18));
         assert!(l.snapshot.is_none());
-        assert!(s.layout.apfs_bytes_for(17).is_ok());
+        assert!(s.layout.apfs_bytes_for(18).is_ok());
     }
 
     /// Whatever its figures say, a snapshot reported present is shown: the
@@ -1167,8 +1203,8 @@ mod tests {
         let s = parse(raw);
         let l = s.layout.flow_layout();
         assert!(l.snapshot.is_some());
-        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 14, 16));
-        assert!(s.layout.apfs_bytes_for(16).is_ok());
+        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 14, 18));
+        assert!(s.layout.apfs_bytes_for(18).is_ok());
     }
 
     #[test]

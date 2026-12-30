@@ -2,7 +2,7 @@
 //! and running, by an access route. The person does the rest in the app.
 use super::device_step::{choose_device, Found};
 use super::prompts::{spoken, Ui, LEFT, RECOMMENDED};
-use super::split_bar::Chosen;
+use super::split_bar::{in_gb, Chosen, GB};
 use super::storage::{Adds, Marked, Storage};
 use crate::args::Global;
 use crate::output::{self, Output, Report};
@@ -735,12 +735,14 @@ pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result
     };
     let mut asked = false;
     // The size approved for iOS, while its snapshot is removed first.
-    let mut approved: Option<u32> = None;
+    let mut approved: Option<u64> = None;
     let mut removed = false;
     // What goes, and the size before and after, for the last line.
     let mut gone: Vec<String> = Vec::new();
-    let mut before: Option<u32> = None;
+    let mut before: Option<u64> = None;
     let mut after = 0;
+    // The smallest size was approved, whatever it turns out to be.
+    let mut smallest = false;
     let mut resize_started = Instant::now();
     let mut warned = false;
     let mut resizing = String::new();
@@ -786,35 +788,39 @@ pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result
                             return Ok(Ended::Erase(named));
                         }
                         let spare = disk.total.saturating_sub(disk.least(disk.removable));
-                        return Err(restart(Error::new(Code::Refused, format!("{name} needs {} GB, and {os} can spare {spare} GB", space.minimum_gb())).hint(named("Delete some apps or files on your iPad, then install again."))));
+                        return Err(restart(Error::new(Code::Refused, format!("{name} needs {} GB, and {os} can spare {} GB", space.minimum_gb(), in_gb(spare))).hint(named("Delete some apps or files on your iPad, then install again."))));
                     }
                 }
                 before.get_or_insert(disk.now);
-                let kept = layout.ipados_kept_gb();
-                say(&format!("Storage {} GB. {os} has {} GB and needs at least {kept} GB: up to {} GB can be freed.", disk.total, disk.now, disk.total.saturating_sub(kept)));
+                let kept = layout.bytes().floor;
+                say(&format!("Storage {} GB. {os} has {} GB and needs at least {} GB: up to {} GB can be freed.", in_gb(disk.total), in_gb(disk.now), in_gb(kept), in_gb(disk.total.saturating_sub(disk.least(false)))));
                 // The snapshot's space is known once it is gone: the size
                 // approved before holds where it fits, else it is asked again.
-                let held = approved.take();
+                // The smallest size is the device's own word once it is gone.
+                let held = approved.take().map(|bytes| match disk.least(false) {
+                    least if smallest && least.abs_diff(bytes) <= GB => least,
+                    _ => bytes,
+                });
                 removed |= held.is_some();
-                if let (Some(_), true) = (held.filter(|gb| *gb < disk.least(false)), ui.asks()) {
-                    ui.warn(&format!("{os} needs {} GB without its snapshot too: choose its size again.", disk.least(false)));
+                if let (Some(_), true) = (held.filter(|bytes| *bytes < disk.least(false)), ui.asks()) {
+                    ui.warn(&format!("{os} needs {} GB without its snapshot too: choose its size again.", in_gb(disk.least(false))));
                 }
                 let approves = |removing: bool| (wanted.erase_linux || disk.parts.is_empty()) && (wanted.remove_snapshot || !removing);
                 // What a resize takes away is approved first, once for all
                 // of it; the flags approve it for scripts.
                 let known = |going: &[String]| going.iter().all(|thing| gone.contains(thing));
                 let choose = |from: Option<Marked>| ui.storage(&disk, from, |going| known(going));
-                let (mut gb, mut removing) = match (held.filter(|gb| *gb >= disk.least(false) || !ui.asks()), wanted.size) {
-                    (Some(gb), _) => (gb, false),
+                let (mut bytes, mut removing) = match (held.filter(|bytes| *bytes >= disk.least(false) || !ui.asks()), wanted.size) {
+                    (Some(bytes), _) => (bytes, false),
                     (None, Some(free)) => {
-                        let most = disk.total.saturating_sub(if wanted.remove_snapshot { 0 } else { kept });
+                        let most = (disk.total.saturating_sub(if wanted.remove_snapshot { 0 } else { kept }) / GB) as u32;
                         if free > most {
                             return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
                         }
-                        (disk.total - free, wanted.remove_snapshot && disk.snapshot && disk.removable)
+                        (disk.total.saturating_sub(u64::from(free) * GB), wanted.remove_snapshot && disk.snapshot && disk.removable)
                     }
                     (None, None) if ui.asks() => match choose(None) {
-                        Some(at) => (at.size.gb, at.removing),
+                        Some(at) => (at.size.bytes, at.removing),
                         None => return Err(restart(left())),
                     },
                     (None, None) => return Err(restart(Error::new(Code::InvalidInput, format!("give the GB to free after {os} with --size: nothing was changed")))),
@@ -826,27 +832,28 @@ pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result
                     if !ui.asks() {
                         return Err(restart(Error::new(Code::Refused, format!("{} would be erased: nothing was changed", disk.erased(removing).join(", "))).hint("--erase-linux allows it")));
                     }
-                    let Some(at) = choose(Some(Marked { size: Chosen { gb, ..Default::default() }, removing })) else { return Err(restart(left())) };
-                    (gb, removing) = (at.size.gb, at.removing);
+                    let Some(at) = choose(Some(Marked { size: Chosen { bytes, ..Default::default() }, removing })) else { return Err(restart(left())) };
+                    (bytes, removing) = (at.size.bytes, at.removing);
                 }
                 let going = disk.erased(removing);
                 gone = if gone.is_empty() { going } else { gone };
                 if removing {
                     let Some(snapshot) = &layout.snapshot else { continue };
-                    approved = Some(gb);
+                    approved = Some(bytes);
+                    smallest = bytes == disk.least(true);
                     ui.now("Removing the snapshot");
                     send(Job::RemoveSnapshot { name: snapshot.name.clone() })?;
                     continue;
                 }
-                if gb < kept {
-                    return Err(restart(Error::new(Code::InvalidInput, format!("{os} needs at least {kept} GB: its size was not changed"))));
+                if bytes < kept {
+                    return Err(restart(Error::new(Code::InvalidInput, format!("{os} needs at least {} GB: its size was not changed", in_gb(kept)))));
                 }
                 asked = true;
-                after = gb;
+                after = bytes;
                 resizing = format!("Resizing {os}");
                 ui.now(&resizing);
                 resize_started = Instant::now();
-                send(Job::Split { omarchy_gb: disk.total - gb })?;
+                send(Job::Resize { ipados: bytes })?;
                 guard_interrupt();
                 last = 0;
                 let _ = last;
@@ -878,10 +885,10 @@ pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result
     let took = spoken(resize_started.elapsed());
     let erased = gone.join(" and ");
     ui.done(&match before {
-        Some(before) if before != after => format!("Resized {os} from {before} GB to {after} GB in {took}"),
+        Some(before) if before != after => format!("Resized {os} from {} GB to {} GB in {took}", in_gb(before), in_gb(after)),
         // Its size stays: what went is what was done.
         Some(_) if !erased.is_empty() && (changed || removed) => format!("Erased {erased}"),
-        Some(_) => format!("{os} has {after} GB already"),
+        Some(_) => format!("{os} has {} GB already", in_gb(after)),
         // An earlier run's, watched to its end.
         None => format!("Resized {os}"),
     });
@@ -904,7 +911,7 @@ pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<Ended> {
     std::thread::spawn(move || {
         let (total, now, gb) = (128u32, 128u32, 1_000_000_000u64);
         std::thread::sleep(Duration::from_secs(1));
-        let layout = orchard_flow::Layout { total_gb: total, ipados_gb: now, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
+        let layout = orchard_flow::Layout { total_gb: total, ipados_gb: now, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
         let _ = events.send(Event::IpadosReady { layout });
         while let Ok(job) = asked.recv() {
             match job {
@@ -1008,18 +1015,20 @@ fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, ui: 
 /// The storage as the person sees and changes it.
 pub(super) fn storage(layout: &orchard_flow::Layout, os: &str) -> Storage {
     let held = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
+    let exact = layout.bytes();
     Storage {
-        total: layout.total_gb,
+        total: exact.total,
         os: os.to_owned(),
-        now: layout.ipados_gb,
-        used: layout.ipados_used_gb.saturating_sub(held.unwrap_or(0)),
-        floor: layout.ipados_kept_gb(),
+        now: exact.ipados,
+        used: exact.used.saturating_sub(u64::from(held.unwrap_or(0)) * GB),
+        floor: exact.floor,
         snapshot: layout.snapshot.is_some(),
         held,
         removable: matches!(layout.snapshot_offer(), Some((_, orchard_flow::SnapshotOffer::Remove))),
         parts: layout.outside.iter().map(|p| (p.name.clone(), p.gb)).collect(),
         stays: layout.stays.iter().map(|(name, bytes)| (name.to_lowercase(), format!("{:.1}", *bytes as f64 / 1e9))).collect(),
         adds: None,
+        whole: false,
     }
 }
 
