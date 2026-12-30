@@ -166,7 +166,7 @@ fn quit_with_the_entries_listed_takes_the_device_out_of_the_proxy() {
 #[test]
 fn a_launch_lists_the_entries_of_a_device_found_in_the_proxy() {
     let app = App::Launcher;
-    let options = Options { wait_for_start: true, from_proxy: true, leaves_proxy: true, ..Options::default() };
+    let options = Options { wait_for_start: true, leaves_proxy: true, ..Options::default() };
     let (flow, effects) = run(app, Flow { options: options.clone(), ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::M1n1)]);
     assert!(matches!(flow.state, State::Found { mode: UsbMode::M1n1, .. }), "{:?}", flow.state);
     assert!(acts(&effects).is_empty());
@@ -178,7 +178,7 @@ fn a_launch_lists_the_entries_of_a_device_found_in_the_proxy() {
     let (flow, _) = step(app, flow, Event::EntriesListed(entries()));
     assert!(matches!(flow.state, State::ChooseEntry { selected: 0, .. }), "{:?}", flow.state);
     // The window, and a run that ends in DFU mode: a restart first.
-    for options in [Options::default(), Options { stop_in_dfu: true, ..options }] {
+    for options in [Options::default(), Options { from_proxy: true, ..Options::default() }, Options { stop_in_dfu: true, ..options }] {
         let (flow, _) = run(app, Flow { options: options.clone(), ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::M1n1)]);
         let State::Found { device, mode, .. } = &flow.state else { panic!("{:?}", flow.state) };
         let view = rules::found(app, &flow.options, device, *mode, false);

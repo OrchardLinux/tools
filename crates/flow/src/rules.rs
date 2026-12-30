@@ -111,10 +111,9 @@ pub struct Options {
     pub wait_for_start: bool,
     /// A device waiting in m1n1's proxy is installed from there: the
     /// install system goes through the proxy, with no boot route and no
-    /// DFU round, and the launcher lists what is installed from there
-    /// (an earlier start ended in the proxy). The command line only for
-    /// now (the installer app asks for a restart there); not a choice in
-    /// the Options either.
+    /// DFU round. The command line only for now (the installer app asks
+    /// for a restart there); not a choice in the Options either. (The
+    /// launcher's side of the proxy is [`Options::leaves_proxy`].)
     pub from_proxy: bool,
     /// The run only makes room (`orchard resize`): no system is installed.
     /// The split has no least size for one and no "Use the whole iPad",
@@ -161,6 +160,9 @@ pub struct Options {
     /// back. Off, such a device is only said not to respond, as in the
     /// window. The program's; SetOptions keeps it.
     pub reconnects: bool,
+    /// The launcher's run is at home in m1n1's proxy. A device found
+    /// waiting there (an earlier start ended in it) has its entries read
+    /// through the m1n1 that runs, in place of a restart by hand. And
     /// Quit where m1n1 holds the device in its proxy with the entries
     /// listed, or with nothing to start ("Choose what to start", "Nothing
     /// installed"), restarts it into its own system first
@@ -535,7 +537,7 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         UsbMode::M1n1 if app == App::Installer && options.from_proxy && !device.arm => FoundView { can_make_room: true, can_erase: erase, board_notice: false, ..acting(Next::Install, OptionsFor::Start) },
         // Waiting in m1n1's proxy, where an earlier start ended: the
         // launcher reads what is installed from there and starts it.
-        UsbMode::M1n1 if app == App::Launcher && options.from_proxy && !options.stop_in_dfu => FoundView { board_notice: false, ..acting(Next::StartSystem, OptionsFor::Start) },
+        UsbMode::M1n1 if app == App::Launcher && options.leaves_proxy && !options.stop_in_dfu => FoundView { board_notice: false, ..acting(Next::StartSystem, OptionsFor::Start) },
         UsbMode::Pongo | UsbMode::M1n1 => waiting(Next::RestartNormally),
         // Nothing of ours starts from plain DFU mode here.
         UsbMode::Dfu if needs_pwned => waiting(Next::RestartNormally),

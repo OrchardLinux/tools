@@ -6073,7 +6073,7 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode, pressed: bool) -> (
             // Pongo is where a start from DFU mode gets to: it goes on from there.
             UsbMode::Dfu | UsbMode::PwnedDfu | UsbMode::Pongo => reached_dfu(app, ctx, device, Again::Install),
             // In m1n1's proxy already: its entries are read from there.
-            UsbMode::M1n1 if app == App::Launcher && ctx.options.from_proxy => launch(device),
+            UsbMode::M1n1 if app == App::Launcher && ctx.options.leaves_proxy => launch(device),
             _ => to_dfu(ctx, device, Again::Install, Some(mode)),
         };
     }
