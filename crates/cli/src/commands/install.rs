@@ -359,6 +359,7 @@ pub(super) fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &Tool
         wait_for_start: true,
         // The program's, kept from the start's Options (SetOptions).
         from_proxy: false,
+        only_room: false,
     }))
 }
 

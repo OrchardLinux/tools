@@ -4398,3 +4398,167 @@ fn a_release_for_other_boards_stops_at_the_device() {
     let (flow, _) = steps(App::Launcher, vec![Event::Started, device, Event::Release(only(&["n41"]))]);
     assert!(matches!(flow.state, State::Found { .. }));
 }
+
+// ---- What the command line does without asking ----
+
+fn terminal() -> Options {
+    Options { wait_for_start: true, ..Options::default() }
+}
+
+/// The one event a screen offers, where nothing is to choose: sent by the
+/// terminal without a question. Nothing for the window, whose buttons are
+/// the person's, and nothing where there is a choice.
+#[test]
+fn only_what_has_no_choice_goes_unasked() {
+    let ipad = || on(ipad6(), "16.5");
+    let found = |device: Device, mode| State::Found { device, mode, confirm_skip: false, restart: false };
+    let dfu_again = State::DfuAgain { device: ipad(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false };
+    let table: Vec<(&str, App, State, Option<Event>)> = vec![
+        ("nothing connected", App::Installer, State::Connect, None),
+        // Split, skip or erase: the person's.
+        ("an iPad in iOS", App::Installer, found(ipad(), UsbMode::Normal), None),
+        ("an iPad in DFU mode", App::Installer, found(ipad6(), UsbMode::Dfu), None),
+        // Install, or make room first.
+        ("an iPad in pwned DFU mode", App::Installer, found(ipad6(), UsbMode::PwnedDfu), None),
+        // Its own iOS takes it into kDFU and no helper works on it: the install alone.
+        ("the kDFU phone in iOS", App::Installer, found(n42(), UsbMode::Normal), Some(Event::Continue)),
+        ("the launcher's device", App::Launcher, found(ipad(), UsbMode::Normal), Some(Event::Continue)),
+        // Nothing to continue with.
+        ("Linux running", App::Installer, found(ipad6(), UsbMode::Installed), None),
+        ("a board's device in plain DFU mode", App::Installer, found(xr(), UsbMode::Dfu), None),
+        ("asked to restart", App::Installer, State::Found { device: ipad6(), mode: UsbMode::Dfu, confirm_skip: false, restart: true }, None),
+        ("the skip is being confirmed", App::Installer, State::Found { device: ipad(), mode: UsbMode::Normal, confirm_skip: true, restart: false }, None),
+        ("the split is done", App::Installer, State::SplitDone { device: ipad(), omarchy_gb: 32 }, Some(Event::Continue)),
+        // Start (Enter) is the person's press for the restart.
+        ("a round that waits for Start", App::Installer, dfu_again, None),
+        ("the split's size", App::Installer, State::ChooseSplit { device: ipad(), layout: fresh(), omarchy_gb: 32, approved: false }, None),
+        ("the account", App::Installer, create_account(), None),
+        ("the end", App::Installer, State::Starting { device: ipad(), title: "Omarchy A".into() }, None),
+    ];
+    for (what, app, state, unasked) in table {
+        let flow = Flow { state: state.clone(), options: terminal(), ..Flow::new() };
+        assert_eq!(flow.unasked(app), unasked, "{what}");
+        // The window never sends anything by itself.
+        assert_eq!(Flow { state, ..Flow::new() }.unasked(app), None, "{what}, in the window");
+    }
+    // Not while other devices are on USB, nor while another orchard has the device.
+    let done = Flow { state: State::SplitDone { device: ipad(), omarchy_gb: 32 }, options: terminal(), ..Flow::new() };
+    let others = vec![Other { name: "iPhone".into(), mode: "ios".into(), held_by: None }];
+    assert_eq!(Flow { others, ..done.clone() }.unasked(App::Installer), None);
+    assert_eq!(Flow { lock_refused: Some("in use".into()), ..done.clone() }.unasked(App::Installer), None);
+    // The one app asks Install or Start first.
+    let asks = Flow { one_app: true, state: found(n42(), UsbMode::Normal), options: terminal(), ..Flow::new() };
+    assert_eq!(asks.unasked(App::Installer), None);
+    // What goes unasked never restarts a device into recovery mode by itself.
+    for (app, state) in [(App::Installer, found(n42(), UsbMode::Normal)), (App::Launcher, found(ipad(), UsbMode::Normal)), (App::Installer, done.state.clone())] {
+        let flow = Flow { state, options: terminal(), at: Some((ipad6().id, UsbMode::Normal)), ..Flow::new() };
+        let event = flow.unasked(app).expect("unasked");
+        let (_, effects) = step(app, flow, event);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::RestartLinuxIntoRecovery(_))), "{effects:?}");
+    }
+}
+
+/// What a start still lacks, per waiting state: its files in the order it
+/// uses them, and nothing once they are here or where no start runs.
+#[test]
+fn a_start_says_which_of_its_files_it_waits_for() {
+    let ready = |assets: &[Asset]| {
+        let mut all = Assets::default();
+        for asset in assets {
+            all.set(*asset, AssetState::Ready);
+        }
+        all
+    };
+    let ipad = || on(ipad6(), "16.5");
+    let waits = |state: State, here: &[Asset]| Flow { state, assets: ready(here), ..Flow::new() }.start_waits_for();
+    let env = || State::CreateAccount { device: ipad(), account: Account::default(), env: None, erase_approved: false, slow: false };
+    // The install system: the tools, Pongo and m1n1, the kernel. Never the
+    // root or the firmware, which the write waits for.
+    assert_eq!(waits(env(), &[]), Some(Asset::Palera1n));
+    assert_eq!(waits(env(), &[Asset::Palera1n]), Some(Asset::Chain));
+    assert_eq!(waits(env(), &[Asset::Palera1n, Asset::Chain]), Some(Asset::PlatformLayer));
+    assert_eq!(waits(env(), &[Asset::Palera1n, Asset::Chain, Asset::PlatformLayer]), None);
+    // One that failed is still lacking.
+    let mut flow = Flow { state: env(), assets: ready(&[Asset::Palera1n, Asset::Chain]), ..Flow::new() };
+    flow.assets.set(Asset::PlatformLayer, AssetState::Failed(Cause::Network, "gone".into()));
+    assert_eq!(flow.start_waits_for(), Some(Asset::PlatformLayer));
+    // iPadOS with the helper: the tools and the overlay.
+    let ipados = || State::WaitingForIpados { device: ipad(), slow: false };
+    assert_eq!(waits(ipados(), &[Asset::Palera1n]), Some(Asset::Overlay));
+    assert_eq!(waits(ipados(), &[Asset::Palera1n, Asset::Overlay]), None);
+    // The ramdisk route has no overlay.
+    let mut with_ramdisk = ipad();
+    with_ramdisk.routes.access.insert(0, Access { named: false, helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] });
+    assert_eq!(waits(State::WaitingForIpados { device: with_ramdisk, slow: false }, &[Asset::Palera1n]), None);
+    // The launcher's start.
+    assert_eq!(waits(State::Launching { device: ipad() }, &[Asset::Palera1n]), Some(Asset::Chain));
+    // No start under way: nothing, whatever is missing.
+    for state in [State::Connect, State::Found { device: ipad(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, create_account(), State::Installing { device: ipad(), percent: 0, link: Link::Up, streamed: false, step: None }] {
+        let waiting = matches!(state, State::CreateAccount { env: None, .. });
+        assert_eq!(waits(state, &[]).is_some(), waiting);
+    }
+}
+
+/// `orchard resize`: the run only makes room. Any size iPadOS can spare,
+/// nothing to skip or erase, and after the split the device restarts into
+/// its own system and the run ends.
+#[test]
+fn a_run_that_only_makes_room_ends_with_the_split() {
+    let app = App::Installer;
+    let only_room = Options { only_room: true, ..Options::default() };
+    let ipad = || on(ipad6(), "16.5");
+    assert!(!rules::found(app, &only_room, &ipad(), UsbMode::Normal, false).can_skip);
+    assert!(rules::found(app, &Options::default(), &ipad(), UsbMode::Normal, false).can_skip);
+    // Below what a system would need: split all the same.
+    let flow = Flow { state: State::ChooseSplit { device: ipad(), layout: fresh(), omarchy_gb: 32, approved: false }, options: only_room.clone(), companion: true, ..Flow::new() };
+    assert!(!flow.whole_ipad_offered());
+    assert!(Flow { options: Options::default(), ..flow.clone() }.whole_ipad_offered());
+    let (flow, effects) = steps_in(app, flow, vec![Event::SetOmarchySize(2), Event::Approve(true), Event::Continue]);
+    // Nothing of a system is fetched: only the tools that start the device.
+    assert_eq!(effects, vec![Effect::Fetch(Asset::Palera1n), Effect::StartSplit { omarchy_gb: 2 }]);
+    let (_, at_start) = steps_in(app, Flow { options: only_room.clone(), ..Flow::new() }, vec![Event::Started]);
+    assert!(at_start.is_empty(), "{at_start:?}");
+    let (flow, _) = step(app, flow, Event::SplitFinished { ok: true });
+    assert!(matches!(flow.state, State::SplitDone { .. }), "{:?}", flow.state);
+    // The options dialog doesn't change what the program is for.
+    let (flow, _) = step(app, flow, Event::SetOptions(Options::default()));
+    assert!(flow.options.only_room);
+    let (flow, effects) = step(app, flow, Event::Continue);
+    assert_eq!(effects, vec![Effect::RestartIpad, Effect::Quit]);
+    assert!(matches!(flow.state, State::SplitDone { .. }));
+    // An install's split of that size is refused as ever.
+    let flow = Flow { state: State::ChooseSplit { device: ipad(), layout: fresh(), omarchy_gb: 32, approved: false }, companion: true, ..Flow::new() };
+    let (flow, effects) = steps_in(app, flow, vec![Event::SetOmarchySize(2), Event::Approve(true), Event::Continue]);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::StartSplit { .. })) && matches!(flow.state, State::ChooseSplit { .. }), "{effects:?}");
+}
+
+/// The terminal asks for the account while the device is still on its way
+/// into the install system (kDFU from iOS, the stick's steps, a round into
+/// DFU mode): what is typed then is in the form when it opens.
+#[test]
+fn an_account_typed_while_the_device_is_on_its_way_is_in_the_form_that_opens() {
+    let app = App::Installer;
+    let typed = |flow: &Flow| matches!(&flow.state, State::CreateAccount { account: a, env: None, .. } if *a == account());
+    // The iPhone 5 through kDFU.
+    let (flow, _) = steps(app, vec![Event::Started, seen(n42(), UsbMode::Normal), Event::Continue]);
+    assert!(matches!(flow.state, State::EnteringKdfu { .. }), "{:?}", flow.state);
+    let (flow, effects) = step(app, flow, Event::EditAccount(account()));
+    assert!(effects.is_empty() && matches!(flow.state, State::EnteringKdfu { .. }));
+    let (flow, _) = steps_in(app, flow, vec![Event::Detached { id: n42().id }, seen(n42(), UsbMode::PwnedDfu)]);
+    assert!(typed(&flow), "{:?}", flow.state);
+    // The stick: typed on its steps, before USB shows it.
+    let (flow, _) = steps_from(with_tank(), vec![Event::DownloadSteps("tank".into()), Event::EditAccount(account())]);
+    assert!(matches!(flow.state, State::DownloadSteps { .. }));
+    let (flow, _) = step(app, flow, seen(tank_seen(), UsbMode::PwnedDfu));
+    assert!(typed(&flow), "{:?}", flow.state);
+    // A round into DFU mode for the install.
+    let round = State::DfuAgain { device: ipad6(), why: Again::Install, seen: Some(UsbMode::Recovery), recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let (flow, _) = steps_in(app, Flow { state: round, ..Flow::new() }, vec![Event::EditAccount(account()), dfu(ipad6())]);
+    assert!(typed(&flow), "{:?}", flow.state);
+    // Another device's form opens empty, and nothing is kept with no device.
+    let (flow, _) = steps(app, vec![Event::Started, Event::EditAccount(account())]);
+    assert_eq!(flow.answered, None);
+    let round = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let (flow, _) = steps_in(app, Flow { state: round, answered: Some((ipad7(), account())), ..Flow::new() }, vec![dfu(ipad6())]);
+    assert!(matches!(&flow.state, State::CreateAccount { account: a, .. } if *a == Account::default()));
+}

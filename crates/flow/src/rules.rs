@@ -114,11 +114,17 @@ pub struct Options {
     /// DFU round. The command line only for now (the installer app asks
     /// for a restart there); not a choice in the Options either.
     pub from_proxy: bool,
+    /// The run only makes room (`orchard resize`): no system is installed.
+    /// The split has no least size for one and no "Use the whole iPad",
+    /// nothing skips it, and once it is done the device restarts into its
+    /// own system and the run ends. The program's, not a choice in the
+    /// Options; SetOptions keeps it.
+    pub only_room: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false }
     }
 }
 
@@ -407,7 +413,8 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
                 (UsbMode::Recovery, _) => Next::RoomGuided,
                 _ => Next::RoomFromDfu,
             };
-            FoundView { version_question: !exact && matches!(mode, UsbMode::Dfu | UsbMode::Recovery), can_skip: true, ..acting(next, OptionsFor::Helper) }
+            // Skipping leads into the install: not where the run only makes room.
+            FoundView { version_question: !exact && matches!(mode, UsbMode::Dfu | UsbMode::Recovery), can_skip: !options.only_room, ..acting(next, OptionsFor::Helper) }
         }
     }
 }

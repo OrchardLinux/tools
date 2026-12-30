@@ -2019,7 +2019,7 @@ impl Flow {
     /// The split screen offers "Use the whole iPad instead" (8.1 to 8.20):
     /// on every split screen of a board that starts without iPadOS.
     pub fn whole_ipad_offered(&self) -> bool {
-        matches!(&self.state, State::ChooseSplit { device, .. } if rules::whole_ipad(device))
+        !self.options.only_room && matches!(&self.state, State::ChooseSplit { device, .. } if rules::whole_ipad(device))
     }
 
     /// The install system runs with nothing written, on a board that starts
@@ -2058,6 +2058,43 @@ impl Flow {
             _ => &[],
         };
         needed.iter().copied().find(|&a| *self.assets.get(a) != AssetState::Ready)
+    }
+
+    /// What the start under way still lacks: the first of the files it
+    /// uses that isn't here yet (the tools, the overlay, Pongo and m1n1, the
+    /// kernel), in the order it uses them. The start itself waits for it;
+    /// the screens say what downloads, and how far, from this.
+    pub fn start_waits_for(&self) -> Option<Asset> {
+        let needed: &[Asset] = match &self.state {
+            // The ramdisk route has no overlay.
+            State::WaitingForIpados { .. } if self.helper() == Some(Helper::Ramdisk) => &[Asset::Palera1n],
+            State::WaitingForIpados { .. } => &[Asset::Palera1n, Asset::Overlay],
+            State::CreateAccount { env: None, .. } => &[Asset::Palera1n, Asset::Chain, Asset::PlatformLayer],
+            State::Launching { .. } => &[Asset::Palera1n, Asset::Chain],
+            _ => &[],
+        };
+        needed.iter().copied().find(|&a| *self.assets.get(a) != AssetState::Ready)
+    }
+
+    /// The one event the screen offers where there is nothing to choose:
+    /// a program that asks for each step itself (the command line,
+    /// [`Options::wait_for_start`]) sends it without asking. Continue once
+    /// the split is done, and on a Found screen that offers Continue and
+    /// nothing beside it (no skip, no making room first, no question about
+    /// the device). None wherever the person has a choice, and always for a
+    /// program whose buttons are the person's (the window).
+    pub fn unasked(&self, program: App) -> Option<Event> {
+        if !self.options.wait_for_start || self.welcome || self.refusing() || self.lock_refused.is_some() {
+            return None;
+        }
+        match &self.state {
+            State::SplitDone { .. } => Some(Event::Continue),
+            State::Found { device, mode, confirm_skip: false, restart: false } if !self.asks_install_or_start() => {
+                let view = rules::found(self.app_for(program), &self.options, device, *mode, false);
+                (view.can_continue && !view.can_skip && !view.can_make_room && !view.version_question).then_some(Event::Continue)
+            }
+            _ => None,
+        }
     }
 
     /// The device is ready for the install (or it has begun, with nothing
@@ -2525,6 +2562,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             // The launcher installs nothing: only what starts the device.
             let first: &[Asset] = match app {
                 App::Launcher => &[Asset::Chain],
+                // Only making room: no system, nothing of one.
+                _ if flow.options.only_room => &[],
                 _ if flow.root_waits() => &[],
                 _ => &assets::AT_START,
             };
@@ -2683,13 +2722,14 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             // The orchard follows the system's channel (or what was given at
             // the start), never the Options.
             let orchard = flow.options.orchard.clone();
-            let (wait_for_start, from_proxy) = (flow.options.wait_for_start, flow.options.from_proxy);
+            let (wait_for_start, from_proxy, only_room) = (flow.options.wait_for_start, flow.options.from_proxy, flow.options.only_room);
             flow.options = options.clone();
             flow.options.orchard = orchard;
-            // How the program asks, and what it starts from, are the
-            // program's, not a choice.
+            // How the program asks, what it starts from and what it is for
+            // are the program's, not a choice.
             flow.options.wait_for_start = wait_for_start;
             flow.options.from_proxy = from_proxy;
+            flow.options.only_room = only_room;
             // A helper app (Dopamine, Amethyst), chosen during a round into
             // DFU mode for the split, ends that round (update_plain); any
             // other choice waits for the next step.
@@ -2727,6 +2767,15 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::AskEntry => {
             flow.ask_entry = true;
+            return (flow, out);
+        }
+        // The account typed before its form is there (the device is on its
+        // way into the install system: kDFU, download mode, a round into
+        // DFU mode): kept for the device, and in the form when it opens.
+        Event::EditAccount(ref account) if !matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. }) => {
+            if let Some(device) = flow.state.device() {
+                flow.answered = Some((device.clone(), account.clone()));
+            }
             return (flow, out);
         }
         Event::EntriesListed(entries)
@@ -3259,7 +3308,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     // The board is known from Found on: start its assets once.
     // (The launcher installs nothing: its Chain started at the start.)
     if flow.state.device().is_some() && !matches!(flow.state, State::Unsupported { .. }) {
-        if app == App::Installer {
+        // (Not for a run that only makes room: it installs nothing.)
+        if app == App::Installer && !flow.options.only_room {
             if let Some(board) = flow.state.device().map(|d| d.board.clone()) {
                 flow.assets.for_board(&board);
             }
@@ -3799,7 +3849,8 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, E::Continue)
             // Below the release's recommendation it goes on too: the screens
             // ask first (Flow::space_check); only below its minimum not.
-            if omarchy_gb >= ctx.space.minimum_gb() && omarchy_gb <= layout.max_omarchy_gb() =>
+            // Nothing is installed (only_room): no least size either.
+            if (ctx.options.only_room || omarchy_gb >= ctx.space.minimum_gb()) && omarchy_gb <= layout.max_omarchy_gb() =>
         {
             (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false, progress: None }, vec![Effect::StartSplit { omarchy_gb }])
         }
@@ -3843,6 +3894,8 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // recovery mode: the device restarts normally into iOS, and the
         // round into DFU mode goes from there (its Start, or DFU mode by
         // hand).
+        // The run only made room: back into the device's own system, and done.
+        (state @ S::SplitDone { .. }, E::Continue) if ctx.options.only_room => (state, vec![Effect::RestartIpad, Effect::Quit]),
         (S::SplitDone { device, .. }, E::Continue) if rules::helper(&ctx.options, &device) == Some(Helper::Ramdisk) => {
             let state = match dfu_round(device, Again::Install, None) {
                 // Skip recovery chosen here: the buttons' steps once iOS is up.
@@ -4191,7 +4244,10 @@ fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
 /// known only by its UDID (iOS didn't say its ECID) and `now` is a device
 /// of the same board, which DFU mode names by its ECID.
 fn same_unit(before: &Device, now: &Device) -> bool {
-    before.id == now.id || (before.id.0.starts_with("udid-") && !before.board.is_empty() && before.board == now.board)
+    // Not seen on USB yet (5.23: a board described before it is there) is
+    // known by its board alone, like one iOS named by its UDID only.
+    let by_board = before.id.0.starts_with("udid-") || before.id.0.is_empty();
+    before.id == now.id || (by_board && !before.board.is_empty() && before.board == now.board)
 }
 
 /// One device is on USB, in `mode`.
