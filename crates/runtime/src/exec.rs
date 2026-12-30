@@ -189,6 +189,52 @@ fn release_info(rel: &Release) -> orchard_flow::ReleaseInfo {
 thread_local! {
     /// On a fetch's thread: whether a newer choice no longer needs it.
     static STALE: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+    /// On the root's fetch thread: the gate its downloads wait at.
+    static WAITS_AT: std::cell::RefCell<Option<Arc<Gate>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What a start waits for comes first ([`Asset::urgent`]: the tools, the
+/// boot files, the kernel, the overlay, the ramdisk route's files): while
+/// one of them is fetched, the root's download waits, and goes on where it
+/// was once they are here. The root is needed minutes later, by the write;
+/// the others hold the device in DFU mode, and every download opens
+/// several connections that would share the line with it.
+#[derive(Default)]
+struct Gate {
+    urgent: std::sync::atomic::AtomicUsize,
+}
+
+/// An urgent fetch under way, from [`Gate::enter`] until it is dropped.
+struct Urgent(Arc<Gate>);
+
+impl Drop for Urgent {
+    fn drop(&mut self) {
+        self.0.urgent.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Gate {
+    fn enter(self: &Arc<Gate>) -> Urgent {
+        self.urgent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Urgent(self.clone())
+    }
+
+    /// Whether an urgent fetch is under way.
+    fn busy(&self) -> bool {
+        self.urgent.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// Waits until no urgent fetch is under way, for as long as `needed`.
+    fn wait(&self, needed: &dyn Fn() -> bool) {
+        while self.busy() && needed() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// On the root's fetch thread: whether its download waits its turn now.
+fn paused() -> bool {
+    WAITS_AT.with(|gate| gate.borrow().as_ref().is_some_and(|gate| gate.busy()))
 }
 
 
@@ -233,6 +279,8 @@ pub struct Executor {
     /// modification time they had then: hashed once, not before every use
     /// (the root image is 747 MB, about 3 s each time).
     verified: Arc<Mutex<HashMap<PathBuf, Checked>>>,
+    /// Where the root's download waits while what a start needs is fetched.
+    gate: Arc<Gate>,
     /// The tools the next fetch of them brings (`want`).
     wanted: Arc<Mutex<Vec<Tool>>>,
     /// The start the next fetch of the boot files is for (`want_chain`).
@@ -281,7 +329,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), gate: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings. Other ones than
@@ -400,6 +448,12 @@ impl Executor {
             // nothing is reported for it.
             STALE.with(|s| *s.borrow_mut() = Some(Box::new(stale.clone())));
             FETCHING.with(|f| f.set(Some(asset)));
+            // Urgent before bulk: what a start waits for holds the root's
+            // download back for as long as it is fetched.
+            let _urgent = asset.urgent().then(|| me.gate.enter());
+            if asset == Asset::RootImage {
+                WAITS_AT.with(|gate| *gate.borrow_mut() = Some(me.gate.clone()));
+            }
             // Network trouble is normal: tried again quietly, waiting a
             // little longer each time. Only what retrying can't fix (a file
             // that doesn't match, a board the release lacks) or a network
@@ -1273,18 +1327,27 @@ impl Executor {
         }
         let dir = self.cache.join("files");
         let gate = self.downloads.lock().expect("downloads lock").entry(receipt.sha256.clone()).or_default().clone();
-        let _one_at_a_time = gate.lock().expect("download lock");
-        // A newer choice no longer needs it: what came so far stays.
-        // What an earlier run got of it is kept and added to; the SHA-256
-        // over the whole file decides at the end, as for a fresh download.
-        // One that does not match is fetched once more before it counts as
-        // a file that can't be used (orchard_cache::pinned).
         let pin = orchard_cache::pinned::Pin { url: &receipt.url, bytes: receipt.bytes, sha256: &receipt.sha256 };
-        // Several ranges at once; the asset's percent counts them all.
-        fetched(0, receipt.bytes);
-        let got = orchard_cache::pinned::fetch(&pin, &dir, TIMEOUT, &mut |done| fetched(done, receipt.bytes), &needed, &|line| orchard_cache::note!("{line}"))?;
-        let Some(got) = got else {
-            return Err(Error::new(Code::Io, "stopped: no longer needed"));
+        let got = loop {
+            // The root waits its turn while what a start needs is fetched
+            // ([`Gate`]); not with the file's lock held.
+            WAITS_AT.with(|at| at.borrow().as_ref().map(|gate| gate.wait(&needed)));
+            let _one_at_a_time = gate.lock().expect("download lock");
+            // A newer choice no longer needs it: what came so far stays.
+            // What an earlier run got of it is kept and added to; the SHA-256
+            // over the whole file decides at the end, as for a fresh download.
+            // One that does not match is fetched once more before it counts as
+            // a file that can't be used (orchard_cache::pinned).
+            // Several ranges at once; the asset's percent counts them all.
+            fetched(0, receipt.bytes);
+            let go = || needed() && !paused();
+            match orchard_cache::pinned::fetch(&pin, &dir, TIMEOUT, &mut |done| fetched(done, receipt.bytes), &go, &|line| orchard_cache::note!("{line}"))? {
+                Some(got) => break got,
+                // Stopped for its turn, not for good: on from what came,
+                // once the urgent files are here. No failure is counted.
+                None if needed() => orchard_cache::note!("download {}: waits while what the start needs is fetched", receipt.url.rsplit('/').next().unwrap_or(&receipt.url)),
+                None => return Err(Error::new(Code::Io, "stopped: no longer needed")),
+            }
         };
         if got.fetched > 0 {
             orchard_cache::note!("{}", download_timing(&receipt.url, got.fetched, got.kept, got.took));
@@ -1623,6 +1686,48 @@ mod tests {
         assert!(matches!(ready, Ok(Event::AssetReady(Asset::RootImage))), "{ready:?}");
         assert!(me.verified.lock().unwrap().contains_key(&dir.join("root-armv7")), "the 32-bit root");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The gate alone: the root's download waits while anything a start
+    /// needs is fetched, goes on when the last of it is here, and never
+    /// waits for a file nobody needs any more.
+    #[test]
+    fn a_bulk_download_waits_while_an_urgent_one_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let gate = Arc::new(Gate::default());
+        assert!(!gate.busy());
+        // Nothing urgent: no wait at all.
+        gate.wait(&|| true);
+        let (tools, kernel) = (gate.enter(), gate.enter());
+        assert!(gate.busy());
+        let through = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (gate, through) = (gate.clone(), through.clone());
+            std::thread::spawn(move || {
+                gate.wait(&|| true);
+                through.store(true, SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!through.load(SeqCst), "it waits while both are fetched");
+        drop(tools);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!through.load(SeqCst), "and while one still is");
+        drop(kernel);
+        waiter.join().unwrap();
+        assert!(through.load(SeqCst) && !gate.busy());
+        // A root another choice replaced doesn't wait for anyone.
+        let _urgent = gate.enter();
+        gate.wait(&|| false);
+        // Which assets hold it back, and which one waits: the root alone
+        // (the firmware and the kernel package download beside the rest).
+        let urgent: Vec<Asset> = orchard_flow::assets::ALL.into_iter().filter(|a| a.urgent()).collect();
+        assert_eq!(urgent, [Asset::PlatformLayer, Asset::Palera1n, Asset::Chain, Asset::Overlay, Asset::Ramdisk]);
+        // Only a thread that was told to waits; any other download goes on.
+        assert!(!paused());
+        WAITS_AT.with(|at| *at.borrow_mut() = Some(gate.clone()));
+        assert!(paused());
+        WAITS_AT.with(|at| *at.borrow_mut() = None);
     }
 
     /// A fetch ahead asks for what the start asks for, by the start's own
