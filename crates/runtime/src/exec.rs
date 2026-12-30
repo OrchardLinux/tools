@@ -38,44 +38,20 @@ pub enum Tool {
     Host(crate::access_dopamine::Host),
 }
 
-/// The tools of the helper and the start in effect in `flow`.
+/// The tools of the helper and the start in effect in `flow`
+/// ([`orchard_flow::Flow::tools`]).
 pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> {
-    use orchard_flow::{Helper, Start};
-    let two = flow.options.palera1n == orchard_flow::Palera1n::Two;
-    let mut tools = Vec::new();
-    let mut add = |tool| {
-        if !tools.contains(&tool) {
-            tools.push(tool);
-        }
-    };
-    if app == orchard_flow::App::Installer {
-        match flow.helper() {
-            Some(Helper::Palera1n) => add(Tool::Palera1n { two }),
-            Some(Helper::Checkra1n) => add(Tool::Checkra1n),
-            // An app is put on a running iOS alone. A device on its way from
-            // DFU mode has no use for it, and it holds the start's own
-            // files up (Amethyst: 116 MB).
-            Some(Helper::Dopamine | Helper::Amethyst) if flow.at.as_ref().is_some_and(|(_, mode)| *mode != orchard_flow::UsbMode::Normal) => {}
-            Some(Helper::Dopamine) => add(Tool::Host(crate::access_dopamine::Host::Dopamine)),
-            Some(Helper::Amethyst) => add(Tool::Host(crate::access_dopamine::Host::Amethyst)),
-            // Its start goes by the chip: through Pongo, or by the patched iBSS.
-            Some(Helper::Ramdisk) => {
-                add(Tool::Palera1n { two });
-                add(Tool::Gaster);
-            }
-            None => {}
-        }
-    }
-    // Out of pwned DFU mode only iBSS starts; elsewhere what is chosen.
-    let device = flow.state.device();
-    let needs_pwned = device.is_some_and(|d| d.routes.needs_pwned());
-    match device.and_then(|d| orchard_flow::rules::start(&flow.options, d, needs_pwned)) {
-        Some(Start::Palera1n) => add(Tool::Palera1n { two }),
-        Some(Start::Checkra1n) => add(Tool::Checkra1n),
-        Some(Start::Ibss) => add(Tool::Gaster),
-        None => {}
-    }
-    tools
+    use orchard_flow::assets::Tool as Named;
+    flow.tools(app)
+        .into_iter()
+        .map(|tool| match tool {
+            Named::Palera1n { two } => Tool::Palera1n { two },
+            Named::Checkra1n => Tool::Checkra1n,
+            Named::Gaster => Tool::Gaster,
+            Named::Dopamine => Tool::Host(crate::access_dopamine::Host::Dopamine),
+            Named::Amethyst => Tool::Host(crate::access_dopamine::Host::Amethyst),
+        })
+        .collect()
 }
 
 /// How often each thing a fetch is for has changed: the system (with its
@@ -118,6 +94,7 @@ fn stale(asset: Asset, started: Epoch, now: Epoch) -> bool {
         Asset::KernelPackage => (true, true, false, true),
         Asset::PlatformLayer | Asset::Firmware | Asset::Chain => (false, true, false, true),
         Asset::Palera1n => (false, false, true, false),
+        Asset::Ramdisk => (false, true, true, true),
         Asset::Overlay => (false, false, false, false),
     };
     (system && now.system != started.system) || (orchard && now.orchard != started.orchard) || (route && now.route != started.route) || (board && now.board != started.board)
@@ -528,6 +505,8 @@ impl Executor {
                 self.kernel.lock().expect("kernel lock").insert(board.to_owned(), found);
                 Ok(())
             }
+            // Not fetched ahead yet: the ramdisk route's start fetches its files.
+            Asset::Ramdisk => Ok(()),
             Asset::Overlay => {
                 let companion = self.companion()?;
                 let pin = palera1n_pin(std::env::consts::OS, std::env::consts::ARCH)

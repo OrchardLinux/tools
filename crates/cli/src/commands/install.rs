@@ -361,6 +361,10 @@ pub(super) fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &Tool
         from_proxy: false,
         only_room: false,
         asks_linux_password: false,
+        recommend_named: false,
+        asks_passcode_history: false,
+        settles_storage: false,
+        leaves_recovery: false,
     }))
 }
 

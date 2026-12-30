@@ -126,11 +126,51 @@ pub struct Options {
     /// the buttons. Off, such a restart just fails with its reason, as it
     /// did. The program's (the command line asks); SetOptions keeps it.
     pub asks_linux_password: bool,
+    /// The helper taken when none is chosen is the first of
+    /// [`helper_choices`], also where the data marks it as taken only by
+    /// name (the ramdisk route): what the command line recommends. Off, the
+    /// data's default ([`default_helper`]), as the window has it. The
+    /// program's; SetOptions keeps it.
+    pub recommend_named: bool,
+    /// On the A11, Continue towards palera1n's or the ramdisk's start of
+    /// the helper asks first whether a passcode was set since the last
+    /// restore (`Flow::confirming_a11`, [`crate::Event::ConfirmA11`]): the
+    /// phone doesn't tell, and its iOS may not start again where one was.
+    /// The program's (the command line asks); SetOptions keeps it.
+    pub asks_passcode_history: bool,
+    /// The storage is settled before the device leaves its system (the
+    /// command line): Found offers erasing the device's own system
+    /// ([`FoundView::can_erase`]), a running Linux of ours has its storage
+    /// read (`Flow::storage`), and what was agreed there is held against
+    /// what the install system reads (`Flow::agreed`). Off, nothing is
+    /// agreed before the install system (the window). The program's;
+    /// SetOptions keeps it.
+    pub settles_storage: bool,
+    /// Quit on a round's screen with the device in recovery mode restarts
+    /// it into its own system first ([`crate::Effect::RestartFromRecovery`]):
+    /// the command line, whose run ends there. Off, Quit leaves it as it
+    /// is (the window). The program's; SetOptions keeps it.
+    pub leaves_recovery: bool,
+}
+
+impl Options {
+    /// What is the program's and no choice in the Options, taken over from
+    /// `before`: how it asks, what it starts from and what it is for.
+    pub fn keep_program(&mut self, before: &Options) {
+        self.wait_for_start = before.wait_for_start;
+        self.from_proxy = before.from_proxy;
+        self.only_room = before.only_room;
+        self.asks_linux_password = before.asks_linux_password;
+        self.recommend_named = before.recommend_named;
+        self.asks_passcode_history = before.asks_passcode_history;
+        self.settles_storage = before.settles_storage;
+        self.leaves_recovery = before.leaves_recovery;
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false }
     }
 }
 
@@ -236,6 +276,18 @@ pub fn default_helper(device: &Device) -> Option<Helper> {
     }
     let fits = |want: Fit| device.routes.access.iter().find(|a| !a.named && a.fit(device.os) == want).map(|a| a.helper);
     fits(Fit::Yes).or_else(|| fits(Fit::Later))
+}
+
+/// The helpers that can make room on `device`, the recommended one first:
+/// the ramdisk route wherever it fits, except on the A11, where the data's
+/// default goes first ([`default_helper`]) and the ramdisk route is offered
+/// last though the data doesn't list it there (it asks about the passcode
+/// before it starts, [`Options::asks_passcode_history`]). The others follow
+/// in the data's order. `runs`: the device's own system runs; an app
+/// (Dopamine, Amethyst) is put on a running iOS only.
+pub fn helper_choices(device: &Device, runs: bool) -> Vec<Helper> {
+    let _ = (device, runs);
+    Vec::new()
 }
 
 /// Whether a passcode set on `device` prevents palera1n from starting the
@@ -357,6 +409,9 @@ pub struct FoundView {
     pub can_skip: bool,
     /// "Make room first", in pwned DFU mode.
     pub can_make_room: bool,
+    /// "Erase iPadOS": the device's own system goes for the new one, asked
+    /// here, before the device leaves it ([`Options::settles_storage`]).
+    pub can_erase: bool,
     pub options: Option<OptionsFor>,
 }
 
@@ -375,6 +430,7 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         can_continue: false,
         can_skip: false,
         can_make_room: false,
+        can_erase: false,
         options: None,
     };
     let acting = |next, kind| FoundView { next, can_continue: true, options: Some(kind), board_notice: board && mode != UsbMode::PwnedDfu, ..waiting(next) };

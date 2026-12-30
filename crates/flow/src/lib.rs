@@ -5,6 +5,7 @@
 //! [`Event`]s. [`view`] derives everything the window shows from the state.
 //! See the README for the non-goals.
 
+pub mod agreed;
 pub mod assets;
 pub mod progress;
 pub mod recovery;
@@ -1134,6 +1135,22 @@ pub enum Event {
     EditSignIn { apple_id: Secret, password: Secret },
     EditCode(Secret),
     SetOmarchySize(u32),
+    /// The split screen's mark, in bytes: iPadOS is resized to exactly
+    /// this ([`Effect::Resize`]). The split in whole GB follows from it,
+    /// for every rule on it.
+    SetIpadosBytes(u64),
+    /// The split screen: the layout's system snapshot goes with the resize
+    /// (true), or stays (false). Continue then removes it first (or
+    /// restarts without it), and the size approved holds if it still fits.
+    MarkSnapshot(bool),
+    /// Stop the resize under way (the command line's second Ctrl-C). Only
+    /// the ramdisk route can; the storage is as it was, or as far as the
+    /// resize got, and the split screen says which ([`Event::SplitRefused`]).
+    CancelSplit,
+    /// The answer to "Was a passcode set since the last restore?" on the
+    /// A11 (`Flow::confirming_a11`): false, never: the round goes on;
+    /// true, or not sure: nothing is started.
+    ConfirmA11(bool),
     Approve(bool),
     EditAccount(Account),
     SelectEntry(usize),
@@ -1275,6 +1292,9 @@ pub enum Event {
     /// whole-device install, [`Device::whole_device`], that refused at its
     /// check): its system and data are as they were.
     InstallRefusedUntouched(String),
+    /// The storage of a running Linux of ours, as it lists it
+    /// ([`Effect::ReadStorage`]); None: it couldn't be read.
+    StorageRead(Option<Layout>),
     /// An install system found with the plan written but no account staged
     /// (the installer stopped before it): ask for the account to go on.
     AccountNeeded,
@@ -1350,6 +1370,17 @@ pub enum Effect {
     FetchSystems,
     BootIpadosWithOverlay(DeviceId),
     StartSplit { omarchy_gb: u32 },
+    /// Resize iPadOS to exactly this many bytes ([`Event::SetIpadosBytes`]),
+    /// in place of StartSplit's whole GB.
+    Resize { ipados_bytes: u64 },
+    /// Stop the resize under way, where the helper can (the ramdisk route).
+    CancelSplit,
+    /// The owner answered for the A11's passcode history: the ramdisk
+    /// route may start on it.
+    ConfirmA11,
+    /// Read the storage of the running Linux of ours on this device
+    /// ([`Event::StorageRead`]).
+    ReadStorage(DeviceId),
     /// Continue an interrupted split at exactly this container size (the
     /// approved one, or the size now), if the storage is still the one it was
     /// approved on (`splittable_bytes`); otherwise the companion refuses it.
@@ -1428,6 +1459,43 @@ pub struct Flow {
     pub companion: bool,
     /// Why the last split didn't happen, until the user changes the split.
     pub split_problem: Option<String>,
+    /// The size iPadOS is resized to, in bytes, where the split screen set
+    /// it so ([`Event::SetIpadosBytes`]); None: whole GB (`omarchy_gb`).
+    pub split_bytes: Option<u64>,
+    /// The layout's system snapshot goes with the resize
+    /// ([`Event::MarkSnapshot`]).
+    pub snapshot_marked: bool,
+    /// The size approved while the marked snapshot is removed: the resize
+    /// starts at it once the storage is read again, if it still fits.
+    pub split_after_snapshot: Option<u64>,
+    /// The storage was split exactly so already ([`Event::SplitUnchanged`]):
+    /// nothing was resized. Until the next split.
+    pub split_unchanged: bool,
+    /// "Was a passcode set since the last restore?" is open over Found, on
+    /// the A11 ([`Options::asks_passcode_history`]).
+    pub confirming_a11: bool,
+    /// The device whose owner answered it with "never": not asked again.
+    pub a11_confirmed: Option<DeviceId>,
+    /// The storage of the running Linux of ours the flow is about, as it
+    /// lists it ([`Event::StorageRead`]); it goes with the device.
+    pub storage: Option<Layout>,
+    /// That storage is being read ([`Effect::ReadStorage`]).
+    pub reading_storage: bool,
+    /// What of the storage was agreed on before the device left its system
+    /// ([`Options::settles_storage`]), for the device it was agreed for. Held
+    /// against the first layout the install system reads, and gone with it
+    /// or with any way back; it never erases anything by itself.
+    pub agreed: Option<agreed::Agreement>,
+    /// The storage the install system read is what was agreed on: the
+    /// account form's storage is not asked again.
+    pub agreed_holds: bool,
+    /// The storage the install system read is not what was agreed on:
+    /// nothing was erased, and the storage is asked again.
+    pub storage_changed: bool,
+    /// The boards whose ramdisk starts through Pongo, which takes the first
+    /// device it finds (set by the runtime from the catalog); None: not
+    /// told, and every board's is taken to ([`Flow::takes_any_device`]).
+    pub ramdisk_through_pongo: Option<Vec<String>>,
     /// The companion is removing the system snapshot (split screen).
     pub removing_snapshot: bool,
     /// The window asks whether to remove it.
@@ -2181,6 +2249,52 @@ impl Flow {
         self.state.device().and_then(|d| rules::start(&self.options, d, pwned))
     }
 
+    /// The start the board's boot files are fetched for ([`Asset::Chain`]):
+    /// the one a start of the install system (or of an installed one) takes
+    /// with the Options as they are. Out of pwned DFU mode only iBSS starts.
+    pub fn chain(&self) -> Option<Start> {
+        let device = self.state.device()?;
+        rules::start(&self.options, device, device.routes.needs_pwned())
+    }
+
+    /// The tools the helper and the start in effect run on this computer
+    /// ([`Asset::Palera1n`] fetches them), for `program`'s flow.
+    pub fn tools(&self, program: App) -> Vec<assets::Tool> {
+        use assets::Tool;
+        let two = self.options.palera1n == Palera1n::Two;
+        let mut tools = Vec::new();
+        let mut add = |tool| {
+            if !tools.contains(&tool) {
+                tools.push(tool);
+            }
+        };
+        if program == App::Installer {
+            match self.helper() {
+                Some(Helper::Palera1n) => add(Tool::Palera1n { two }),
+                Some(Helper::Checkra1n) => add(Tool::Checkra1n),
+                // An app is put on a running iOS alone. A device on its way from
+                // DFU mode has no use for it, and it holds the start's own
+                // files up (Amethyst: 116 MB).
+                Some(Helper::Dopamine | Helper::Amethyst) if self.at.as_ref().is_some_and(|(_, mode)| *mode != UsbMode::Normal) => {}
+                Some(Helper::Dopamine) => add(Tool::Dopamine),
+                Some(Helper::Amethyst) => add(Tool::Amethyst),
+                // Its start goes by the chip: through Pongo, or by the patched iBSS.
+                Some(Helper::Ramdisk) => {
+                    add(Tool::Palera1n { two });
+                    add(Tool::Gaster);
+                }
+                None => {}
+            }
+        }
+        match self.chain() {
+            Some(Start::Palera1n) => add(Tool::Palera1n { two }),
+            Some(Start::Checkra1n) => add(Tool::Checkra1n),
+            Some(Start::Ibss) => add(Tool::Gaster),
+            None => {}
+        }
+        tools
+    }
+
     /// The split screen offers "Use the whole iPad instead" (8.1 to 8.20):
     /// on every split screen of a board that starts without iPadOS.
     pub fn whole_ipad_offered(&self) -> bool {
@@ -2210,7 +2324,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, confirming_a11: false, a11_confirmed: None, storage: None, reading_storage: false, agreed: None, agreed_holds: false, storage_changed: false, ramdisk_through_pongo: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2968,16 +3082,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             // The orchard follows the system's channel (or what was given at
             // the start), never the Options.
             let orchard = flow.options.orchard.clone();
-            let (wait_for_start, from_proxy, only_room) = (flow.options.wait_for_start, flow.options.from_proxy, flow.options.only_room);
-            let asks_linux_password = flow.options.asks_linux_password;
-            flow.options = options.clone();
+            let before = std::mem::replace(&mut flow.options, options.clone());
             flow.options.orchard = orchard;
             // How the program asks, what it starts from and what it is for
             // are the program's, not a choice.
-            flow.options.wait_for_start = wait_for_start;
-            flow.options.from_proxy = from_proxy;
-            flow.options.only_room = only_room;
-            flow.options.asks_linux_password = asks_linux_password;
+            flow.options.keep_program(&before);
             // A helper app (Dopamine, Amethyst), chosen during a round into
             // DFU mode for the split, ends that round (update_plain); any
             // other choice waits for the next step.
