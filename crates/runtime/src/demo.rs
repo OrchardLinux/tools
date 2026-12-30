@@ -963,7 +963,7 @@ mod terminal_tests {
         device.routes.access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(12, 0, 0), None)] });
         let mut flow = Flow { options, ..Flow::new() };
         let mut effects = Vec::new();
-        let mut feed = |flow: Flow, events: Vec<Event>, effects: &mut Vec<Effect>| {
+        let feed = |flow: Flow, events: Vec<Event>, effects: &mut Vec<Effect>| {
             events.into_iter().fold(flow, |flow, event| {
                 let (next, more) = step(App::Installer, flow, event);
                 effects.extend(more);

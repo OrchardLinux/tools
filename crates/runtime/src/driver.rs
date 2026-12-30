@@ -1294,7 +1294,12 @@ impl<O: Observer> Driver<O> {
                         }
                         // The flow hears it too: a start that waits for Allow
                         // says so, in place of asking for the plug.
-                        let holds = cfg!(target_os = "macos") && !held_back.is_empty();
+                        // Only the run's own device once its port is known
+                        // (the flow's, or the one the run was started or
+                        // narrowed for): another device waiting for Allow
+                        // is nothing this run waits for.
+                        let run_port = flow.state.device().and_then(|d| watcher.location(&d.id)).map(str::to_owned).or_else(|| named_at.clone()).or_else(|| self.only.as_ref().and_then(|only| only.location.clone()));
+                        let holds = cfg!(target_os = "macos") && holds_back(&devices, run_port.as_deref());
                         if holds != flow.held_back {
                             flow = self.feed(flow, Event::HeldBack(holds));
                         }
@@ -1815,9 +1820,35 @@ fn held_back_line(devices: &[orchard_usb::Device]) -> String {
     if held.is_empty() { String::new() } else { format!("this Mac holds back until Allow is clicked: {}", held.join(", ")) }
 }
 
+/// Whether macOS holds back the run's device (`Event::HeldBack`): the
+/// one at `run_port` once that is known, and until then any device, since
+/// one that is held back can't say which one it is.
+fn holds_back(devices: &[orchard_usb::Device], run_port: Option<&str>) -> bool {
+    devices.iter().any(|d| d.approval_pending && run_port.is_none_or(|port| d.location == port))
+}
+
 #[cfg(test)]
 mod settled_tests {
-    use super::{held_back_line, still_settled};
+    use super::{held_back_line, holds_back, still_settled};
+
+    /// Recheck 5. Held back counts for the run's port once it is known:
+    /// another device that waits for Allow doesn't make this run wait.
+    #[test]
+    fn only_the_runs_device_counts_as_held_back_once_its_port_is_known() {
+        let device = |location: &str, approval_pending| orchard_usb::Device { mode: orchard_usb::Mode::Dfu, system: None, location: location.into(), address: 1, product: None, identity: Default::default(), approval_pending };
+        let usb = [device("0x11", false), device("0x22", true)];
+        // No port known yet (nothing found, nothing named): any device.
+        assert!(holds_back(&usb, None));
+        assert!(!holds_back(&[device("0x11", false)], None) && !holds_back(&[], None));
+        // The run's device is at 0x11: the other one's question is its own.
+        assert!(!holds_back(&usb, Some("0x11")));
+        assert!(holds_back(&usb, Some("0x22")));
+        assert!(holds_back(&[device("0x11", true), device("0x22", true)], Some("0x11")));
+        // Off USB for the moment: nothing of its is held back.
+        assert!(!holds_back(&usb, Some("0x33")));
+        // The log still names every one of them.
+        assert_eq!(held_back_line(&usb), "this Mac holds back until Allow is clicked: Dfu at 0x22");
+    }
 
     #[test]
     fn a_device_macos_holds_back_is_named_in_the_log() {
