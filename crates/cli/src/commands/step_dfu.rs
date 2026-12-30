@@ -123,7 +123,12 @@ fn round(cx: &Cx) -> Step {
             Some(user) => format!("Password for {user} on {name}"),
             None => format!("Password on {name}"),
         };
-        return Step::new(StepId::LinuxPassword, "linux password").ask(Ask::Line { title, secret: true, problem: asked.problem.clone(), stays: true, busy: asked.busy });
+        // The running Linux checks it: that turns, with the line typed
+        // closed above it. One that isn't taken is asked again, with why.
+        if asked.busy {
+            return Step::waiting("linux password checks", "Checking the password");
+        }
+        return Step::new(StepId::LinuxPassword, "linux password").ask(Ask::Line { title, secret: true, problem: asked.problem.clone(), stays: true, busy: false });
     }
     // Through recovery mode: the flow restarts the device and lights the rows.
     if let Some(run) = recovery {
@@ -150,6 +155,10 @@ fn round(cx: &Cx) -> Step {
         let done = counted.countdown(sequence, cx.local.seconds).map_or(0., |(_, done)| done);
         let mut step = Step::new(StepId::DfuList, "dfu buttons").ask(Ask::Steps { title: TITLE.into(), rows: list, at: (!cord).then_some(counted.row), done, note: None, enter: flow.hand_waits(), numbered: false });
         (step.waits, step.passed, step.clock) = (!counted.running(), Some(if cord { "Ready" } else { REACHED }.into()), Some(format!("hand {}", counted.row)));
+        // The restart went out and it stayed up: the buttons from here.
+        if flow.linux_stayed {
+            step = step.notice("linux stayed", format!("{name} didn't restart."));
+        }
         if let Some(refusal) = flow.linux_refusal {
             step = step.notice("linux refused", orchard_flow::linux_refusal_text(refusal, &name));
         }
@@ -165,10 +174,22 @@ fn round(cx: &Cx) -> Step {
     let buttons = Options { skip_recovery: true, ..flow.options.clone() };
     let runs = matches!(seen, Some(UsbMode::Normal | UsbMode::Installed));
     match seen {
-        Some(UsbMode::Dfu | UsbMode::PwnedDfu) => {
-            // Still there after a start that didn't work: Start tries again.
+        // Still there after a start that didn't work: Start tries again
+        // where the flow takes it from this mode. Where it doesn't, nothing
+        // would be started: the buttons' steps, as from anywhere else.
+        Some(UsbMode::Dfu | UsbMode::PwnedDfu) if !failed || flow.tries_again(cx.program.app) => {
             let step = Step::waiting("dfu there", cx.says("Starting your iPad"));
             if failed { step.sends([Event::Continue]) } else { step }
+        }
+        // Left in pwned DFU mode where no start is taken from it: the
+        // buttons lead out, so their steps are shown, and the round is
+        // theirs once the device has left this mode.
+        Some(UsbMode::Dfu | UsbMode::PwnedDfu) => {
+            let cord = sequence == Sequence::Cable || flow.power_cord;
+            let list = for_device(cx, if cord { rows(recovery::power_cord_rows()) } else { by_hand(sequence) });
+            let mut step = Step::new(StepId::DfuList, "dfu buttons there").ask(Ask::Steps { title: TITLE.into(), rows: list, at: None, done: 0., note: None, enter: false, numbered: false });
+            (step.waits, step.passed) = (true, Some(if cord { "Ready" } else { REACHED }.into()));
+            step.sends([Event::SetOptions(buttons)])
         }
         // Tried again: the buttons, with no question which way.
         _ if failed && runs && *awaits_start => Step::waiting("dfu retries", cx.says("Waiting for your iPad")).sends([Event::SetOptions(buttons), Event::Continue]),

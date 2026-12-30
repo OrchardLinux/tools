@@ -78,7 +78,7 @@ fn runs(cx: &Cx, device: &orchard_flow::Device, mode: UsbMode) -> String {
         UsbMode::Installed => cx.flow.runs.clone().unwrap_or_else(|| "Linux".into()),
         UsbMode::Install => "Linux".into(),
         UsbMode::Dfu | UsbMode::PwnedDfu => "DFU".into(),
-        UsbMode::Recovery => "Recovery".into(),
+        UsbMode::Recovery => "recovery mode".into(),
         UsbMode::Pongo => "Pongo".into(),
         UsbMode::M1n1 => "m1n1".into(),
     }
@@ -124,6 +124,10 @@ pub fn around(cx: &Cx, step: &mut Step) {
     let guided = matches!(&flow.state, State::DfuAgain { recovery: Some(_), .. });
     if cfg!(target_os = "macos") && (flow.held_back || (cx.program.demo && guided)) {
         step.said.push(Said { key: "allow".into(), what: What::Warn(says(ALLOW)) });
+    }
+    // Held back for long: macOS asks again when it is plugged in again.
+    if cfg!(target_os = "macos") && flow.held_long {
+        step.said.push(Said { key: "replug".into(), what: What::Warn(says(REPLUG)) });
     }
     if let Some((_, name)) = &flow.used_by {
         step.notices.push(Said { key: format!("used by {name}"), what: What::Warn(says(&format!("{name} is using your iPad."))) });
@@ -206,10 +210,17 @@ pub fn around(cx: &Cx, step: &mut Step) {
         let mut said = std::mem::take(&mut step.said);
         said.push(Said { key: format!("disk {path}"), what: What::Tell(path.clone()) });
         let rows = vec![("Another file beside it".to_owned(), String::new()), ("Replace it".to_owned(), "erases what is in it".to_owned())];
-        *step = Step::new(StepId::DiskExists, "disk exists").ask(Ask::Select { title: "This disk file is there already".into(), rows, on: 0 });
+        *step = match cx.local.disk_replace {
+            // Replacing it erases a system: the word, as for any other.
+            true => Step::new(StepId::DiskExists, "disk replace").ask(Ask::Erase { things: vec![REPLACED.to_owned()], notes: Vec::new(), above: None }),
+            false => Step::new(StepId::DiskExists, "disk exists").ask(Ask::Select { title: "This disk file is there already".into(), rows, on: 0 }),
+        };
         (step.notices, step.said) = (notices, said);
     }
 }
+
+/// What replacing a disk file erases.
+pub const REPLACED: &str = "the system in this disk file";
 
 pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
     let flow = cx.flow;
@@ -224,9 +235,11 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
         }
         // Left alone, it is the person's to start.
         (StepId::Usbmuxd, Answer::Left) => Act::local(super::flow_view::Local { usbmuxd_asked: true, ..cx.local.clone() }),
-        (StepId::DiskExists, Answer::Row(i)) => {
-            let mut act = Act::local(super::flow_view::Local { disk_asked: true, ..cx.local.clone() });
-            act.clash = Some(if i == 1 { Clash::Replace } else { Clash::Another });
+        (StepId::DiskExists, Answer::Row(1)) => Act::local(super::flow_view::Local { disk_replace: true, ..cx.local.clone() }),
+        // Without the word nothing is replaced: the system goes beside it.
+        (StepId::DiskExists, answer @ (Answer::Row(_) | Answer::Word | Answer::Left)) if answer != Answer::Left || cx.local.disk_replace => {
+            let mut act = Act::local(super::flow_view::Local { disk_asked: true, disk_replace: false, ..cx.local.clone() });
+            act.clash = Some(if answer == Answer::Word { Clash::Replace } else { Clash::Another });
             act
         }
         (_, Answer::Left) => leave(cx),
@@ -243,6 +256,10 @@ pub fn leave(cx: &Cx) -> Act {
         State::DfuAgain { why, .. } => cx.local.account != super::flow_view::AccountAt::NotYet && why.installs() && cx.at() != Some(UsbMode::Normal),
         _ => false,
     };
+    // A launch or a resize left with the device in DFU mode: nothing
+    // restarts it from there but its buttons, as after an install's.
+    let own = cx.program.app == orchard_flow::App::Launcher || cx.program.ends == super::flow_view::EndsAt::Room;
+    let away = away || (own && matches!(cx.at(), Some(UsbMode::Dfu | UsbMode::PwnedDfu)));
     // Out of the ramdisk the device restarts into its own system (an app
     // runs in it already).
     let helped = matches!(flow.state, State::WaitingForIpados { .. } | State::ChooseSplit { .. } | State::SplitDone { .. }) && flow.helper() == Some(orchard_flow::Helper::Ramdisk);
@@ -251,7 +268,8 @@ pub fn leave(cx: &Cx) -> Act {
         (_, true) => format!("Nothing was changed. Your {} is restarting into {}", cx.word(), cx.os()),
         _ => "Nothing was changed".to_owned(),
     };
-    Act { send: vec![Event::Quit], end: Some(End::Left(line)), ..Act::default() }
+    // The loop tells the flow as it ends, once.
+    Act { end: Some(End::Left(line)), ..Act::default() }
 }
 
 #[cfg(test)]

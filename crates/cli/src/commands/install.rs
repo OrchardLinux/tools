@@ -4208,6 +4208,22 @@ pub(super) fn entry_labels(entries: &[orchard_flow::Entry]) -> Vec<String> {
     labels.iter().zip(entries).map(|(l, e)| if labels.iter().filter(|&o| o == l).count() > 1 { format!("{l} ({})", e.id) } else { l.clone() }).collect()
 }
 
+/// The list's rows: each entry's name, and its kernel beside it, once.
+/// (The label that tells two of a name apart does it by the kernel too:
+/// a row shows it only where the kernel doesn't.)
+pub(super) fn entry_rows(entries: &[orchard_flow::Entry]) -> Vec<(String, String)> {
+    let labels = entry_labels(entries);
+    entries
+        .iter()
+        .zip(labels)
+        .map(|(entry, label)| {
+            let title = shown_title(entry);
+            let twin = entries.iter().any(|other| other.id != entry.id && shown_title(other) == title && other.kernel == entry.kernel);
+            (if twin || entry.kernel.is_empty() { label } else { title.to_owned() }, entry.kernel.clone())
+        })
+        .collect()
+}
+
 /// `text` in at most `max` characters, cut at the end with "…".
 fn cut_end(text: &str, max: usize) -> String {
     match text.chars().count() > max {

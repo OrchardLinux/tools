@@ -16,7 +16,13 @@ pub fn found(cx: &Cx) -> Step {
     // question comes first.
     let found = |key: &str| match mode {
         orchard_flow::UsbMode::Normal | orchard_flow::UsbMode::Installed => Step::new(StepId::Wait, key),
-        _ => Step::waiting(key, starting.clone()),
+        // The flow goes on from here at once: a line that turns only
+        // where that takes, none that flashes before the steps.
+        _ => {
+            let mut step = Step::waiting(key, starting.clone());
+            step.late = true;
+            step
+        }
     };
     if let Some(event) = flow.unasked(cx.program.app) {
         return found("launch goes on").sends([event]);
@@ -29,8 +35,7 @@ pub fn found(cx: &Cx) -> Step {
         // What runs there is the system that would be started.
         Next::LinuxRunning => {
             let name = flow.runs.clone().unwrap_or_else(|| "Linux".into());
-            let note = if flow.ssh_name.is_some() { String::new() } else { "USER is the account it was installed with.".to_owned() };
-            Step::ends(End::Done(Close { says: format!("{name} is running."), commands: vec![("Over USB", orchard_flow::ssh_command("USER", flow.ssh_name.as_deref()))], note, ..Close::default() }))
+            Step::ends(End::Done(Close { says: format!("{name} is running."), commands: vec![("Sign in", "orchard shell".to_owned())], ..Close::default() }))
         }
         _ if view.board_notice => waits
             .notice("board", cx.says("Your iPad starts Linux through usbliter8: you need an RP2350 board with it, between your iPad and this computer."))
@@ -59,7 +64,7 @@ pub fn step(cx: &Cx) -> Step {
                     None => Step::fails(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("no entry {wanted} is installed")).hint(format!("There are: {}", entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>().join(", ")))),
                 };
             }
-            let rows = labels.into_iter().zip(entries).map(|(label, entry)| (label, entry.kernel.clone())).collect();
+            let rows = super::install::entry_rows(entries);
             Step::new(StepId::Entry, "entry").ask(Ask::Select { title: "System".into(), rows, on: *selected })
         }
         State::NothingInstalled { .. } => {
@@ -67,7 +72,7 @@ pub fn step(cx: &Cx) -> Step {
             if !flow.asks_system {
                 return Step::ends(End::Left(title));
             }
-            let rows = vec![("Install a system".to_owned(), "now".to_owned()), ("Leave".to_owned(), String::new())];
+            let rows = vec![("Install a system".to_owned(), String::new()), ("Leave".to_owned(), String::new())];
             Step::new(StepId::NothingInstalled, "nothing installed").ask(Ask::Select { title, rows, on: 0 })
         }
         _ => unreachable!("a launcher's state"),
@@ -80,14 +85,16 @@ pub fn started(cx: &Cx, device: &Device, title: &str) -> Step {
     if !flow.entry_started {
         return Step::waiting("entry starts", format!("Starting {title}"));
     }
-    let said = if flow.picker { cx.says("Choose the system on your iPad") } else { format!("Started {title}") };
+    // Handed over: what it does from here launch doesn't know. `orchard
+    // shell` signs in as the user this computer's install remembered.
     let mut step = Step::ends(End::Done(Close {
-        says: if flow.picker { String::new() } else { cx.says("It continues on your iPad.") },
-        commands: vec![("Over USB", orchard_flow::ssh_command("USER", flow.ssh_name.as_deref()))],
-        note: if flow.ssh_name.is_some() { String::new() } else { "USER is the account it was installed with.".to_owned() },
+        says: if flow.picker { String::new() } else { format!("Started {title}.") },
+        commands: vec![("Sign in", "orchard shell".to_owned())],
         ..Close::default()
     }));
-    step.said.push(super::flow_view::Said { key: "started".into(), what: What::Achieved(said) });
+    if flow.picker {
+        step.said.push(super::flow_view::Said { key: "started".into(), what: What::Achieved(cx.says("Choose the system on your iPad")) });
+    }
     let _ = device;
     step
 }
@@ -130,6 +137,13 @@ mod tests {
         assert!(matches!(&step.ask, Ask::Select { title, rows, on: 0 } if title == "System" && rows[1] == ("Debian".into(), "6.1.119".into())), "{step:?}");
         let cx = Cx { flow: &choose, program: &program(App::Launcher), local: &Local::default() };
         assert_eq!(act(&cx, &step, Answer::Row(1)).send, [Event::SelectEntry(1), Event::Continue]);
+        // Two of a name: told apart by the kernel beside them, said once.
+        let mut two = entries();
+        two[1] = orchard_flow::Entry { id: "omarchy-a-2".into(), title: two[0].title.clone(), kernel: "6.12.3".into(), default: false };
+        let twice = flow(State::ChooseEntry { device: device(), entries: two.clone(), selected: 0 });
+        let Ask::Select { rows, .. } = view(&twice, &program(App::Launcher), &Local::default()).ask else { panic!() };
+        assert_eq!((rows[0].0.as_str(), rows[1].0.as_str(), rows[1].1.as_str()), (two[0].title.as_str(), two[0].title.as_str(), "6.12.3"));
+        assert_ne!(rows[0].1, rows[1].1);
         // --entry starts the one it names, and says so where there is none.
         let named = |entry: &str| Program { answers: Answers { entry: Some(entry.into()), ..Default::default() }, ..program(App::Launcher) };
         assert_eq!(view(&choose, &named("debian"), &Local::default()).send, [Event::SelectEntry(1), Event::Continue]);
@@ -158,14 +172,17 @@ mod tests {
     }
 
     #[test]
-    fn a_start_ends_short_with_how_to_get_in_over_usb() {
+    fn a_start_ends_with_two_lines() {
         let mut started = flow(State::Starting { device: device(), title: "Omarchy A".into() });
         let step = view(&started, &program(App::Launcher), &Local::default());
         assert!(step.end.is_none() && step.live == Some(Live::Now("Starting Omarchy A".into())));
         started.entry_started = true;
         let step = view(&started, &program(App::Launcher), &Local::default());
         let Some(End::Done(close)) = &step.end else { panic!("{step:?}") };
-        assert_eq!(close.commands, [("Over USB", "ssh USER@172.16.42.1".to_owned())]);
-        assert!(step.said.iter().any(|said| said.what == What::Achieved("Started Omarchy A".into())));
+        // Two lines, nothing to fill in: launch hands over and doesn't
+        // know what the system does from there.
+        assert_eq!((close.says.as_str(), close.note.as_str()), ("Started Omarchy A.", ""));
+        assert_eq!(close.commands, [("Sign in", "orchard shell".to_owned())]);
+        assert!(!step.said.iter().any(|said| matches!(said.what, What::Achieved(_))), "{:?}", step.said);
     }
 }

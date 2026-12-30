@@ -1,7 +1,7 @@
 //! The device's storage while its own system is resized: the size on the
 //! bar, what goes with it, the resize, and what a restart in its middle
 //! leaves. The marks are the flow's events; nothing here resizes.
-use super::flow_view::{Act, Answer, Ask, Cx, Guard, Live, Local, SplitAt, Step, StepId, What};
+use super::flow_view::{Act, Answer, Answers, Ask, Cx, Guard, Live, Local, SplitAt, Step, StepId, What};
 use super::split_bar::{in_gb, GB};
 use super::step_device::leave;
 use super::step_found::erase_notes;
@@ -17,6 +17,21 @@ pub fn step(cx: &Cx) -> Step {
     let app = flow.helper().is_some_and(Helper::is_app);
     match &flow.state {
         State::ChooseSplit { layout, .. } => choose(cx, layout),
+        State::Splitting { .. } if flow.split_cancelling => {
+            // Asked of the device: how it went ends the run, nothing else.
+            let mut step = Step::new(StepId::Wait, "split cancelling").live(Live::Now("Cancelling".into()));
+            step.guard = Some(Guard { warns: String::new(), send: Vec::new(), now: None, fails: None });
+            step
+        }
+        // A cancel that wasn't taken: the resize goes on without this run.
+        State::Splitting { .. } if flow.split_problem.is_some() => {
+            let why = flow.split_problem.clone().unwrap_or_default();
+            let again = if cx.program.ends == super::flow_view::EndsAt::Room { "run orchard resize --ramdisk again to see how it ends" } else { "run the install again to see how it ends" };
+            match why == orchard_flow::SPLIT_CANCEL_LOST {
+                true => Step::fails(Error::new(Code::NoDevice, cx.says(orchard_flow::SPLIT_CANCEL_LOST)).hint(again)),
+                false => Step::fails(Error::new(Code::Refused, format!("{}: {why}", cx.says("the resize couldn't be cancelled and goes on on your iPad"))).hint(again)),
+            }
+        }
         State::Splitting { link, progress, .. } => {
             let live = match (link, progress) {
                 (Link::Lost, _) => Live::Now(format!("{resizing}, reconnecting to your {word}")),
@@ -30,7 +45,7 @@ pub fn step(cx: &Cx) -> Step {
                     warns: format!("Press Ctrl-C again to cancel: {os} is put back as it was"),
                     send: vec![Event::CancelSplit],
                     now: Some("Cancelling".into()),
-                    fails: Some(Error::new(Code::Refused, format!("the resize was cancelled: {os} is as it was, and your {word} restarts"))),
+                    fails: None,
                 },
                 _ => Guard {
                     warns: format!("{os} is being resized. Press Ctrl-C again to leave anyway."),
@@ -42,12 +57,19 @@ pub fn step(cx: &Cx) -> Step {
             step
         }
         State::SplitDone { .. } => {
+            // The snapshot went first, by itself: said by itself, also where
+            // nothing else was left to do.
+            let removing = cx.local.split.marked.as_ref().is_some_and(|marked| marked.removing);
+            let (snapshot, erased) = match removing {
+                true => (cx.local.split.named.first().cloned(), cx.local.split.named.get(1..).unwrap_or_default().to_vec()),
+                false => (None, cx.local.split.named.clone()),
+            };
             let (said, timed) = match cx.local.split.change {
                 _ if flow.split_unchanged && cx.local.split.change.is_none() => (format!("Resized {os}"), false),
                 // Watched to its end from an earlier run.
                 None => (format!("Resized {os}"), false),
                 // Its size stays: what went is what was done.
-                Some((before, after)) if in_gb(before) == in_gb(after) && !cx.local.split.named.is_empty() && !flow.split_unchanged => (format!("Erased {}", cx.local.split.named.join(" and ")), false),
+                Some((before, after)) if in_gb(before) == in_gb(after) && !erased.is_empty() && !flow.split_unchanged => (format!("Erased {}", erased.join(" and ")), false),
                 Some((before, after)) if in_gb(before) == in_gb(after) => (format!("{os} has {} GB already", in_gb(after)), false),
                 Some((before, after)) => (format!("Resized {os} from {} GB to {} GB", in_gb(before), in_gb(after)), true),
             };
@@ -55,6 +77,10 @@ pub fn step(cx: &Cx) -> Step {
             let step = match flow.options.only_room {
                 true => Step::new(StepId::Wait, "split done"),
                 false => Step::waiting("split done", cx.says("Waiting for your iPad")),
+            };
+            let step = match snapshot {
+                Some(snapshot) => step.says("snapshot removed", What::Done(format!("Removed {snapshot}"), false)),
+                None => step,
             };
             step.says("resized", What::Done(said, timed)).sends(flow.unasked(cx.program.app))
         }
@@ -143,13 +169,13 @@ fn choose(cx: &Cx, layout: &Layout) -> Step {
     // The size the flags give: no screen, only what it erases is asked.
     if let (Some(Some(new)), None) = (answers.split, &cx.local.split.marked) {
         let bytes = disk.total.saturating_sub(u64::from(new) * GB);
-        let removing = disk.removable && (answers.remove_snapshot || (answers.yes) || bytes < disk.least(false));
+        let removing = disk.removable && (answers.remove_snapshot || bytes < disk.least(false));
         if bytes < disk.least(removing) {
             return Step::fails(Error::new(Code::InvalidInput, format!("{os} can spare {} GB, not {new}", in_gb(disk.total - disk.least(removing)))).hint("Nothing was changed."));
         }
         let going = disk.erased(removing);
-        let named = answers.yes || answers.erase_linux || going.is_empty() || (going.len() == 1 && removing && answers.remove_snapshot);
-        if !named {
+        let flagged = flagged(answers, &disk);
+        if !going.iter().all(|thing| flagged.contains(thing)) {
             return asked(Step::new(StepId::Split, "split named").ask(Ask::Erase { things: going, notes: Vec::new(), above: None }));
         }
         let mut step = Step::waiting("split given", format!("Resizing {os}")).sends(marks(cx, &disk, layout, bytes, removing));
@@ -165,7 +191,24 @@ fn choose(cx: &Cx, layout: &Layout) -> Step {
         // Approved: the flow does what the marks say.
         return Step::waiting("split approved", format!("Resizing {os}"));
     }
-    asked(Step::new(StepId::Split, "split").ask(Ask::Storage { disk, from: cx.local.split.marked.clone(), approved: cx.local.split.named.clone(), yes: answers.yes || answers.erase_linux }))
+    let approved = cx.local.split.named.iter().cloned().chain(flagged(answers, &disk)).collect();
+    asked(Step::new(StepId::Split, "split").ask(Ask::Storage { disk, from: cx.local.split.marked.clone(), approved }))
+}
+
+/// What the flags approve of what a size can erase, each only what it
+/// names: the snapshot goes by --remove-snapshot alone, the partitions
+/// after it by --yes or --erase-linux. The rest takes the typed word.
+fn flagged(answers: &Answers, disk: &Storage) -> Vec<String> {
+    let partitions = disk.erased(false);
+    let snapshot: Vec<String> = disk.erased(true).into_iter().filter(|thing| !partitions.contains(thing)).collect();
+    let mut named = Vec::new();
+    if answers.remove_snapshot {
+        named.extend(snapshot);
+    }
+    if answers.yes || answers.erase_linux {
+        named.extend(partitions);
+    }
+    named
 }
 
 /// The events of an approved size: the mark, what goes with it, and on.
@@ -178,8 +221,9 @@ fn marks(cx: &Cx, disk: &Storage, layout: &Layout, bytes: u64, removing: bool) -
         events.push(Event::MarkSnapshot(removing));
     }
     events.extend([Event::Approve(true), Event::Continue]);
-    // Partitions after it: the flow asks once more for them.
-    if !layout.outside.is_empty() && !removing {
+    // Partitions after it: the flow asks once more for them, also where
+    // the snapshot goes first.
+    if !layout.outside.is_empty() {
         events.push(Event::Continue);
     }
     let _ = cx;

@@ -28,6 +28,9 @@ static PRESSES: AtomicUsize = AtomicUsize::new(0);
 /// The drivers this process started (a run has one).
 pub static STARTS: AtomicUsize = AtomicUsize::new(0);
 const STOPPED: &str = "Stopped by Ctrl-C.";
+/// How long a script's run looks at USB before it says nothing is there:
+/// a device that was just connected takes a moment to say who it is.
+const LOOKED: Duration = Duration::from_secs(4);
 /// How long nothing may show before a run says what it waits for.
 const LATE: Duration = Duration::from_millis(500);
 /// How long the flow gets to leave the device as it should before a run
@@ -111,16 +114,21 @@ pub struct Driven {
 /// As [`start`], saying what it waits for once that takes: the board data
 /// is read before the driver runs, and comes over the network where this
 /// computer doesn't have it yet.
-pub fn start_shown(ui: &Ui, options: driver::Options, demo: bool, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> orchard_cache::Result<Driven> {
+pub fn start_shown(ui: &Ui, options: driver::Options, demo: bool, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> Result<Driven, Ended> {
     let (done, started) = std::sync::mpsc::channel();
     std::thread::spawn(move || drop(done.send(start(options, demo, effects))));
     let since = Instant::now();
     loop {
         match started.recv_timeout(Duration::from_millis(50)) {
-            Ok(driven) => return driven,
+            Ok(driven) => return driven.map_err(|e| Ended::Failed(start_error(e, demo))),
+            // Ctrl-C ends it here as anywhere: nothing runs yet to be told.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if PRESSES.swap(0, Ordering::SeqCst) > 0 => {
+                ui.stopped(STOPPED);
+                return Err(Ended::Stopped);
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if since.elapsed() >= LATE => ui.now("Reading the board data"),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Error::new(Code::Io, "the installer stopped")),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Ended::Failed(Error::new(Code::Io, "the installer stopped"))),
         }
     }
 }
@@ -193,8 +201,8 @@ impl<'a> Open<'a> {
             }
             Ask::Place(place, false) => ("Storage".to_owned(), Kind::Place(PlaceAsk::new(place, coloured))),
             Ask::Place(place, true) => ("Storage".to_owned(), Kind::Place(PlaceAsk::new(place, coloured).erase_asked_after())),
-            Ask::Storage { disk, from, approved, yes } => {
-                let known = move |going: &[String]| *yes || going.iter().all(|thing| approved.contains(thing));
+            Ask::Storage { disk, from, approved } => {
+                let known = move |going: &[String]| going.iter().all(|thing| approved.contains(thing));
                 ("Storage".to_owned(), Kind::Storage(StorageAsk::new(disk, from.clone(), known, coloured)))
             }
             Ask::Steps { title, rows, at, done, note, enter, numbered } => (title.clone(), Kind::Steps { rows: rows.clone(), at: *at, done: *done, note: note.clone(), enter: *enter, numbered: *numbered }),
@@ -647,6 +655,11 @@ impl<'a> Loop<'a> {
 
     /// Whether the device was waited for longer than --wait gives it.
     fn waited(&self) -> Option<Error> {
+        // A script that gives no time to wait is told at once, as soon as
+        // USB was looked at for long enough to know.
+        if self.wait.is_none() && self.program.answers.script && self.since.0 == "connect" && self.since.1.elapsed() > LOOKED {
+            return Some(Error::new(Code::NoDevice, "no iPhone or iPad is connected").hint("connect it by USB and run this again"));
+        }
         let limit = self.wait.filter(|limit| self.waits.is_some_and(|since| since.elapsed() > *limit))?;
         Some(Error::new(Code::NoDevice, format!("the device wasn't there within {}", spoken(limit))).hint("Give --wait more seconds, or leave it out to wait without a limit."))
     }
@@ -667,6 +680,10 @@ impl<'a> Loop<'a> {
             self.leave_flow();
             return Some(Ended::Stopped);
         };
+        // Held until what runs has ended: nothing to warn of or to send.
+        if guard.send.is_empty() && guard.fails.is_none() {
+            return None;
+        }
         if !self.warned && presses < 2 {
             self.warned = true;
             self.ui.warn(&guard.warns);
@@ -678,19 +695,20 @@ impl<'a> Loop<'a> {
         for event in &guard.send {
             self.send(event.clone());
         }
-        // What was asked of the device is waited for, a moment.
-        let since = Instant::now();
-        let key = step.key.clone();
-        while !guard.send.is_empty() && since.elapsed() < Duration::from_secs(10) {
-            // Nothing of what comes meanwhile is said: the run ends here.
-            while self.take() {}
-            if self.step().key != key {
-                break;
+        // What was asked of the device ends the run as the flow says it
+        // went, however long that takes: the step shows it meanwhile.
+        let Some(fails) = guard.fails.clone() else {
+            // The line that was just put stands until the flow has it too.
+            let (key, since) = (step.key.clone(), Instant::now());
+            while since.elapsed() < Duration::from_secs(2) && flow_view::view(&self.flow, self.program, &self.local).key == key {
+                if !self.take() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+            return None;
+        };
         self.leave_flow();
-        Some(Ended::Failed(guard.fails.clone().unwrap_or_else(|| Error::new(Code::Refused, "stopped"))))
+        Some(Ended::Failed(fails))
     }
 
     fn end(&mut self, end: End) -> Ended {
@@ -716,6 +734,11 @@ impl<'a> Loop<'a> {
                 self.ui.end(&line);
                 Ended::Done
             }
+            // Outside the flow nothing is pretended: a demo never goes there.
+            End::Route(_) if self.program.demo => {
+                self.leave_flow();
+                Ended::Failed(left_demo())
+            }
             End::Route(helper) => Ended::Route(helper),
             End::Failed(error) => {
                 self.leave_flow();
@@ -736,11 +759,13 @@ impl<'a> Loop<'a> {
         while orchard_runtime::disk_file::serving() {
             match PRESSES.load(Ordering::SeqCst) {
                 0 => {}
-                1 if !warned => {
+                1 | 2 if !warned => {
                     warned = true;
                     self.ui.warn(&format!("Shut {name} down first. Ctrl-C twice more stops anyway, like pulling the power."));
                 }
-                _ => {}
+                1 | 2 => {}
+                // The third: stopped under the running system.
+                _ => return Ended::Failed(Error::new(Code::Refused, format!("{name} lost its disk while it ran"))),
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -772,11 +797,14 @@ impl<'a> Loop<'a> {
                 }
                 None => self.look(),
             };
+            // The step's own end first: the driver that ended behind its last
+            // flow has said there why.
+            if let Some(end) = step.end.clone() {
+                self.ending = None;
+                return self.end(end);
+            }
             if let Some(ended) = self.ending.take() {
                 return ended;
-            }
-            if let Some(end) = step.end.clone() {
-                return self.end(end);
             }
             // A run that only makes room is over once the flow says so: the
             // device restarts into its own system.
@@ -787,6 +815,11 @@ impl<'a> Loop<'a> {
             }
             // Nobody is there to ask: what the flags leave open ends the run.
             if self.program.answers.script && step.ask != Ask::Nothing {
+                // Several devices are no question for a script: it names one.
+                if let State::Several { devices } = &self.flow.state {
+                    let error = Error::new(Code::Ambiguous, format!("{} iPhones or iPads are connected", devices.len())).hint(orchard_device::select::NAME_ONE);
+                    return self.end(End::Failed(error));
+                }
                 let what = match &step.ask {
                     Ask::Storage { .. } => format!("give the GB to free after {} with --size: nothing was changed", flow_view::Cx { flow: &self.flow, program: self.program, local: &self.local }.os()),
                     Ask::Erase { things, .. } => format!("{} would be erased: nothing was changed", things.join(", ")),
@@ -818,7 +851,8 @@ impl<'a> Loop<'a> {
                 }
                 let answer = match self.ui.key(Duration::from_millis(50)) {
                     Key::Char(c) => Some(Answer::Char(c)),
-                    Key::Leave if step.waits => Some(Answer::Left),
+                    // Whatever is waited for can be left, but what a guard holds.
+                    Key::Leave if step.guard.is_none() => Some(Answer::Left),
                     _ => None,
                 };
                 if let Some(answer) = answer {
@@ -848,8 +882,24 @@ impl<'a> Loop<'a> {
                             return Pump::Moot;
                         }
                     }
-                    if PRESSES.load(Ordering::SeqCst) > 0 {
+                    // Where something runs behind the question, Ctrl-C
+                    // stops it, as in the approved build: the steps with
+                    // the buttons (the device is taken somewhere), the
+                    // account (the device starts meanwhile), and the
+                    // install's own questions of system and storage, behind
+                    // which its downloads run.
+                    use flow_view::StepId::{Account, EraseOwn, Place, SkipConfirm, System, Wish};
+                    let runs = matches!(step.ask, Ask::Steps { .. }) || matches!(step.id, System | Wish | EraseOwn | SkipConfirm | Place | Account);
+                    if PRESSES.load(Ordering::SeqCst) > 0 && runs {
                         (open.kept, stopped) = (true, true);
+                        return Pump::Moot;
+                    }
+                    // Ctrl-C at a question is leaving it, as Esc at its
+                    // first screen does: nothing runs that it would stop.
+                    if PRESSES.swap(0, Ordering::SeqCst) > 0 {
+                        let cx = flow_view::Cx { flow: &self.flow, program: self.program, local: &self.local };
+                        open.left = true;
+                        ending = super::step_device::leave(&cx).end;
                         return Pump::Moot;
                     }
                     let mut changed = false;
@@ -915,6 +965,12 @@ pub struct Given {
     pub tools: Option<(bool, orchard_runtime::release::Receipt)>,
 }
 
+/// A demo that would go on outside the flow, where nothing is pretended:
+/// the device, USB and the downloads there are real.
+pub fn left_demo() -> Error {
+    Error::new(Code::Unsupported, "the demo doesn't play this way: it would go on with a real device")
+}
+
 /// A run that ends before its first step.
 pub fn refused(args: &install::InstallArgs, e: Error) -> ExitCode {
     Ui::logged("orchard install", false, args.log.as_deref()).failed(&e);
@@ -956,6 +1012,8 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
     };
     // How this program asks: each of these is the terminal's, not a choice.
     let options = orchard_flow::Options {
+        // A file nothing waits for is fetched again without a word.
+        quiet_fetches: true,
         wait_for_start: true,
         from_proxy: true,
         restart_linux: true,
@@ -1028,7 +1086,7 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
     catch_interrupts();
     let driven = match start_shown(ui, driver, demo, effects) {
         Ok(driven) => driven,
-        Err(e) => return Ended::Failed(start_error(e, demo)),
+        Err(ended) => return ended,
     };
     let ended = Loop::new(ui, &program, &driven, args.wait, Some(clash)).run();
     // The driver ends before the terminal is given back: nothing of it
@@ -1077,6 +1135,12 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         };
         // The terminal's ways of asking, and for an install in the same run.
         let options = orchard_flow::Options {
+            // A file nothing waits for is fetched again without a word.
+            quiet_fetches: true,
+            // A device left in m1n1's proxy is restarted into its own
+            // system when the run ends there, and one found there is
+            // started from it.
+            leaves_proxy: true,
             wait_for_start: true,
             restart_linux: install::restarts_linux(args),
             asks_linux_password: true,
@@ -1101,7 +1165,7 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         catch_interrupts();
         let driven = match start_shown(&ui, driver, demo, None) {
             Ok(driven) => driven,
-            Err(e) => return Ended::Failed(start_error(e, demo)),
+            Err(ended) => return ended,
         };
         // --entry starts the one it names, also where it is the only one.
         if args.entry.is_some() {
@@ -1164,7 +1228,7 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
     catch_interrupts();
     let driven = match start_shown(ui, options, program.demo, None) {
         Ok(driven) => driven,
-        Err(e) => return (Ended::Failed(start_error(e, program.demo)), Flow::new()),
+        Err(ended) => return (ended, Flow::new()),
     };
     let mut run = Loop::new(ui, program, &driven, wait, None);
     let ended = run.run();
@@ -1177,7 +1241,7 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
 /// The launcher's flow up to DFU mode, where nothing is started, in a
 /// frame that is there already.
 pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, demo: bool) -> Ended {
-    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, ..Default::default() };
+    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, quiet_fetches: true, ..Default::default() };
     let driver = install::driver_options(orchard_flow::App::Launcher, global, None, None, None, false, None, None, None, None, options);
     let program = Program { app: orchard_flow::App::Launcher, answers: flow_view::Answers::default(), ends: flow_view::EndsAt::Dfu, demo, ready: 0 };
     play(ui, &program, driver, wait).0
@@ -1214,7 +1278,7 @@ mod tests {
 
     /// The demo's script reads this process's environment and keeps what it
     /// did: one run of it at a time.
-    static ONE: Mutex<()> = Mutex::new(());
+    pub(super) static ONE: Mutex<()> = Mutex::new(());
 
     /// The terminal's install as its flags leave it, on the scripted device.
     fn terminal() -> (Program, driver::Options) {
@@ -1227,7 +1291,7 @@ mod tests {
         let mut options = driver::Options::new(app);
         options.asks_system = true;
         options.cache = std::env::temp_dir().join(format!("orchard-flow-loop-{}", std::process::id()));
-        options.flow_options = orchard_flow::Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, ..Default::default() };
+        options.flow_options = orchard_flow::Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
         (program, options)
     }
 
@@ -1481,7 +1545,7 @@ mod launch_tests {
     /// install a system, on the one driver it started with.
     #[test]
     fn a_launch_with_nothing_installed_installs_in_the_same_run() {
-        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Nothing is installed on your iPad", "\r"), ("◆  System", "")];
+        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Nothing is installed on your iPad", "\r"), ("● Omarchy A", "")];
         let played = plays_as(program_of(App::Launcher), &[("ORCHARD_DEMO_ENTRIES", "0")], &steps);
         assert_eq!(played.starts, 1);
         let shown = played.shown.join("\n");
@@ -1507,7 +1571,7 @@ mod room_tests {
     fn dfu_enter_ends_in_dfu_mode_and_starts_nothing() {
         let (mut program, mut options) = program_of(App::Launcher);
         program.ends = flow_view::EndsAt::Dfu;
-        options.flow_options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, ..Default::default() };
+        options.flow_options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
         let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("end:iPad is in DFU mode", "")];
         let played = plays_as((program, options), &[], &steps);
         assert!(played.done && played.starts == 1, "{:#?}", played.shown);
@@ -1524,14 +1588,20 @@ mod room_tests {
         let (mut program, mut options) = program_of(App::Installer);
         program.ends = flow_view::EndsAt::Room;
         options.asks_system = false;
-        options.flow_options = orchard_flow::Options { only_room: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, leaves_recovery: true, ..Default::default() };
-        let steps = [("◆  Access method", "\r"), ("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Enter apply", "64"), ("64 GB  −64 GB", "\r"), ("Resize iPadOS to 64 GB?", "\r"), ("end:restarting into iPadOS", "")];
+        options.flow_options = orchard_flow::Options { only_room: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
+        // (No way with an app is offered in a demo: those go on outside
+        // the flow, for real.)
+        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Enter apply", "64"), ("64 GB  −64 GB", "\r"), ("Resize iPadOS to 64 GB?", "\r"), ("end:restarting into iPadOS", "")];
         let played = plays_as((program, options), &[], &steps);
         assert!(played.done && played.starts == 1, "{:#?}", played.shown);
         let effects = &played.effects;
         assert!(effects.contains(&Effect::Resize { ipados_bytes: 64 * GB }) && effects.contains(&Effect::RestartIpad), "{effects:#?}");
         assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch(Asset::RootImage | Asset::PlatformLayer) | Effect::BootInstallEnv(_) | Effect::StartSplit { .. })), "{effects:#?}");
         let shown = played.shown.join("\n");
-        assert!(shown.contains("◇  Access method\n│  Ramdisk") && shown.contains("◇  Storage\n│  iPadOS 128 GB → 64 GB\n") && shown.contains("└  Your iPad is restarting into iPadOS"), "{shown}");
+        assert!(!shown.contains("Access method") && shown.contains("◇  Storage\n│  iPadOS 128 GB → 64 GB\n") && shown.contains("└  Your iPad is restarting into iPadOS"), "{shown}");
     }
 }
+
+#[cfg(test)]
+#[path = "flow_loop_fed.rs"]
+mod fed;
