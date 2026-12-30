@@ -5818,6 +5818,10 @@ fn round(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>, go: bool) -
         // screen: its steps, as from iOS.
         Some(UsbMode::Installed) if go && ctx.options.skip_recovery => (Vec::new(), true),
         Some(UsbMode::Installed) if go => (vec![Effect::RestartLinuxIntoRecovery(id)], false),
+        // Where only the buttons lead out (the install system, a loader):
+        // for a program that counts their steps down (the command line),
+        // the round is the buttons' run, not a wait for a restart.
+        Some(mode) if ctx.options.wait_for_start && rules::user_restarts(mode) && !(mode == UsbMode::Installed && !go) => (Vec::new(), true),
         _ => (Vec::new(), false),
     };
     let state = match dfu_round(device, why, at) {

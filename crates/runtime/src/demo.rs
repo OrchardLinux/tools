@@ -768,7 +768,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         }
         // A round that begins in the install system: the user restarts the
         // device, and iPadOS comes up.
-        let waits = matches!(next.state, orchard_flow::State::DfuAgain { seen: Some(mode), recovery: None, .. } if orchard_flow::rules::user_restarts(mode));
+        // (Not where the round is the buttons' run from there: its
+        // countdown ends in DFU mode.)
+        let waits = matches!(next.state, orchard_flow::State::DfuAgain { seen: Some(mode), recovery: None, by_hand: false, .. } if orchard_flow::rules::user_restarts(mode));
         if waits && !due.iter().any(|(_, e)| matches!(e, Event::Attached { .. })) {
             due.push((at(4.), Event::Detached { id: ipad().id }));
             due.push((at(8.), attached(UsbMode::Normal)));

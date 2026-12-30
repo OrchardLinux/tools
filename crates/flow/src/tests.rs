@@ -6933,3 +6933,39 @@ fn nothing_is_written_or_erased_that_was_not_shown_and_approved() {
     // The sequences do get there, by every way.
     assert!(written > 300 && erased_whole > 20 && refused > 20 && waited > 20 && late > 300, "{written} written, {erased_whole} whole disks, {refused} refused, {waited} after waiting for files, {late} late readings");
 }
+
+// ---- A round that begins where only the buttons lead out ----
+
+#[test]
+fn a_round_from_the_install_system_is_the_buttons_run_on_the_command_line() {
+    let app = App::Installer;
+    let not_prepared = |options: Options| Flow { state: State::NotPrepared { device: ipad6(), env: Some(installed_layout()) }, at: Some((ipad6().id, UsbMode::Install)), options, ..Flow::new() };
+    // The storage has no room: Resize leaves the install system for the
+    // split. Nothing restarts it from there but its buttons: their steps,
+    // and Start counts them down.
+    let (flow, e) = step(app, not_prepared(terminal()), Event::Continue);
+    assert!(e.iter().all(|e| matches!(e, Effect::Fetch(_))), "nothing is sent to the device: {e:?}");
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Split, seen: Some(UsbMode::Install), by_hand: true, awaits_start: false, recovery: None, .. }), "{:?}", flow.state);
+    assert!(flow.hand_waits() && !flow.offers_skip_recovery(app));
+    let (flow, _) = step(app, flow, Event::Continue);
+    assert!(flow.hand.is_some_and(|hand| hand.running()));
+    // DFU mode ends it as it ends any round.
+    let (flow, _) = steps_in(app, flow, vec![Event::Detached { id: ipad6().id }, dfu(ipad6())]);
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }), "{:?}", flow.state);
+    // A loader likewise; a failed install tried again from the install system too.
+    for mode in [UsbMode::Pongo, UsbMode::M1n1, UsbMode::Install] {
+        let failed = Flow { state: State::InstallFailed { device: ipad6() }, at: Some((ipad6().id, mode)), options: terminal(), ..Flow::new() };
+        let (flow, _) = step(app, failed, Event::Retry);
+        assert!(matches!(flow.state, State::DfuAgain { by_hand: true, .. }) && flow.hand_waits(), "{mode:?}: {:?}", flow.state);
+    }
+    // From iOS and from a running Linux the round is as it was: Start
+    // sends it into recovery mode.
+    for mode in [UsbMode::Normal, UsbMode::Installed] {
+        let failed = Flow { state: State::InstallFailed { device: ipad6() }, at: Some((ipad6().id, mode)), options: Options { restart_linux: true, ..terminal() }, ..Flow::new() };
+        let (flow, _) = step(app, failed, Event::Retry);
+        assert!(matches!(flow.state, State::DfuAgain { by_hand: false, awaits_start: true, .. }), "{mode:?}: {:?}", flow.state);
+    }
+    // The window's round there says to restart it, as before.
+    let (flow, _) = step(app, not_prepared(Options::default()), Event::Continue);
+    assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Install), by_hand: false, awaits_start: false, .. }) && !flow.hand_waits());
+}
