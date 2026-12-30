@@ -2300,10 +2300,19 @@ impl Flow {
 
     /// The start the board's boot files are fetched for ([`Asset::Chain`]):
     /// the one a start of the install system (or of an installed one) takes
-    /// with the Options as they are. Out of pwned DFU mode only iBSS starts.
+    /// with the Options as they are. Out of pwned DFU mode only iBSS starts:
+    /// on a board that only starts from there, and on any board that is
+    /// seen there now.
     pub fn chain(&self) -> Option<Start> {
         let device = self.state.device()?;
-        rules::start(&self.options, device, device.routes.needs_pwned())
+        rules::start(&self.options, device, device.routes.needs_pwned() || self.ctx().at == Some(UsbMode::PwnedDfu))
+    }
+
+    /// What the route in effect is fetched by: the tools it runs, the
+    /// start its boot files are for, and whether the ramdisk is the helper.
+    fn route_key(&self, program: App) -> (Vec<assets::Tool>, Option<Start>, bool) {
+        let program = self.app_for(program);
+        (self.tools(program), self.chain(), program == App::Installer && self.helper() == Some(Helper::Ramdisk))
     }
 
     /// The tools the helper and the start in effect run on this computer
@@ -2797,11 +2806,15 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let screen = flow.screen(app);
     let on_form = matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. });
     let options_done = matches!(event, Event::OptionsDone);
+    // A sighting can change the route in effect (the device turns up in
+    // pwned DFU mode, or says which iOS it runs): what it was before.
+    let sighted = matches!(event, Event::Attached { .. }).then(|| flow.route_key(app));
     let (flow, mut effects) = step_screens(app, flow, event);
     // Skip recovery is the Options' of one screen: it goes with it.
     let mut flow = flow;
     settle_storage(app, &mut flow, &mut effects);
-    route_files(app, &mut flow, &mut effects, options_done);
+    let route_changed = options_done || sighted.is_some_and(|before| before != flow.route_key(app));
+    route_files(app, &mut flow, &mut effects, route_changed);
     if flow.options.skip_recovery && flow.screen(app) != screen {
         flow.options.skip_recovery = false;
     }
@@ -4017,7 +4030,7 @@ fn first_route_files(app: App, flow: &mut Flow, out: &mut Vec<Effect>) {
 /// After every step, once the board's files were started: what the route
 /// in effect needs as the route changes.
 ///
-/// The Options closed with Done (`options_done`; the terminal's route
+/// The Options closed with Done (`route_changed`; the terminal's route
 /// question sends it with its answer): what was fetched or under way for
 /// the choice before is no longer this choice's. The tools start over (as
 /// they always did there), the start's boot files where the start is
@@ -4028,31 +4041,46 @@ fn first_route_files(app: App, flow: &mut Flow, out: &mut Vec<Effect>) {
 /// the choice coming back. A choice in the Options alone fetches nothing:
 /// the dialog changes them one at a time.
 ///
+/// A sighting that changes the route (`route_changed` too): the device
+/// turns up in pwned DFU mode, from where only iBSS starts it, or says
+/// which iOS it runs and another helper fits. What the start will need
+/// then is fetched at once, in place of what was for the route before.
+///
 /// A round into DFU mode for the split begins: the overlay, which the
 /// start of iPadOS waits for.
-fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, options_done: bool) {
+fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, route_changed: bool) {
     if flow.assets.tools_for.is_none() || flow.state.device().is_none() || matches!(flow.state, State::Unsupported { .. }) {
         return;
     }
     let program = flow.app_for(app);
-    let mut fetch = |flow: &mut Flow, asset: Asset| effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
     let helper = if program == App::Installer { flow.helper() } else { None };
-    if options_done {
-        // (Fetched again by Done itself, whatever they are.)
-        flow.assets.tools_for = Some(flow.tools(program));
+    if route_changed {
+        // Started over, unless this step fetches it already (Done fetches
+        // the tools itself; another board brings its boot files).
+        let mut again = |flow: &mut Flow, asset: Asset| {
+            if !effects.contains(&Effect::Fetch(asset)) {
+                flow.assets.set(asset, AssetState::NotStarted);
+                effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
+            }
+        };
+        let tools = flow.tools(program);
+        if flow.assets.tools_for.as_ref() != Some(&tools) {
+            flow.assets.tools_for = Some(tools);
+            again(flow, Asset::Palera1n);
+        }
         if program == App::Launcher || !flow.options.only_room {
             let chain = flow.chain();
             if flow.assets.chain_for != Some(chain) {
                 flow.assets.chain_for = Some(chain);
-                flow.assets.set(Asset::Chain, AssetState::NotStarted);
-                fetch(flow, Asset::Chain);
+                again(flow, Asset::Chain);
             }
         }
         match helper {
-            Some(Helper::Ramdisk) => fetch(flow, Asset::Ramdisk),
+            Some(Helper::Ramdisk) => effects.extend(flow.assets.start(&[Asset::Ramdisk]).into_iter().map(Effect::Fetch)),
             _ => flow.assets.set(Asset::Ramdisk, AssetState::NotStarted),
         }
     }
+    let mut fetch = |flow: &mut Flow, asset: Asset| effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
     // (An app is on the device while iOS runs: no round, no overlay.)
     let splits = matches!(&flow.state, State::DfuAgain { why, .. } if !why.installs());
     if splits && matches!(helper, Some(Helper::Palera1n | Helper::Checkra1n)) {

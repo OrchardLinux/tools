@@ -6260,3 +6260,61 @@ fn the_launcher_fetches_what_its_start_sends_once_the_board_is_known() {
     assert_eq!(fetches(&e).iter().filter(|a| **a == Asset::Chain).count(), 1);
     assert_eq!(flow.assets.chain_for, Some(Some(Start::Ibss)));
 }
+
+// ---- A sighting that changes the route ----
+
+#[test]
+fn a_sighting_that_changes_the_route_fetches_what_the_start_then_needs() {
+    use assets::Tool;
+    let ipad = || on(ipad6(), "16.5");
+    let palera1n = Tool::Palera1n { two: false };
+    for app in [App::Installer, App::Launcher] {
+        // palera1n is chosen as the start; the device turns up in pwned DFU
+        // mode, from where only iBSS starts it: gaster and iBSS's boot
+        // files, at that sighting.
+        let options = Options { start: Some(Start::Palera1n), helper: Some(Helper::Dopamine), ..Options::default() };
+        let (flow, _) = steps_in(app, Flow { options, ..Flow::new() }, vec![Event::Started, seen(ipad(), UsbMode::Dfu)]);
+        assert_eq!((flow.chain(), flow.tools(app)), (Some(Start::Palera1n), vec![palera1n]), "{app:?}");
+        let (pwned, e) = step(app, flow, seen(ipad(), UsbMode::PwnedDfu));
+        assert_eq!(fetches(&e), [Asset::Palera1n, Asset::Chain], "{app:?}");
+        assert_eq!((pwned.chain(), pwned.tools(app)), (Some(Start::Ibss), vec![Tool::Gaster]));
+        assert_eq!((pwned.assets.chain_for, pwned.assets.tools_for.clone()), (Some(Some(Start::Ibss)), Some(vec![Tool::Gaster])));
+        // Seen there again: nothing twice.
+        let (pwned, e) = step(app, pwned, seen(ipad(), UsbMode::PwnedDfu));
+        assert!(fetches(&e).is_empty());
+        // Back in plain DFU mode, palera1n starts it again.
+        let (flow, e) = step(app, pwned, seen(ipad(), UsbMode::Dfu));
+        assert_eq!(fetches(&e), [Asset::Palera1n, Asset::Chain]);
+        assert_eq!(flow.assets.chain_for, Some(Some(Start::Palera1n)));
+    }
+    let app = App::Installer;
+    // It says which iOS it runs, and another helper fits that: its tool.
+    let (flow, _) = steps(app, vec![Event::Started, dfu(ipad6())]);
+    assert_eq!(flow.tools(app), [palera1n, Tool::Gaster]);
+    let (flow, e) = step(app, flow, seen(on(ipad6(), "13.5"), UsbMode::Normal));
+    assert_eq!(fetches(&e), [Asset::Palera1n]);
+    assert_eq!((flow.helper(), flow.tools(app)), (Some(Helper::Amethyst), vec![Tool::Amethyst, Tool::Gaster]));
+    // A helper app's host is for a running iOS alone: on its way through
+    // recovery mode the device has no use for it, and it is fetched again
+    // once iOS runs.
+    let (flow, e) = step(app, flow, seen(ipad6(), UsbMode::Recovery));
+    assert_eq!((fetches(&e), flow.tools(app)), (vec![Asset::Palera1n], vec![Tool::Gaster]));
+    let (flow, e) = step(app, flow, seen(ipad6(), UsbMode::Normal));
+    assert_eq!((fetches(&e), flow.tools(app)), (vec![Asset::Palera1n], vec![Tool::Amethyst, Tool::Gaster]));
+    // The ramdisk recommended: its files go with the helper the version brings.
+    let (flow, e) = steps_in(app, Flow { options: recommending(), ..Flow::new() }, vec![Event::Started, seen(with_ramdisk_route(), UsbMode::Normal)]);
+    assert!(fetches(&e).contains(&Asset::Ramdisk));
+    let (flow, _) = steps_in(app, flow, vec![Event::SetOptions(Options { helper: Some(Helper::Palera1n), ..Options::default() }), Event::OptionsDone]);
+    assert_eq!(flow.assets.ramdisk, AssetState::NotStarted);
+    // A choice in the Options that wasn't closed with Done is not fetched
+    // by a sighting that changes nothing.
+    let (flow, _) = step(app, flow, Event::SetOptions(Options { helper: Some(Helper::Dopamine), ..Options::default() }));
+    let (flow, e) = step(app, flow, seen(with_ramdisk_route(), UsbMode::Normal));
+    assert!(fetches(&e).is_empty(), "{e:?}");
+    // Another device in place of the first: what starts that one.
+    let (flow, _) = steps_in(app, flow, vec![Event::Detached { id: ipad6().id }]);
+    let (flow, e) = step(app, flow, seen(xr(), UsbMode::Normal));
+    assert_eq!(flow.tools(app), [Tool::Dopamine, Tool::Gaster]);
+    assert_eq!(fetches(&e).iter().filter(|a| **a == Asset::Palera1n).count(), 1, "{e:?}");
+    assert_eq!(fetches(&e).iter().filter(|a| **a == Asset::Chain).count(), 1, "{e:?}");
+}
