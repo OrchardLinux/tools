@@ -137,7 +137,7 @@ fn allowed(ui: &Ui, global: &Global) {
     let (selector, since) = (global.selector(None), Instant::now());
     while since.elapsed() < HELD && orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d)) {
         ui.allow_now();
-        ui.now("Waiting for you to click Allow");
+        ui.now(super::prompts::ALLOWING);
         std::thread::sleep(Duration::from_millis(500));
     }
     if let Some(device) = orchard_usb::list().unwrap_or_default().into_iter().find(|d| selector.matches(d)) {

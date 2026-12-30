@@ -43,6 +43,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard resize` and `install` say before the DFU steps when another iPhone or
   iPad has to be unplugged, where the way in takes the first device it finds,
   and go on once it is. They stopped after the DFU steps.
+- On a Mac, a start waits until you clicked Allow for the device in its new
+  mode; it ended with "no pongo device" when that took a moment. After 15
+  seconds it says to plug the cable in again. `orchard resize` now also says
+  so when the device doesn't come back by itself.
 - After a failed try into DFU mode nothing restarts into recovery mode before
   you press Enter.
 - A boot partition that lost its name shows by its partition's name, not as "NO NAME".

@@ -761,6 +761,9 @@ impl Ui {
             let (over, ended, told) = (over.clone(), self.ended.clone(), self.told.clone());
             std::thread::spawn(move || {
                 let mut next = Instant::now();
+                // Since when macOS holds the device back, what the live line
+                // said before, and whether the replug was offered.
+                let mut held: Option<(Instant, Option<String>, bool)> = None;
                 loop {
                     let there: Vec<_> = orchard_usb::list().unwrap_or_default().into_iter().filter(|d| selector.matches(d)).collect();
                     let asks = cfg!(target_os = "macos") && there.iter().any(|d| d.approval_pending);
@@ -775,6 +778,35 @@ impl Ui {
                     }
                     if asks && !told.allow.swap(true, Ordering::SeqCst) {
                         screen.warn(orchard_flow::for_device(ALLOW));
+                    }
+                    match &mut held {
+                        // Only over a line of ours: a question or a list stays.
+                        None if asks => {
+                            let before = match &screen.live {
+                                Some(Live::Turning(text, part)) if part.is_empty() && text != ALLOWING => Some(text.clone()),
+                                _ => None,
+                            };
+                            if before.is_some() {
+                                shown(ALLOWING);
+                                screen.live = Some(Live::Turning(ALLOWING.into(), String::new()));
+                            }
+                            held = Some((Instant::now(), before, false));
+                        }
+                        // macOS asks again when it is plugged in again.
+                        Some((since, _, offered)) if asks && !*offered && since.elapsed() >= ALLOW_AGAIN => {
+                            *offered = true;
+                            screen.warn(orchard_flow::for_device(REPLUG));
+                        }
+                        // Gone from USB is the replug itself: still waiting.
+                        Some((_, before, _)) if !asks && !there.is_empty() => {
+                            if let (Some(before), Some(Live::Turning(now, _))) = (before.take(), &screen.live) {
+                                if now == ALLOWING {
+                                    screen.live = Some(Live::Turning(before, String::new()));
+                                }
+                            }
+                            held = None;
+                        }
+                        _ => {}
                     }
                     if let Some(text) = used.and_then(|name| told.used(name.as_deref(), !there.is_empty())) {
                         screen.warn(&text);
@@ -1121,6 +1153,12 @@ impl Ui {
     }
 }
 
+/// The live line while macOS holds the device back.
+pub const ALLOWING: &str = "Waiting for you to click Allow";
+/// How long Allow may take before the replug that brings the question back.
+const ALLOW_AGAIN: Duration = Duration::from_secs(15);
+/// What brings back a device that got lost on the way.
+pub const REPLUG: &str = "Unplug the cable at your iPad and plug it back in.";
 const ALLOW: &str = "If your Mac asks to connect your iPad, click **Allow** each time.";
 
 /// The watch over the device ([`Ui::watch`]); ends when dropped.

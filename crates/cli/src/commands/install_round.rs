@@ -173,7 +173,7 @@ impl Round {
                     }
                     Some(Stuck::Allow) => {
                         ui.allow_now();
-                        ui.now("Waiting for you to click Allow");
+                        ui.now(super::prompts::ALLOWING);
                     }
                     None => ui.now(for_device("Starting your iPad")),
                 }
@@ -393,7 +393,7 @@ impl Round {
         if flow.boot_stalled != self.told.stalled {
             self.told.stalled = flow.boot_stalled;
             if self.told.stalled {
-                ui.warn(for_device("Unplug the cable at your iPad and plug it back in."));
+                ui.warn(for_device(super::prompts::REPLUG));
             }
         }
         if flow.unresponsive && flow.usbmuxd.is_none() && !std::mem::replace(&mut self.told.unresponsive, true) {

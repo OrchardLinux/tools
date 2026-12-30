@@ -610,6 +610,39 @@ pub(super) fn system_of(found: &Found) -> String {
     found.ios.as_ref().map(|_| found.runs()).and_then(|runs| runs.split(' ').next().map(str::to_owned)).unwrap_or_else(|| orchard_flow::device_os().to_owned())
 }
 
+/// Runs a start, and says when the device got lost on the way: a replug
+/// brings it back.
+fn replugged<T>(ui: &Ui, heard: std::sync::mpsc::Receiver<orchard_flow::Event>, start: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let over = &over;
+        scope.spawn(move || {
+            while !over.load(Ordering::SeqCst) {
+                match heard.recv_timeout(Duration::from_millis(200)) {
+                    Ok(orchard_flow::Event::BootStalled) => {
+                        ui.warn(orchard_flow::for_device(super::prompts::REPLUG));
+                        ui.now(orchard_flow::for_device("Waiting for your iPad"));
+                    }
+                    Ok(orchard_flow::Event::BootResumed) => ui.now("Starting the ramdisk"),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        // Also when it panics: the scope waits for the thread.
+        struct Over<'a>(&'a AtomicBool);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _over = Over(over);
+        start()
+    })
+}
+
 /// Takes the device into the ramdisk, or goes on in the one an earlier run
 /// started.
 fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, found: &Found) -> Result<(There, orchard_flow::Device)> {
@@ -623,7 +656,7 @@ fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, fo
     let say = |text: &str| ui.say(text);
     let files = wanted.files;
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
-    let (quiet, _log) = std::sync::mpsc::channel();
+    let (events, heard) = std::sync::mpsc::channel();
     let mut options = Options::new(orchard_flow::App::Installer);
     options.data = Some(global.data_dir()?);
     if let Some(cache) = &global.cache {
@@ -632,7 +665,7 @@ fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, fo
     if wanted.pongo.is_some() {
         options.pongo = wanted.pongo.clone();
     }
-    let executor = options.executor(quiet)?;
+    let executor = options.executor(events)?;
     if let Some(device) = &found.device {
         orchard_flow::set_device_model(device.model);
     }
@@ -669,7 +702,7 @@ fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, fo
                     access::confirm_a11();
                     a11_asked = true;
                 }
-                if access::through_pongo(&soc(device)) {
+                if found.usb.mode != Mode::Pongo && access::through_pongo(&soc(device)) {
                     super::device_step::only_one(ui, global, catalog, &found.usb, &device.name)?;
                 }
                 // Downloaded before DFU mode, which some devices leave again
@@ -701,11 +734,11 @@ fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, fo
                 fetch(global, catalog, &device, ui)?;
             }
             // Connected since, or the device is known only now.
-            if access::through_pongo(&soc(&device)) {
+            if dfu.mode != Mode::Pongo && access::through_pongo(&soc(&device)) {
                 super::device_step::only_one(ui, global, catalog, &dfu, &device.name)?;
             }
             ui.now("Starting the ramdisk");
-            let ramdisk = access::start(&executor, &device, files, Duration::from_secs(wanted.timeout), &say)?;
+            let ramdisk = replugged(ui, heard, || access::start(&executor, &device, files, Duration::from_secs(wanted.timeout), &say))?;
             if let Some(hint) = &ramdisk.hint {
                 // In a script `say` has printed it already.
                 if ui.asks() {
