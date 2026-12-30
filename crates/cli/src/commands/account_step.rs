@@ -2,7 +2,7 @@
 //! lock screen PIN and SSH, answered while the device starts. All of them are
 //! one block until the last answer, so Esc goes back to the one before. Plain
 //! functions of the keys and a width; [`super::install_steps`] draws them.
-use super::prompts::{answer_rows, choice_row, footed, ink, strong, Key};
+use super::prompts::{answer_rows, choice_row, footed, ink, left_rows, strong, Key, Widget};
 use super::term::{self, BLUE, SUB, TITLE};
 use orchard_flow::Account;
 
@@ -41,6 +41,8 @@ pub struct Form {
     ssh: bool,
     /// What was wrong with the last answer.
     note: Option<&'static str>,
+    /// What the device needs from the person meanwhile ([`Form::needs`]).
+    needs: Option<String>,
 }
 
 /// The columns of the names.
@@ -58,7 +60,17 @@ impl Form {
         if known.ssh.is_none() {
             questions.push(Question::Ssh);
         }
-        Form { questions, at: 0, repeating: false, password: Default::default(), pin: Default::default(), ssh: known.ssh.unwrap_or(true), known, note: None }
+        Form { questions, at: 0, repeating: false, password: Default::default(), pin: Default::default(), ssh: known.ssh.unwrap_or(true), known, note: None, needs: None }
+    }
+
+    /// Says what the device needs from the person while the form is asked
+    /// ([`super::prompts::Ui::ask`]); true when that changed what it shows.
+    // The install's one loop says it from its pump.
+    #[allow(dead_code)]
+    pub fn needs(&mut self, needs: Option<String>) -> bool {
+        let changed = self.needs != needs;
+        self.needs = needs;
+        changed
     }
 
     /// Nothing is left to ask.
@@ -96,6 +108,8 @@ impl Form {
         }
         let ssh = self.here() == Some(Question::Ssh);
         let row = usize::from(self.repeating);
+        // Tab goes on as the arrow down does.
+        let key = if key == Key::Tab { Key::Down } else { key };
         match key {
             // Back to the question before, which is answered anew.
             Key::Leave => {
@@ -222,6 +236,35 @@ impl Form {
             orchard_cache::runlog::secret(secret);
         }
         Account { username: self.known.user.clone(), password_again: password.clone(), password, pin_again: pin.clone(), pin, ssh: self.ssh, pin_asked: self.known.wants_pin }
+    }
+}
+
+/// The whole form as one question. Left from its first question, it leaves
+/// nothing behind: whether the person really leaves is the caller's to ask.
+impl Widget for Form {
+    type Answer = Ends;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        self.rows(room, self.needs.as_deref())
+    }
+
+    fn press(&mut self, key: Key) -> Option<Ends> {
+        self.press(key)
+    }
+
+    fn gone(&mut self) -> Ends {
+        Ends::Left
+    }
+
+    fn closed(&self, answer: Option<&Ends>, _: usize) -> Vec<String> {
+        match answer {
+            Some(Ends::Done) => {
+                orchard_cache::runlog::line("shown", &format!("Account: {}", self.answer()));
+                self.over(true)
+            }
+            Some(Ends::Left) => vec![],
+            None => left_rows("Account"),
+        }
     }
 }
 

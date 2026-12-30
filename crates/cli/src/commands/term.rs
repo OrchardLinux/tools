@@ -8,7 +8,7 @@ use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A question is waiting for its line (Ctrl-C then quits at once).
@@ -314,6 +314,74 @@ pub struct Term {
     prompt: Option<Prompt>,
     /// The question asked is answered with a secret shown as typed.
     private: bool,
+    input: Input,
+}
+
+/// Where the keys come from: the terminal, or bytes that are given (tests).
+/// A copy reads the same keys, so they are waited for without the terminal
+/// being held.
+#[derive(Clone, Default)]
+pub struct Input(Option<Arc<Mutex<Given>>>);
+
+#[derive(Default)]
+struct Given {
+    bytes: std::collections::VecDeque<u8>,
+    gone: bool,
+}
+
+impl Input {
+    /// Keys that are given with [`Input::give`].
+    #[cfg(test)]
+    pub fn given() -> Input {
+        Input(Some(Default::default()))
+    }
+
+    #[cfg(test)]
+    pub fn give(&self, bytes: &[u8]) {
+        self.0.as_ref().expect("given").lock().unwrap().bytes.extend(bytes);
+    }
+
+    /// The terminal goes away once what was given is read.
+    #[cfg(test)]
+    pub fn end(&self) {
+        self.0.as_ref().expect("given").lock().unwrap().gone = true;
+    }
+
+    /// Whether nothing that was given is left to read.
+    #[cfg(test)]
+    pub fn read(&self) -> bool {
+        self.0.as_ref().expect("given").lock().unwrap().bytes.is_empty()
+    }
+
+    /// Forgets what was typed and not read yet ([`forget_typed`]).
+    pub fn forget(&self) {
+        match &self.0 {
+            Some(given) => given.lock().unwrap_or_else(|e| e.into_inner()).bytes.clear(),
+            None => forget_typed(),
+        }
+    }
+
+    /// A byte typed within WAIT, in key mode ([`Term::keys`]).
+    pub fn typed(&self, wait: Duration) -> Typed {
+        if let Some(given) = &self.0 {
+            let mut given = given.lock().unwrap_or_else(|e| e.into_inner());
+            return match given.bytes.pop_front() {
+                Some(byte) => Typed::Byte(byte),
+                None if given.gone => Typed::Gone,
+                None => {
+                    drop(given);
+                    std::thread::sleep(wait.min(Duration::from_millis(1)));
+                    Typed::Nothing
+                }
+            };
+        }
+        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll on stdin with one descriptor.
+        match unsafe { libc::poll(&mut fd, 1, wait.as_millis().min(i32::MAX as u128) as i32) } {
+            1.. => terminal_byte().map_or(Typed::Gone, Typed::Byte),
+            _ => Typed::Nothing,
+        }
+    }
 }
 
 impl Term {
@@ -355,7 +423,7 @@ impl Term {
                 }
             }
         }
-        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None, private: false }
+        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
     }
 
     /// The terminal as it is, for a command that prints its own lines and
@@ -363,7 +431,7 @@ impl Term {
     pub fn beside() -> Term {
         let tty = interactive();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
-        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false }
+        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
     }
 
     /// A terminal that writes to OUT, plain, as a terminal (tests). Its
@@ -376,7 +444,7 @@ impl Term {
     /// As [`Term::to`], COLUMNS wide.
     #[cfg(test)]
     pub fn wide(out: Box<dyn Write + Send>, columns: Option<usize>) -> Term {
-        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false }
+        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
     }
 
     fn paint(&self, spans: &[Span]) -> String {
@@ -426,27 +494,51 @@ impl Term {
         self.redraw(drawn, rows);
     }
 
+    /// Where this terminal's keys come from.
+    pub fn input(&self) -> Input {
+        self.input.clone()
+    }
+
+    /// As [`Term::wide`], with the keys that are given to what is returned
+    /// with it.
+    #[cfg(test)]
+    pub fn given(out: Box<dyn Write + Send>, columns: Option<usize>) -> (Term, Input) {
+        let (mut term, input) = (Term::wide(out, columns), Input::given());
+        term.input = input.clone();
+        (term, input)
+    }
+
     /// Shows the terminal's own cursor in COLUMN (from 1), UP rows above the
-    /// line under what was drawn, until [`Term::typed`] gives a key; then the
-    /// next row is drawn from that line again.
-    pub fn typed_at(&mut self, up: usize, column: usize, wait: Duration) -> Typed {
+    /// line under what was drawn, where it stays until [`Term::unpoint`].
+    pub fn point(&mut self, up: usize, column: usize) {
         let _ = write!(self.out, "\x1b[{up}A\x1b[{column}G");
         self.cursor(true);
         let _ = self.out.flush();
-        let key = self.typed(wait);
+    }
+
+    /// Hides the cursor again, back on the line under what was drawn.
+    pub fn unpoint(&mut self, up: usize) {
         self.cursor(false);
         let _ = write!(self.out, "\x1b[{up}B\r");
         let _ = self.out.flush();
-        key
     }
 
-    /// A byte typed within WAIT, in key mode ([`Term::keys`]).
-    pub fn typed(&mut self, wait: Duration) -> Typed {
-        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        // SAFETY: poll on stdin with one descriptor.
-        match unsafe { libc::poll(&mut fd, 1, wait.as_millis().min(i32::MAX as u128) as i32) } {
-            1.. => terminal_byte().map_or(Typed::Gone, Typed::Byte),
-            _ => Typed::Nothing,
+    /// Whether Ctrl-C ends the run by its signal (as ever), or is a key of
+    /// the question that is open.
+    pub fn signals(&mut self, on: bool) {
+        if !self.tty || self.raw.is_none() {
+            return;
+        }
+        // SAFETY: termios on stdin; `keys(false)` puts back what was there.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) == 0 {
+                match on {
+                    true => t.c_lflag |= libc::ISIG,
+                    false => t.c_lflag &= !libc::ISIG,
+                }
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
         }
     }
 

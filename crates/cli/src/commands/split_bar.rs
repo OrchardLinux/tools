@@ -15,6 +15,8 @@
 //! The drawing is plain functions of the view and a width, so that the
 //! rules are tests; the terminal's side is [`super::term::Term::choose_split`].
 
+use super::prompts::Key;
+
 /// What the chooser shows and what it may give the system.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -305,43 +307,26 @@ pub enum Press {
 /// The key of bytes from the terminal: `first`, and for an escape sequence
 /// what `next` gives (None once nothing follows at once).
 pub fn press(first: u8, next: &mut dyn FnMut() -> Option<u8>) -> Press {
-    match first {
-        b'\r' | b'\n' => Press::Enter,
-        b'q' | b'Q' | 3 | 4 => Press::Leave,
-        0x7f | 8 => Press::Backspace,
-        b'h' => Press::Left,
-        b'l' => Press::Right,
-        b'j' => Press::FarLeft,
-        b'k' => Press::FarRight,
-        c @ b'0'..=b'9' => Press::Digit(c as char),
-        0x1b => {
-            let mut seq = Vec::new();
-            while seq.len() < 8 {
-                match next() {
-                    Some(b) => {
-                        seq.push(b);
-                        if seq.len() > 1 && (b.is_ascii_alphabetic() || b == b'~') {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            match seq.as_slice() {
-                [] => Press::Leave,
-                [b'[', b'D'] | [b'O', b'D'] => Press::Left,
-                [b'[', b'C'] | [b'O', b'C'] => Press::Right,
-                // Up is more for iPadOS, as right is; down more for the system.
-                [b'[', b'A'] | [b'O', b'A'] => Press::FarRight,
-                [b'[', b'B'] | [b'O', b'B'] => Press::FarLeft,
-                // Shift with left and right: ten at a time, the same way.
-                [b'[', b'1', b';', _, b'D'] => Press::FarLeft,
-                [b'[', b'1', b';', _, b'C'] => Press::FarRight,
-                [b'[', b'H'] | [b'O', b'H'] | [b'[', b'1', b'~'] => Press::Most,
-                [b'[', b'F'] | [b'O', b'F'] | [b'[', b'4', b'~'] => Press::Least,
-                _ => Press::Other,
-            }
-        }
+    of(super::prompts::key_of(first, next))
+}
+
+/// A key as the chooser takes it.
+pub fn of(key: Key) -> Press {
+    match key {
+        Key::Enter => Press::Enter,
+        Key::Leave | Key::Char('q' | 'Q') => Press::Leave,
+        Key::Back => Press::Backspace,
+        Key::Left | Key::Char('h') => Press::Left,
+        Key::Right | Key::Char('l') => Press::Right,
+        // Up is more for iPadOS, as right is; down more for the system.
+        Key::Up | Key::Char('k') => Press::FarRight,
+        Key::Down | Key::Char('j') => Press::FarLeft,
+        // Shift with left and right: ten at a time, the same way.
+        Key::ShiftLeft => Press::FarLeft,
+        Key::ShiftRight => Press::FarRight,
+        Key::Home => Press::Most,
+        Key::End => Press::Least,
+        Key::Char(c @ '0'..='9') => Press::Digit(c),
         _ => Press::Other,
     }
 }
