@@ -1044,3 +1044,45 @@ fn a_helpers_round_left_in_pwned_dfu_mode_is_the_buttons_run() {
     let (window, _) = run(app, window, vec![seen(ipad6(), UsbMode::PwnedDfu), Event::ChainFailed("no".into())]);
     assert!(matches!(window.state, State::DfuAgain { why: Again::RetryPrepare, seen: Some(UsbMode::PwnedDfu), by_hand: false, .. }), "{:?}", window.state);
 }
+
+/// 9. A partition after iPadOS is shown by its system's name where the
+/// list or the release says it, the boot partition is marked as a
+/// helper, and any other label stays as it is.
+#[test]
+fn a_partition_is_named_as_its_system_where_that_is_known() {
+    let part = |name: &str, filesystem: &str| Partition { name: name.into(), filesystem: filesystem.into(), gb: 31 };
+    let shown = |flow: &Flow, name: &str| flow.shown(&part(name, "ext4"));
+    let named = |name: &str| PartitionShown { name: name.into(), system: true, helper: false };
+    let label = |name: &str| PartitionShown { name: name.into(), system: false, helper: false };
+    // Nothing known: every label as it is.
+    let nothing = Flow::new();
+    assert_eq!(shown(&nothing, "omarchy-a"), label("omarchy-a"));
+    // Orchard's list: by id, by an id it had before, in any case.
+    let mut listed = Flow::new();
+    listed.systems = systems(Orchard::Dev);
+    listed.systems[1].formerly = vec!["alpine-minimal".into()];
+    assert_eq!(shown(&listed, "omarchy-a"), named("Omarchy A"));
+    assert_eq!(shown(&listed, "OMARCHY-A"), named("Omarchy A"));
+    assert_eq!(shown(&listed, "minimal-linux"), named("Minimal Alpine"));
+    assert_eq!(shown(&listed, "alpine-minimal"), named("Minimal Alpine"));
+    // Never a guess: what looks like a name, or part of an id, stays.
+    for other in ["Debian", "omarchy", "omarchy-a-2", "Omarchy A", "", "disk0s3"] {
+        assert_eq!(shown(&listed, other), label(other), "{other:?}");
+    }
+    // No list read (the system was named): the chosen system's release says it.
+    let mut released = Flow::new();
+    released.system = Some(Chosen { id: "omarchy-a".into(), channel: Channel::Stable });
+    assert_eq!(shown(&released, "omarchy-a"), label("omarchy-a"), "no release read yet");
+    released.release = Some(ReleaseInfo { name: "Omarchy A".into(), ..Default::default() });
+    assert_eq!(shown(&released, "omarchy-a"), named("Omarchy A"));
+    assert_eq!(shown(&released, "minimal-linux"), label("minimal-linux"), "another system's label: not this release's name");
+    // The boot partition of an install: a helper, never a system.
+    for boot in ["BOOT", "boot"] {
+        assert_eq!(listed.shown(&part(boot, "FAT32")), PartitionShown { name: boot.into(), system: false, helper: true });
+    }
+    assert!(part("BOOT", "vfat").is_boot() && !part("bootstrap", "ext4").is_boot());
+    // A layout's partitions, as a screen lists them.
+    let layout = Layout { outside: vec![part("BOOT", "FAT32"), part("omarchy-a", "ext4"), part("Debian", "ext4")], ..layout() };
+    let names: Vec<(String, bool)> = layout.outside.iter().map(|p| listed.shown(p)).map(|p| (p.name, p.helper)).collect();
+    assert_eq!(names, [("BOOT".into(), true), ("Omarchy A".into(), false), ("Debian".into(), false)]);
+}

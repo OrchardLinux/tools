@@ -250,6 +250,31 @@ pub struct Partition {
     pub gb: u32,
 }
 
+/// A partition after iPadOS as a screen names it ([`Flow::shown`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionShown {
+    /// The system's name where its label is a system orchard's list or
+    /// the release names ("omarchy-a": Omarchy A); else the label as it is.
+    pub name: String,
+    /// The name is a system's, not a label.
+    pub system: bool,
+    /// A partition that belongs to a system beside its root, such as the
+    /// boot partition every install of ours makes (labelled BOOT): no
+    /// system of its own, and marked as such.
+    pub helper: bool,
+}
+
+impl Partition {
+    /// The label of the boot partition an install of ours makes beside
+    /// the system's root (the install plan's name for it).
+    pub const BOOT: &'static str = "BOOT";
+
+    /// Whether this is a system's boot partition, by that label.
+    pub fn is_boot(&self) -> bool {
+        self.name.trim().eq_ignore_ascii_case(Self::BOOT)
+    }
+}
+
 /// A system snapshot of iPadOS 12-14 (its update snapshot, or checkra1n's
 /// orig-fs), as the companion reports it. Its blocks stay where they are, so
 /// it can keep APFS from shrinking. Whenever the companion reports one, the
@@ -2821,6 +2846,24 @@ impl Flow {
         self.options.wait_for_start
             && !self.hand.is_some_and(|h| h.running())
             && matches!(&self.state, State::DfuAgain { device, by_hand: true, recovery: None, seen, .. } if *seen != Some(UsbMode::Dfu) && device.sequence != Sequence::Cable)
+    }
+
+    /// How a partition after iPadOS is named on a screen. Its label is
+    /// what the install wrote there: a system's id ("omarchy-a"), which is
+    /// shown as the system's name where orchard's list has that id (or
+    /// one it had before), or where it is the chosen system's, whose
+    /// release says the name. Nothing is guessed: any other label stays as
+    /// it is. A system's boot partition is marked as a helper.
+    pub fn shown(&self, partition: &Partition) -> PartitionShown {
+        let label = partition.name.trim();
+        let helper = partition.is_boot();
+        let is = |id: &str| !id.is_empty() && id.eq_ignore_ascii_case(label);
+        let listed = self.systems.iter().find(|system| is(&system.id) || system.formerly.iter().any(|id| is(id))).map(|system| system.name.clone());
+        let released = || self.system.as_ref().filter(|chosen| is(&chosen.id)).and(self.release.as_ref()).map(|release| release.name.clone());
+        match listed.or_else(released).filter(|name| !helper && !name.trim().is_empty()) {
+            Some(name) => PartitionShown { name, system: true, helper },
+            None => PartitionShown { name: partition.name.clone(), system: false, helper },
+        }
     }
 
     /// The device picked among several is off USB and the run waits for
