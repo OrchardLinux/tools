@@ -57,9 +57,15 @@ fn stick() -> Device {
 }
 
 /// The boards USB shows only in download mode, as the data describes them
-/// (Connect's link): the stick, not seen yet.
-fn download_boards() -> Vec<Device> {
-    vec![Device { id: DeviceId(String::new()), ..stick() }]
+/// (Connect's link): the stick, not seen yet, in the demo that plays it
+/// (`firetv`). Every other demo's Connect line is plain, as the approved
+/// recordings have it: nothing of a stick is offered before its iPad
+/// attaches.
+fn download_boards(firetv: bool) -> Vec<Device> {
+    match firetv {
+        true => vec![Device { id: DeviceId(String::new()), ..stick() }],
+        false => Vec::new(),
+    }
 }
 
 /// A demo is on, before anything else runs: from here to the end of the
@@ -500,7 +506,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     let listed = !one_app && !asks_system && system.is_some();
     // (The iPad 6 and the Apple TV 4K start their ramdisk through Pongo.)
     let through_pongo = Some(vec!["j71b".to_owned(), "j105a".to_owned()]);
-    let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ramdisk_through_pongo: through_pongo, touch_id_boards: Some(vec!["j71b".to_owned()]), ..Flow::new() };
+    let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(firetv()), ramdisk_through_pongo: through_pongo, touch_id_boards: Some(vec!["j71b".to_owned()]), ..Flow::new() };
     // The Options as the run was started with, as the driver hands them on.
     flow.options = given.clone();
     RAMDISK_ROUTE.with(|route| route.set(given.recommend_named));
@@ -963,6 +969,24 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
 #[cfg(test)]
 mod terminal_tests {
     use super::*;
+
+    /// 10. A demo's Connect line offers no Fire TV Stick before its device
+    /// attaches ("(f: Fire TV Stick)" comes from the boards the flow is
+    /// given): only the demo that plays the stick has it, by its board.
+    #[test]
+    fn only_the_sticks_demo_offers_the_stick_on_connect() {
+        assert!(download_boards(false).is_empty());
+        let offered = download_boards(true);
+        assert_eq!(offered.iter().map(|d| d.board.as_str()).collect::<Vec<_>>(), ["tank"]);
+        assert!(offered[0].id.0.is_empty(), "not seen yet");
+        // The flow takes the steps for it by that board, and for no other.
+        let flow = Flow { download_boards: offered, ..Flow::new() };
+        let (flow, _) = orchard_flow::step(App::Installer, flow, Event::DownloadSteps("tank".into()));
+        assert!(matches!(flow.state, State::DownloadSteps { .. }), "{:?}", flow.state);
+        let plain = Flow { download_boards: download_boards(false), ..Flow::new() };
+        let (plain, _) = orchard_flow::step(App::Installer, plain, Event::DownloadSteps("tank".into()));
+        assert!(matches!(plain.state, State::Connect), "{:?}", plain.state);
+    }
 
     /// A resize interrupted by a restart, played through the flow: it asks
     /// to go on, and continues at the size approved once the helper is
