@@ -4,6 +4,7 @@
 use crate::usbmux;
 use orchard_boards::install_plan;
 use orchard_cache::{Code, Error, Result};
+use orchard_flow::agreed::SplitApproval;
 use orchard_flow::{Device, Event, HeldSnapshot, Layout, Partition, SplitProgress};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -498,6 +499,40 @@ pub enum Job {
     RenameSnapshot { name: String },
     /// Restart the iPad; answers when the companion took the request (or not).
     Restart(Sender<bool>),
+    /// What the flow confirmed for the storage (`Flow::split_approval`):
+    /// the device, and the layout a split or a snapshot's removal was
+    /// confirmed on. A job that changes the storage is refused where the
+    /// device connected or the layout held here is another ([`confirmed`]).
+    Approved(Option<SplitApproval>),
+}
+
+/// What a refused job says.
+pub const NOT_CONFIRMED: &str = "The storage isn't the one that was confirmed. Nothing was changed. Choose the split again.";
+
+/// Whether a job that changes the storage may go to `device` with the
+/// layout held here (`layout`; None: a job bound to the device alone, as
+/// continuing a split, which names the storage's size itself): only as
+/// confirmed for this device, on exactly this layout.
+fn confirmed(approved: Option<&SplitApproval>, device: Option<&orchard_flow::DeviceId>, layout: Option<&orchard_flow::Layout>) -> bool {
+    match (approved, device) {
+        (Some(approved), Some(device)) => approved.device == *device && layout.is_none_or(|held| approved.layout.as_ref() == Some(held)),
+        _ => false,
+    }
+}
+
+/// What the helper said, as the flow hears it: with the device it is on,
+/// so that another unit's helper counts for nothing in a run.
+fn named(target: &Option<Target>, event: Event) -> Event {
+    match target {
+        Some(target) => Event::Of(target.device.id.clone(), Box::new(event)),
+        None => event,
+    }
+}
+
+/// A layout as the flow hears it: with the device it is of.
+fn read_by(target: &Option<Target>, layout: orchard_flow::Layout) -> Event {
+    let device = target.as_ref().map(|t| t.device.id.clone()).unwrap_or_else(|| orchard_flow::DeviceId(String::new()));
+    Event::IpadosRead { device, layout }
 }
 
 /// Starts the companion worker; jobs go in, flow events come out.
@@ -588,6 +623,7 @@ fn last_lines(text: &str, most: usize) -> Vec<&str> {
 fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
     let socket = Path::new(usbmux::SOCKET);
     let mut target: Option<Target> = None;
+    let mut approved: Option<SplitApproval> = None;
     let mut session: Option<Session> = None;
     // Whether the flow has this target's layout (later connections are
     // reconnects), and when to try connecting next.
@@ -627,8 +663,16 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     next_try = Instant::now();
                 }
             }
+            Some(Job::Approved(now)) => approved = now,
             Some(job @ (Job::Split { .. } | Job::Resize { .. })) => {
+                let device = target.as_ref().map(|t| t.device.id.clone());
                 let result = session.as_mut().ok_or_else(|| fail("the companion is not connected")).and_then(|s| {
+                    // What goes after iPadOS is what this layout lists: only
+                    // the layout that was confirmed, on the device it was
+                    // confirmed for.
+                    if !confirmed(approved.as_ref(), device.as_ref(), Some(&s.layout.flow_layout())) {
+                        return Err(Error::new(Code::InvalidInput, NOT_CONFIRMED));
+                    }
                     let bytes = match job {
                         Job::Split { omarchy_gb } => s.layout.apfs_bytes_for(omarchy_gb)?,
                         Job::Resize { ipados } => s.layout.apfs_bytes(ipados as i64)?,
@@ -638,8 +682,8 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     // Already split exactly so (only free space after APFS, the
                     // same size, e.g. after an accidental close): nothing to do.
                     if s.layout.split_as(bytes) {
-                        let _ = events.send(Event::SplitUnchanged);
-                        let _ = events.send(Event::SplitFinished { ok: true });
+                        let _ = events.send(named(&target, Event::SplitUnchanged));
+                        let _ = events.send(named(&target, Event::SplitFinished { ok: true }));
                         return Ok(());
                     }
                     s.client.split(bytes, &s.layout.revision, &replacing)?;
@@ -653,15 +697,19 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     orchard_cache::note!("companion: split: {e}");
                     let fresh = session.as_mut().and_then(|s| s.client.snapshot().ok());
                     let why = fresh.as_ref().and_then(|f| f.operation.as_ref()).and_then(unknown_outcome).unwrap_or_else(|| e.to_string());
-                    let _ = events.send(Event::SplitRefused(why));
+                    let _ = events.send(named(&target, Event::SplitRefused(why)));
                     if let (Some(s), Some(fresh)) = (session.as_mut(), fresh) {
                         s.layout = fresh.layout;
-                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                        let _ = events.send(named(&target, read_by(&target, s.layout.flow_layout())));
                     }
                 }
             }
             Some(Job::ContinueSplit { apfs_bytes, splittable_bytes }) => {
+                let device = target.as_ref().map(|t| t.device.id.clone());
                 let result = session.as_mut().ok_or_else(|| fail("the companion is not connected")).and_then(|s| {
+                    if !confirmed(approved.as_ref(), device.as_ref(), None) {
+                        return Err(Error::new(Code::InvalidInput, NOT_CONFIRMED));
+                    }
                     let fresh = s.client.snapshot()?;
                     s.layout = fresh.layout.clone();
                     let bytes = apfs_bytes as i64;
@@ -679,8 +727,8 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         return Err(changed("iPadOS can no longer shrink to the approved size."));
                     }
                     if s.layout.split_as(bytes) {
-                        let _ = events.send(Event::SplitUnchanged);
-                        let _ = events.send(Event::SplitFinished { ok: true });
+                        let _ = events.send(named(&target, Event::SplitUnchanged));
+                        let _ = events.send(named(&target, Event::SplitFinished { ok: true }));
                         return Ok(());
                     }
                     orchard_cache::note!("companion: continuing the split at {bytes} bytes for iPadOS");
@@ -696,10 +744,10 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     orchard_cache::note!("companion: continue split: {e}");
                     let fresh = session.as_mut().and_then(|s| s.client.snapshot().ok());
                     let why = fresh.as_ref().and_then(|f| f.operation.as_ref()).and_then(unknown_outcome).unwrap_or_else(|| e.to_string());
-                    let _ = events.send(Event::SplitRefused(why));
+                    let _ = events.send(named(&target, Event::SplitRefused(why)));
                     if let (Some(s), Some(fresh)) = (session.as_mut(), fresh) {
                         s.layout = fresh.layout;
-                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                        let _ = events.send(named(&target, read_by(&target, s.layout.flow_layout())));
                     }
                 }
             }
@@ -709,7 +757,10 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             }
             Some(Job::RemoveSnapshot { name }) => match session.as_mut() {
                 None => {
-                    let _ = events.send(Event::SnapshotRefused("The installer lost the connection to your iPad. Try again.".into()));
+                    let _ = events.send(named(&target, Event::SnapshotRefused("The installer lost the connection to your iPad. Try again.".into())));
+                }
+                Some(s) if !confirmed(approved.as_ref(), target.as_ref().map(|t| &t.device.id), Some(&s.layout.flow_layout())) => {
+                    let _ = events.send(named(&target, Event::SnapshotRefused(NOT_CONFIRMED.into())));
                 }
                 Some(s) => {
                     let revision = s.layout.revision.clone();
@@ -717,12 +768,12 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         Ok(fresh) => {
                             orchard_cache::note!("companion: removed snapshot {name}; {}", fresh.layout.describe());
                             s.layout = fresh.layout;
-                            let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                            let _ = events.send(named(&target, read_by(&target, s.layout.flow_layout())));
                         }
                         // The helper's answer: it didn't remove it.
                         Err(e) if e.code == Code::InvalidInput => {
                             orchard_cache::note!("companion: remove snapshot: {e}");
-                            let _ = events.send(Event::SnapshotRefused(e.to_string()));
+                            let _ = events.send(named(&target, Event::SnapshotRefused(e.to_string())));
                         }
                         // No answer: it may have been removed all the same.
                         // Read the storage again once reconnected.
@@ -731,14 +782,17 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             session = None;
                             layout_pending = true;
                             next_try = Instant::now() + RETRY;
-                            let _ = events.send(Event::CompanionLost);
+                            let _ = events.send(named(&target, Event::CompanionLost));
                         }
                     }
                 }
             },
             Some(Job::RenameSnapshot { name }) => match session.as_mut() {
                 None => {
-                    let _ = events.send(Event::SnapshotRefused("The installer lost the connection to your iPad. Try again.".into()));
+                    let _ = events.send(named(&target, Event::SnapshotRefused("The installer lost the connection to your iPad. Try again.".into())));
+                }
+                Some(s) if !confirmed(approved.as_ref(), target.as_ref().map(|t| &t.device.id), Some(&s.layout.flow_layout())) => {
+                    let _ = events.send(named(&target, Event::SnapshotRefused(NOT_CONFIRMED.into())));
                 }
                 Some(s) => {
                     let revision = s.layout.revision.clone();
@@ -749,11 +803,11 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             orchard_cache::note!("companion: renamed snapshot {name}; the iPad restarts");
                             session = None;
                             next_try = Instant::now() + RETRY;
-                            let _ = events.send(Event::SnapshotRenamed);
+                            let _ = events.send(named(&target, Event::SnapshotRenamed));
                         }
                         Err(e) if e.code == Code::InvalidInput => {
                             orchard_cache::note!("companion: rename snapshot: {e}");
-                            let _ = events.send(Event::SnapshotRefused(e.to_string()));
+                            let _ = events.send(named(&target, Event::SnapshotRefused(e.to_string())));
                         }
                         // No answer: it may have been renamed and the iPad be
                         // restarting. The round into DFU mode follows either
@@ -762,7 +816,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             orchard_cache::note!("companion: rename snapshot: {e}; going on with the restart");
                             session = None;
                             next_try = Instant::now() + RETRY;
-                            let _ = events.send(Event::SnapshotRenamed);
+                            let _ = events.send(named(&target, Event::SnapshotRenamed));
                         }
                     }
                 }
@@ -770,18 +824,18 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             Some(Job::Refresh) => match session.as_mut().map(|s| s.client.snapshot().map(|f| (f, s))) {
                 Some(Ok((fresh, s))) => {
                     s.layout = fresh.layout;
-                    let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                    let _ = events.send(named(&target, read_by(&target, s.layout.flow_layout())));
                 }
                 // Not answering: as a lost connection (Reconnecting…, then again).
                 Some(Err(e)) => {
                     orchard_cache::note!("companion: refresh: {e}");
                     session = None;
                     next_try = Instant::now();
-                    let _ = events.send(Event::CompanionLost);
+                    let _ = events.send(named(&target, Event::CompanionLost));
                 }
                 None => {
                     orchard_cache::note!("companion: refresh: not connected");
-                    let _ = events.send(Event::CompanionLost);
+                    let _ = events.send(named(&target, Event::CompanionLost));
                 }
             },
             None => {}
@@ -816,24 +870,31 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         let running = snapshot.operation.as_ref().filter(|o| o.status == "running");
                         let splitting = running.is_some() || split_pending;
                         if announced {
-                            let _ = events.send(Event::CompanionBack);
+                            let _ = events.send(named(&target, Event::CompanionBack));
                             if std::mem::take(&mut layout_pending) {
-                                let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
+                                let _ = events.send(named(&target, read_by(&target, snapshot.layout.flow_layout())));
+                            } else if !splitting {
+                                // The layout held here from now on is this
+                                // reading: the flow has to have it too, or
+                                // what it confirms is another layout than
+                                // the one a job is checked against.
+                                let _ = events.send(named(&target, Event::LayoutRefreshed { device: t.device.id.clone(), layout: snapshot.layout.flow_layout() }));
                             }
                         } else if let Some(op) = running {
                             // A split this run didn't start is running (the
                             // installer was closed during it): watch it again.
                             let target = op.plan.as_ref().map_or(0, |p| p.target_bytes);
                             let omarchy_gb = ((snapshot.layout.splittable_bytes() - target).max(0) as f64 / 1e9).round() as u32;
+                            // (It names its device itself.)
                             let _ = events.send(Event::SplitRunning { device: t.device.clone(), omarchy_gb });
                             announced = true;
                         } else {
-                            let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
+                            let _ = events.send(named(&target, read_by(&target, snapshot.layout.flow_layout())));
                             announced = true;
                         }
                         if splitting {
                             if let Some(progress) = snapshot.progress(unix_now()) {
-                                let _ = events.send(Event::SplitProgress(progress));
+                                let _ = events.send(named(&target, Event::SplitProgress(progress)));
                             }
                         }
                         session = Some(Session { client, layout: snapshot.layout.clone(), splitting });
@@ -859,7 +920,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         }
                         if refusing.get_or_insert_with(Instant::now).elapsed() >= REFUSING {
                             orchard_cache::note!("companion: the helper can't read the storage: {e}");
-                            let _ = events.send(Event::ChainFailed(e));
+                            let _ = events.send(named(&target, Event::ChainFailed(e)));
                             target = None;
                             refusing = None;
                         }
@@ -867,7 +928,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     // Answers, but can't be used: the flow says so.
                     Ok(Opened::Refused(e)) => {
                         orchard_cache::note!("companion: {e}");
-                        let _ = events.send(Event::ChainFailed(e));
+                        let _ = events.send(named(&target, Event::ChainFailed(e)));
                         target = None;
                     }
                     Err(e) => orchard_cache::note!("companion: {e}"),
@@ -898,7 +959,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         s.splitting = false;
                         split_pending = false;
                         s.layout = snapshot.layout;
-                        let _ = events.send(Event::SplitFinished { ok: true });
+                        let _ = events.send(named(&target, Event::SplitFinished { ok: true }));
                     }
                     // An older helper answers "unknown" until its first inspection
                     // after a restart turns it into the restart's message.
@@ -920,15 +981,15 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             }
                             last_log = Instant::now();
                         }
-                        let _ = events.send(Event::SplitRefused(why));
+                        let _ = events.send(named(&target, Event::SplitRefused(why)));
                         // The split is chosen again from the layout as it is now.
                         let fresh = s.client.snapshot()?;
                         s.layout = fresh.layout;
-                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                        let _ = events.send(named(&target, read_by(&target, s.layout.flow_layout())));
                     }
                     _ => {
                         if let Some(progress) = snapshot.progress(unix_now()) {
-                            let _ = events.send(Event::SplitProgress(progress));
+                            let _ = events.send(named(&target, Event::SplitProgress(progress)));
                         }
                     }
                 }
@@ -941,7 +1002,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             orchard_cache::note!("companion: connection lost: {e}");
             session = None;
             next_try = Instant::now();
-            let _ = events.send(Event::CompanionLost);
+            let _ = events.send(named(&target, Event::CompanionLost));
         }
     }
 }
@@ -975,6 +1036,33 @@ fn open(socket: &Path, t: &Target) -> Result<Opened> {
     }
     let helper = hello.helper();
     Ok(Opened::Ready(client, Box::new(snapshot), helper))
+}
+
+#[cfg(test)]
+mod confirmed_tests {
+    use super::*;
+    use orchard_flow::{DeviceId, Layout};
+
+    /// A job that changes the storage goes only to the device it was
+    /// confirmed for, with the layout it was confirmed on.
+    #[test]
+    fn a_split_goes_only_as_confirmed() {
+        let layout = |ipados_gb| Layout { total_gb: 128, ipados_gb, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], outside_bytes: 0, goes: None, stays: vec![] };
+        let (a, b) = (DeviceId("a".into()), DeviceId("b".into()));
+        let on = SplitApproval { device: a.clone(), layout: Some(layout(128)) };
+        assert!(confirmed(Some(&on), Some(&a), Some(&layout(128))));
+        assert!(!confirmed(Some(&on), Some(&b), Some(&layout(128))), "another device is connected");
+        assert!(!confirmed(Some(&on), Some(&a), Some(&layout(96))), "its layout is another than was shown");
+        assert!(!confirmed(None, Some(&a), Some(&layout(128))), "nothing confirmed");
+        assert!(!confirmed(Some(&on), None, Some(&layout(128))), "nothing connected");
+        // Continuing a split is bound to the device (and names the size of
+        // the storage itself).
+        let device_only = SplitApproval { device: a.clone(), layout: None };
+        assert!(confirmed(Some(&device_only), Some(&a), None) && !confirmed(Some(&device_only), Some(&b), None));
+        assert!(!confirmed(Some(&device_only), Some(&a), Some(&layout(128))), "no layout was confirmed");
+        // A layout names its device.
+        assert!(matches!(read_by(&None, layout(1)), Event::IpadosRead { device, .. } if device.0.is_empty()));
+    }
 }
 
 #[cfg(test)]

@@ -374,6 +374,7 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         cache: options.cache.clone(),
         app_options: flow_options,
         approval: None,
+        split_approval: None,
         orchard_pinned: options.orchard_pinned,
         login: Default::default(),
         checkra1n: Default::default(),
@@ -557,6 +558,8 @@ struct Driver<O: Observer> {
     app_options: orchard_flow::Options,
     /// What the install worker was last handed (`Flow::approval`).
     approval: Option<orchard_flow::agreed::Approval>,
+    /// What the companion's worker was last handed (`Flow::split_approval`).
+    split_approval: Option<orchard_flow::agreed::SplitApproval>,
     /// An Apple sign-in that waits for its code.
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
@@ -648,6 +651,12 @@ impl<O: Observer> Driver<O> {
         // (the device, what goes, the layout written on), never a switch.
         // An approved whole disk is there before the install system shows
         // up, so the worker's first look is held against it.
+        // Likewise what the helper may change of it, for the companion's worker.
+        let split = next.split_approval.as_deref().cloned();
+        if split != self.split_approval {
+            self.split_approval = split.clone();
+            let _ = self.companion_jobs.send(CompanionJob::Approved(split));
+        }
         let approval = next.approval.as_deref().cloned();
         if approval != self.approval {
             self.approval = approval.clone();
@@ -746,6 +755,7 @@ impl<O: Observer> Driver<O> {
                         Some(d) => {
                             orchard_cache::note!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
                             self.executor.set_system(&d.repository, d.tags.as_deref(), chosen.channel);
+                            self.executor.set_chosen(Some(chosen.clone()));
                             orchard_flow::set_system_name(&d.system.name);
                             self.observer.system(d);
                         }
@@ -1108,6 +1118,8 @@ impl<O: Observer> Driver<O> {
         start.download_boards = crate::download_boards(&catalog);
         // The boards whose ramdisk start takes any device (through Pongo).
         start.ramdisk_through_pongo = Some(crate::ramdisk_through_pongo(&catalog));
+        // The boards whose Touch ID calibration goes with their own system.
+        start.touch_id_boards = Some(crate::touch_id_boards(&catalog));
         // The iPad's copy of a split's record is read whenever it is found
         // running iPadOS (split_check); the launcher's flow ignores it.
         start.split_checks = true;
@@ -1532,7 +1544,10 @@ impl<O: Observer> Driver<O> {
                             // at the split, or in the one that runs. Without it
                             // (another computer started it) nothing there can be
                             // changed: it is sent back into iOS once no split runs.
-                            if let (true, true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk, &event) {
+                            // (The run's device only: another unit's ramdisk is
+                            // neither connected to nor sent anywhere.)
+                            let run_s = |id: &orchard_flow::DeviceId| flow.state.device().is_none_or(|d| d.id == *id || d.id.0.is_empty() || d.id.0.starts_with("udid-"));
+                            if let (true, true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk && matches!(&event, Event::Attached { device, .. } if run_s(&device.id)), &event) {
                                 let udid = self.ramdisks.get(&device.id).cloned().unwrap_or_default();
                                 match crate::ramdisk_access::saved_token(&self.cache, &device.id.0) {
                                     Some(token) => drop(self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT })),
@@ -1580,7 +1595,11 @@ impl<O: Observer> Driver<O> {
                                     // Nothing to ask it with: nothing is known, and Continue goes on.
                                     let _ = self.events.send(Event::SplitChecked(orchard_flow::SplitCheck::Unknown { helper: false }));
                                 }
-                                if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
+                                // Only the helper of the device the flow is about
+                                // (or will be: it has none yet) is connected
+                                // to. Another unit's is not this run's.
+                                let ours = flow.state.device().is_none_or(|d| d.id == device.id || d.id.0.is_empty() || d.id.0.starts_with("udid-"));
+                                if let Some((udid, token)) = udid.filter(|_| ours).and_then(|udid| token(&udid).map(|token| (udid, token))) {
                                     let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: companion::PORT });
                                 }
                             }

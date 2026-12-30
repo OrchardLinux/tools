@@ -357,6 +357,28 @@ pub fn ramdisk_through_pongo(catalog: &Catalog) -> Vec<String> {
     names.into_iter().filter(|name| catalog.board(name).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| ramdisk_access::through_pongo(&chip.soc))).collect()
 }
 
+/// Whether Touch ID's own calibration goes with a device's own system
+/// (orchard docs/remove-ios.md): the A8 to A10 chips, on a model with a
+/// home button. Erased with that system, only restoring it brings it back.
+pub fn has_calibration(chip: &str, model: Model) -> bool {
+    let chip = chip.trim_end_matches(|c: char| c.is_ascii_uppercase());
+    matches!(chip, "A8" | "A9" | "A10") && matches!(model, Model::IpadHome | Model::IphoneHome)
+}
+
+/// The boards whose Touch ID calibration goes with their own system
+/// ([`has_calibration`]), for the flow (`Flow::touch_id_boards`).
+pub fn touch_id_boards(catalog: &Catalog) -> Vec<String> {
+    let names = catalog.boards().unwrap_or_default();
+    names
+        .into_iter()
+        .filter(|name| {
+            let Ok(board) = catalog.board(name) else { return false };
+            let model = describe(catalog, &board, "").model;
+            catalog.board_chip(&board).is_ok_and(|chip| has_calibration(&chip.name, model))
+        })
+        .collect()
+}
+
 /// A device no board of the data is known for: shown, never installed on.
 fn unknown(id: &str, name: &str) -> Device {
     Device {
@@ -652,6 +674,20 @@ impl Watcher {
 
 #[cfg(test)]
 mod tests {
+    /// Touch ID keeps its calibration in the own system on the A8 to A10
+    /// with a home button; nowhere else.
+    #[test]
+    fn touch_id_calibration_goes_with_the_own_system_on_a8_to_a10_with_a_home_button() {
+        use orchard_flow::Model;
+        for chip in ["A8", "A8X", "A9", "A9X", "A10", "A10X"] {
+            assert!(super::has_calibration(chip, Model::IpadHome) && super::has_calibration(chip, Model::IphoneHome), "{chip}");
+            assert!(!super::has_calibration(chip, Model::IphoneNoHome), "{chip}: no home button");
+        }
+        for chip in ["A7", "A11", "A12", "A12Z", "A6"] {
+            assert!(!super::has_calibration(chip, Model::IpadHome), "{chip}");
+        }
+    }
+
     use super::*;
 
     #[test]

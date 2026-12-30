@@ -133,7 +133,7 @@ fn may_take_whole(approval: Option<&Approval>, device: Option<&Device>, plain: &
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, approval: None, read: None, table: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, approval: None, read: None, table: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
     tx
 }
 
@@ -153,17 +153,11 @@ struct Worker {
     /// For `install --disk`: where in the disk file the plan put the root
     /// partition (byte offset and length), which the computer writes itself.
     file_root: Option<(u64, u64)>,
-    /// The user approved erasing iPadOS (8.21, T.16): every partition goes,
-    /// and the system gets the whole disk.
-    whole_disk: bool,
     /// What the flow approved ([`Job::Approval`]).
     approval: Option<Approval>,
     /// The last reading sent to the flow, and the table it was made from.
     read: Option<Layout>,
     table: Option<Gpt>,
-    /// The partitions the plan erases for that, as `install_plan::whole_disk`
-    /// names them; `gpt` is then the disk as it is without them.
-    erase: Vec<Value>,
     /// A fresh session was already tried after a protocol error.
     protocol_retried: bool,
     /// Likewise after the install system went silent.
@@ -457,14 +451,17 @@ impl Worker {
                 }
                 Job::Restart => self.stream(),
                 Job::Approval(approval) => {
-                    let whole = approval.as_ref().is_some_and(|a| a.whole.is_some());
+                    let whole = |a: &Option<Approval>| a.as_ref().and_then(|a| a.whole.clone().map(|named| (a.device.clone(), named)));
+                    let changed = whole(&self.approval) != whole(&approval);
                     self.approval = approval;
-                    let changed = std::mem::replace(&mut self.whole_disk, whole) != whole;
-                    // Chosen in the install system: the open session reads
-                    // the disk again, now as all room.
-                    if !changed || !whole || self.session.is_none() {
+                    // The whole disk approved, withdrawn, or approved as
+                    // something else: the open session reads the disk again
+                    // under the approval as it is now. What it read under
+                    // the one before is nobody's reading any more.
+                    if !changed || self.session.is_none() {
                         continue;
                     }
+                    (self.read, self.gpt) = (None, None);
                     self.current = None;
                     match self.session().and_then(|s| Ok(s.info()?.phase)) {
                         Ok(Phase::Ready) => self.inspect(),
@@ -487,13 +484,36 @@ impl Worker {
     /// The storage as read, to the flow: with the device it is of (more
     /// than one install system can be on USB), and kept as the one reading
     /// the worker writes on.
+    /// What the worker makes of `table`, the device's partition table as
+    /// it is, under the approval it holds at this moment: the table a plan
+    /// is made on, what that plan erases, and whether it is the whole
+    /// disk. Nothing of this is kept: a reading and a plan each ask again,
+    /// so an approval that was withdrawn or changed since erases nothing.
+    fn derive(&self, table: &Gpt) -> std::result::Result<(Gpt, Vec<Value>, bool), Fail> {
+        let others = table.partitions.iter().any(|p| !is_ours(p));
+        if !others || !may_take_whole(self.approval.as_ref(), self.device.as_ref(), &flow_layout(table)) {
+            return Ok((table.clone(), Vec::new(), false));
+        }
+        let (whole, erase) = install_plan::whole_disk(table)?;
+        Ok((whole, erase, true))
+    }
+
     fn send_reading(&mut self, layout: Layout) {
+        self.send_read(layout, false)
+    }
+
+    /// `whole`: read as all room under an approval of the whole disk; the
+    /// flow takes such a reading only while it holds that approval.
+    fn send_read(&mut self, layout: Layout, whole: bool) {
         let Some(device) = self.device.as_ref().map(|d| d.id.clone()) else {
             orchard_cache::note!("{} install: a reading for no device is not reported", stamp());
             return;
         };
         self.read = Some(layout.clone());
-        self.send(Event::EnvRead { device, layout });
+        self.send(match whole {
+            true => Event::EnvReadWhole { device, layout },
+            false => Event::EnvRead { device, layout },
+        });
     }
 
     /// Refuses unless the flow approved exactly the reading the worker
@@ -946,7 +966,6 @@ impl Worker {
         let value = self.session()?.inspect()?;
         let mut gpt = Gpt::from_inspect(&value)?;
         check_disk_file(&gpt, self.disk_file())?;
-        self.erase.clear();
         // A phone whose table stays: the system takes the partitions its
         // board data names, in place (not a disk file, which is Orchard's own).
         self.in_place = None;
@@ -986,24 +1005,22 @@ impl Worker {
         // names what goes. Only a receiver that can carry that out gets it;
         // an older one would refuse the plan after the account is typed.
         self.table = Some(gpt.clone());
-        // Only as approved: for this device, and only where the table read
-        // here is what was named with its own system. Any other table is
-        // reported as it is, and nothing of it is planned to go.
-        let whole = self.whole_disk && gpt.partitions.iter().any(|p| !is_ours(p));
-        if whole && !may_take_whole(self.approval.as_ref(), self.device.as_ref(), &flow_layout(&gpt)) {
-            orchard_cache::note!("{} install: the whole disk was approved for another storage than this one ({}); read as it is", stamp(), describe_disk(&gpt, &flow_layout(&gpt)));
-        } else if whole {
-            if !self.session()?.info()?.features.iter().any(|f| f == ERASE) {
-                return Err(Fail::Other(Error::new(Code::Unsupported, WHOLE_DISK_UNSUPPORTED)));
-            }
-            let (whole, erase) = install_plan::whole_disk(&gpt)?;
-            orchard_cache::note!("{} install: the whole disk; erasing {} partitions", stamp(), erase.len());
-            (gpt, self.erase) = (whole, erase);
+        // The whole disk only as approved: for this device, and only where
+        // the table read here is what was named with its own system. Any
+        // other table is reported as it is. Only a receiver that can carry
+        // the erase out gets it; an older one would refuse the plan after
+        // the account is typed.
+        let (gpt, erase, whole) = self.derive(&gpt)?;
+        if whole && !self.session()?.info()?.features.iter().any(|f| f == ERASE) {
+            return Err(Fail::Other(Error::new(Code::Unsupported, WHOLE_DISK_UNSUPPORTED)));
         }
         let layout = flow_layout(&gpt);
-        orchard_cache::note!("{} install: {}", stamp(), describe_disk(&gpt, &layout));
+        match whole {
+            true => orchard_cache::note!("{} install: the whole disk, as approved; {} partitions would go: {}", stamp(), erase.len(), describe_disk(&gpt, &layout)),
+            false => orchard_cache::note!("{} install: {}", stamp(), describe_disk(&gpt, &layout)),
+        }
         self.gpt = Some(gpt);
-        self.send_reading(layout);
+        self.send_read(layout, whole);
         Ok(())
     }
 
@@ -1058,6 +1075,22 @@ impl Worker {
             orchard_cache::note!("{} install: refused: the partition table changed since it was read", stamp());
             return Err(Fail::Other(Error::new(Code::Refused, NOT_APPROVED)));
         }
+        // What goes is what the approval held right now says of the table
+        // as it is right now, and the plan is made on that; it has to be
+        // the very layout that was approved. (A table that stays, a
+        // phone's, has nothing of this: its plan names its own partitions.)
+        let erase = match self.in_place.is_some() {
+            true => Vec::new(),
+            false => {
+                let (gpt, erase, _) = self.derive(&now)?;
+                if !may_write(self.approval.as_ref(), self.device.as_ref(), Some(&flow_layout(&gpt))) {
+                    orchard_cache::note!("{} install: refused: the approval is no longer the one this reading was made under", stamp());
+                    return Err(Fail::Other(Error::new(Code::Refused, NOT_APPROVED)));
+                }
+                self.gpt = Some(gpt);
+                erase
+            }
+        };
         let device = self.device.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no device")))?;
         let release = self.executor.release_for(&device.board)?;
         let gpt = self.gpt.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no layout yet")))?;
@@ -1071,8 +1104,8 @@ impl Worker {
         let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
         let devicetree = self.executor.devicetree(&device.board)?;
         let mut plan = build_plan(&release, &gpt, &devicetree, &map, &platform.layer, (mixin.len() as u64, &mixin_sha), self.in_place.as_ref())?;
-        if !self.erase.is_empty() {
-            plan["erase"] = json!(self.erase);
+        if !erase.is_empty() {
+            plan["erase"] = json!(erase);
         }
         if let Some((pkg, _)) = &self.executor.kernel_package(&device.board)? {
             orchard_cache::note!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
@@ -1676,11 +1709,9 @@ mod tests {
             arm32: true,
             gpt: None,
             file_root: None,
-            whole_disk: false,
             approval: None,
             read: None,
             table: None,
-            erase: Vec::new(),
             protocol_retried: false,
             silence_retried: false,
             lost_to: None,
@@ -1830,6 +1861,60 @@ mod tests {
         watcher.learn(udid, crate::lockdown::Answers { ecid: Some("000123".into()), ..Default::default() });
         assert!(back_in_ios(&watcher, listing, &target));
         assert!(!back_in_ios(&watcher, &[orchard_usb::Device { mode: Mode::Recovery, ..phone }], &target));
+    }
+
+    /// What the worker erases is what the approval it holds at that moment
+    /// says of the table as it is; it keeps no list of its own. Approved:
+    /// all room, and the plan names what goes. Withdrawn, changed, or for
+    /// another device: the table as it is, and nothing goes.
+    #[test]
+    fn what_goes_is_derived_from_the_approval_held_at_that_moment() {
+        use orchard_flow::agreed::{Approval, Whole};
+        let gpt = Gpt::from_inspect(&json!({
+            "disk": {"path": "/dev/nvme0n1", "sector": 4096, "bytes": 128_000_000_000u64, "table_sha256": "t"},
+            "partitions": [
+                {"number": 1, "start": 6, "blocks": 15_625_000, "type": "7c3457ef-0000-11aa-aa11-00306543ecac", "partuuid": "a", "fs": "apfs", "fs_uuid": null, "label": null},
+                {"number": 2, "start": 15_625_006, "blocks": 244_140, "name": "BOOT", "type": XBOOTLDR, "partuuid": "b", "fs": "vfat", "fs_uuid": "1A2B-3C4D", "label": "NO NAME"},
+                {"number": 3, "start": 15_869_146, "blocks": 15_380_854, "name": "omarchy-a", "type": install_plan::ROOT_ARM64, "partuuid": "c", "fs": "ext4", "fs_uuid": "u", "label": "omarchy-a"}
+            ],
+            "free": []
+        }))
+        .unwrap();
+        let plain = flow_layout(&gpt);
+        let (mut worker, heard, _dir) = worker(false);
+        let device = crate::demo::device();
+        worker.device = Some(device.clone());
+        let named = Whole { ipados_gb: Some(plain.ipados_gb), outside: plain.outside.iter().map(|p| (p.name.clone(), p.gb)).collect() };
+        let whole = |named: Whole, id: &orchard_flow::DeviceId| Some(Approval { device: id.clone(), whole: Some(named), place: None });
+        let goes = |worker: &Worker| {
+            let (table, erase, as_whole) = worker.derive(&gpt).map_err(|_| "derive").unwrap();
+            (flow_layout(&table).ipados_gb, erase.len(), as_whole)
+        };
+        // Nothing approved: as it is.
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        // Approved as named: all room, and the erase is planned.
+        worker.approval = whole(named.clone(), &device.id);
+        let (ipados, erased, as_whole) = goes(&worker);
+        assert!(ipados == 0 && erased > 0 && as_whole);
+        // Withdrawn: the very next look erases nothing. (This was a list
+        // the worker kept from its reading, and wrote into a later plan.)
+        worker.approval = None;
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        // Named otherwise, or for another device: nothing.
+        worker.approval = whole(Whole { outside: vec![], ..named.clone() }, &device.id);
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        worker.approval = whole(named.clone(), &orchard_flow::DeviceId("ffff".into()));
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        // A reading says how it was made, and whose it is.
+        worker.approval = whole(named, &device.id);
+        worker.send_read(plain.clone(), false);
+        worker.send_read(plain.clone(), true);
+        assert!(matches!(heard.try_recv(), Ok(Event::EnvRead { device: id, .. }) if id == device.id));
+        assert!(matches!(heard.try_recv(), Ok(Event::EnvReadWhole { device: id, .. }) if id == device.id));
+        // The plan is refused unless the approved layout is the last reading.
+        assert!(worker.approved().is_err());
+        worker.approval = Some(Approval { device: device.id.clone(), whole: None, place: Some(plain) });
+        assert!(worker.approved().is_ok());
     }
 
     #[test]
