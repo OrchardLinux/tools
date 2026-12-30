@@ -120,11 +120,17 @@ pub struct Options {
     /// own system and the run ends. The program's, not a choice in the
     /// Options; SetOptions keeps it.
     pub only_room: bool,
+    /// A running Linux of ours that wants its user's password before it
+    /// restarts into recovery mode is asked for it in the flow
+    /// (`Flow::linux_password`), and one that refuses leaves the round to
+    /// the buttons. Off, such a restart just fails with its reason, as it
+    /// did. The program's (the command line asks); SetOptions keeps it.
+    pub asks_linux_password: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false }
     }
 }
 

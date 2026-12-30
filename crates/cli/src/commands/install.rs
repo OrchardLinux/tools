@@ -360,6 +360,7 @@ pub(super) fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &Tool
         // The program's, kept from the start's Options (SetOptions).
         from_proxy: false,
         only_room: false,
+        asks_linux_password: false,
     }))
 }
 

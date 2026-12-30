@@ -324,6 +324,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ..Flow::new() };
     flow.options.wait_for_start = given.wait_for_start;
     flow.options.stop_in_dfu = given.stop_in_dfu;
+    flow.options.asks_linux_password = given.asks_linux_password;
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -349,6 +350,10 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     // then its steps).
     if !firetv() {
         due.push((at(wait), attached(opening)));
+        // The demo's running Linux is a Debian.
+        if opening == UsbMode::Installed {
+            due.push((at(wait), Event::Runs(Some("Debian".into()))));
+        }
     }
     // ORCHARD_DEMO_USED=1: a browser has the device open until it is quit.
     if std::env::var_os("ORCHARD_DEMO_USED").is_some() {
@@ -404,6 +409,23 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     // The power cord out, then back in: DFU mode.
                     due.push((at(12.), Event::Detached { id: ipad().id }));
                     due.push((at(16.), attached(UsbMode::Dfu)));
+                }
+                // A program that asks: the running Debian wants its user's
+                // password first. ORCHARD_DEMO_LINUX=silent: it doesn't
+                // answer the first time.
+                Effect::RestartLinuxIntoRecovery(_) if next.options.asks_linux_password => {
+                    static SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if std::env::var("ORCHARD_DEMO_LINUX").as_deref() == Ok("silent") && !SILENT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        due.push((at(1.5), Event::RecoveryFailed("the device is on USB, but SSH to it did not get in".into())));
+                    } else {
+                        due.push((at(1.5), Event::LinuxNeedsPassword { user: Some("tablet".into()) }));
+                    }
+                }
+                // Every password but "wrong" is the one.
+                Effect::RestartLinuxWithPassword { password, .. } if password.expose() == "wrong" => due.push((at(0.4), Event::LinuxPasswordRefused)),
+                Effect::RestartLinuxWithPassword { .. } => {
+                    due.push((at(2.4), Event::Detached { id: ipad().id }));
+                    due.push((at(5.), attached(UsbMode::Recovery)));
                 }
                 Effect::EnterRecovery(_) | Effect::RestartLinuxIntoRecovery(_) => {
                     due.push((at(0.6), Event::Detached { id: ipad().id }));

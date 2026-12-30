@@ -381,6 +381,7 @@ fn hide_secrets(effect: &Effect) {
         Effect::SignIn { apple_id, password } => vec![apple_id.expose(), password.expose()],
         Effect::SubmitCode(code) => vec![code.expose()],
         Effect::EnterKdfu { password: Some(password), .. } => vec![password.expose()],
+        Effect::RestartLinuxWithPassword { password, .. } => vec![password.expose()],
         Effect::StartInstall(account) => vec![&account.password, &account.pin],
         _ => Vec::new(),
     };
@@ -437,19 +438,65 @@ fn enter_recovery(udid: Option<String>, events: Sender<Event>) {
 /// Restarts a device running Orchard Linux into recovery mode, on a thread
 /// of its own: iBoot's auto-boot off, then a restart. Why it didn't go
 /// comes back as Event::RecoveryFailed, and nothing on the device changed.
-fn restart_linux(cache: std::path::PathBuf, location: Option<String>, events: Sender<Event>) {
+/// `asks`: the program asks for the password the system wants first
+/// (`Options::asks_linux_password`): that comes back as
+/// Event::LinuxNeedsPassword, `password` is the answer, and a system that
+/// refuses this computer altogether as Event::LinuxRefused.
+fn restart_linux(cache: std::path::PathBuf, location: Option<String>, asks: bool, password: Option<orchard_flow::Secret>, events: Sender<Event>) {
+    use orchard_flow::LinuxRefusal;
     std::thread::spawn(move || {
         let Some(location) = location else {
             let _ = events.send(Event::RecoveryFailed("where the device is on USB is not known".into()));
             return;
         };
         let device = orchard_device::select::Selector { location: Some(location), ..Default::default() };
-        match orchard_remote::recovery::restart_into_recovery(&cache, &device) {
-            Ok(()) => orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
-            Err(e) => {
-                orchard_cache::note!("{} linux: restart into recovery mode: {e}", crate::install::stamp());
-                let _ = events.send(Event::RecoveryFailed(e.to_string()));
+        let said = |what: &str, e: &orchard_cache::Error| orchard_cache::note!("{} linux: {what}: {e}", crate::install::stamp());
+        if !asks {
+            match orchard_remote::recovery::restart_into_recovery(&cache, &device) {
+                Ok(()) => orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
+                Err(e) => {
+                    said("restart into recovery mode", &e);
+                    let _ = events.send(Event::RecoveryFailed(e.to_string()));
+                }
             }
+            return;
+        }
+        let refused = |refusal: LinuxRefusal, what: &str, e: orchard_cache::Error| {
+            said(what, &e);
+            let _ = events.send(Event::LinuxRefused(refusal, e.to_string()));
+        };
+        let mut restart = match orchard_remote::recovery::Restart::reach(&cache, &device) {
+            Ok(restart) => restart,
+            // No key of this computer's gets in: the buttons do it. It
+            // doesn't answer: that can be tried again.
+            Err(e) if e.to_string().contains("Permission denied") => return refused(LinuxRefusal::SignIn, "sign-in", e),
+            Err(e) => {
+                said("reaching it", &e);
+                let _ = events.send(Event::RecoveryFailed(e.to_string()));
+                return;
+            }
+        };
+        match password {
+            None => match restart.needs_password() {
+                Ok(false) => {}
+                Ok(true) => {
+                    let _ = events.send(Event::LinuxNeedsPassword { user: restart.user() });
+                    return;
+                }
+                Err(e) => return refused(LinuxRefusal::NotAllowed, "sudo", e),
+            },
+            Some(password) => match restart.unlock(password.expose()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = events.send(Event::LinuxPasswordRefused);
+                    return;
+                }
+                Err(e) => return refused(LinuxRefusal::NotAllowed, "sudo", e),
+            },
+        }
+        match restart.go() {
+            Ok(()) => orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
+            Err(e) => refused(LinuxRefusal::Restart, "restart into recovery mode", e),
         }
     });
 }
@@ -622,6 +669,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::RestartFromRecovery(_)
                     | Effect::EnterRecovery(_)
                     | Effect::RestartLinuxIntoRecovery(_)
+                    | Effect::RestartLinuxWithPassword { .. }
                     | Effect::InstallHelper(_)
                     | Effect::InstallHelperAgain(_)
                     | Effect::RemoveHelper(_)
@@ -799,7 +847,8 @@ impl<O: Observer> Driver<O> {
                     }
                 }
                 Effect::EnterRecovery(id) => enter_recovery(self.udids.get(&id).cloned(), self.events.clone()),
-                Effect::RestartLinuxIntoRecovery(id) => restart_linux(self.cache.clone(), self.linux_at.get(&id).cloned(), self.events.clone()),
+                Effect::RestartLinuxIntoRecovery(id) => restart_linux(self.cache.clone(), self.linux_at.get(&id).cloned(), next.options.asks_linux_password, None, self.events.clone()),
+                Effect::RestartLinuxWithPassword { id, password } => restart_linux(self.cache.clone(), self.linux_at.get(&id).cloned(), true, Some(password), self.events.clone()),
                 // kDFU from the device's own iOS: kloader over SSH, on a
                 // thread of its own; the flow waits for kDFU on USB.
                 Effect::EnterKdfu { ref id, ref password } => {
@@ -1268,6 +1317,8 @@ impl<O: Observer> Driver<O> {
                         }
                         let seen_events = watcher.see(&catalog, &named);
                         self.ports = watcher.locations().clone();
+                        // The running Linux systems seen in this look, by name.
+                        let mut runs: Vec<(orchard_flow::DeviceId, Option<String>)> = Vec::new();
                         for seen in &seen_events {
                             if let Event::Attached { device, mode: UsbMode::Normal } = seen {
                                 // Apple's restore ramdisk (the ramdisk route) is not iOS.
@@ -1283,6 +1334,9 @@ impl<O: Observer> Driver<O> {
                             if let Event::Attached { device, mode: UsbMode::Installed } = seen {
                                 if let Some(at) = watcher.location(&device.id) {
                                     self.linux_at.insert(device.id.clone(), at.to_owned());
+                                    // What it calls itself on USB ("Debian").
+                                    let name = named.iter().find(|usb| usb.location == at).and_then(|usb| usb.product.as_deref()).map(str::trim).filter(|name| !name.is_empty());
+                                    runs.push((device.id.clone(), name.map(str::to_owned)));
                                 }
                             }
                         }
@@ -1446,7 +1500,15 @@ impl<O: Observer> Driver<O> {
                                     let _ = self.jobs.send(Job::Open { usb: Box::new(usb.clone()), device: device.clone() });
                                 }
                             }
+                            // A Linux of ours runs on it: what it is called.
+                            let ran = match &event {
+                                Event::Attached { device, mode: UsbMode::Installed } => runs.iter().find(|(id, _)| *id == device.id).map(|(_, name)| name.clone()),
+                                _ => None,
+                            };
                             flow = self.feed(flow, event);
+                            if let Some(name) = ran.filter(|name| *name != flow.runs && flow.ctx().at == Some(UsbMode::Installed)) {
+                                flow = self.feed(flow, Event::Runs(name));
+                            }
                         }
                     }
                     Err(e) => {

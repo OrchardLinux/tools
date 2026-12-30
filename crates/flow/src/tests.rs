@@ -5120,3 +5120,103 @@ fn the_buttons_alone_count_down_in_the_flow() {
     assert!(!flow.hand_waits());
     assert!(step(app, flow, Event::Continue).0.hand.is_none());
 }
+
+// ---- A running Linux that wants its password ----
+
+/// `orchard dfu enter` (or a launch of another entry) on a running Debian,
+/// by a program that asks: the round, its restart sent, the name known.
+fn from_linux() -> Flow {
+    let options = Options { stop_in_dfu: true, wait_for_start: true, asks_linux_password: true, ..Options::default() };
+    let flow = Flow { options, ..Flow::new() };
+    let (flow, e) = steps_in(App::Launcher, flow, vec![seen(ipad6(), UsbMode::Installed), Event::Runs(Some("Debian".into())), Event::Continue]);
+    // The command line's Start (Enter) is the press for the restart.
+    assert!(!e.iter().any(|e| matches!(e, Effect::RestartLinuxIntoRecovery(_))), "{e:?}");
+    assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), awaits_start: true, .. }), "{:?}", flow.state);
+    let (flow, e) = step(App::Launcher, flow, Event::Continue);
+    assert_eq!(e, vec![Effect::RestartLinuxIntoRecovery(ipad6().id)]);
+    flow
+}
+
+#[test]
+fn a_running_linux_is_asked_for_its_password_before_it_restarts_into_recovery_mode() {
+    let app = App::Launcher;
+    let flow = from_linux();
+    assert_eq!(flow.runs.as_deref(), Some("Debian"));
+    assert!(flow.linux_password.is_none());
+    // It wants its user's password: asked over the round's screen.
+    let (flow, e) = step(app, flow, Event::LinuxNeedsPassword { user: Some("tablet".into()) });
+    assert!(e.is_empty());
+    assert_eq!(flow.linux_password, Some(LinuxPassword { user: Some("tablet".into()), ..LinuxPassword::default() }));
+    assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), .. }));
+    // Enter on nothing sends nothing.
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert!(e.is_empty() && !flow.linux_password.as_ref().unwrap().busy);
+    // Typed and sent: tried on the device, once.
+    let (flow, e) = steps_in(app, flow, vec![Event::EditLinuxPassword("wrong".into()), Event::Continue]);
+    assert_eq!(e, vec![Effect::RestartLinuxWithPassword { id: ipad6().id, password: "wrong".into() }]);
+    assert!(flow.linux_password.as_ref().unwrap().busy);
+    let (flow, e) = steps_in(app, flow, vec![Event::EditLinuxPassword("other".into()), Event::Continue]);
+    assert!(e.is_empty(), "one try at a time: {e:?}");
+    // Not the one: asked again, emptied, with why.
+    let (flow, _) = step(app, flow, Event::LinuxPasswordRefused);
+    assert_eq!(flow.linux_password, Some(LinuxPassword { user: Some("tablet".into()), problem: Some(NOT_THE_PASSWORD.into()), ..LinuxPassword::default() }));
+    let (flow, e) = steps_in(app, flow, vec![Event::EditLinuxPassword("secret".into()), Event::Continue]);
+    assert_eq!(e, vec![Effect::RestartLinuxWithPassword { id: ipad6().id, password: "secret".into() }]);
+    assert!(flow.linux_password.as_ref().unwrap().problem.is_none());
+    // It restarts: off USB the question is gone, and in recovery mode the
+    // guided run takes over as from iOS.
+    let (flow, _) = step(app, flow, Event::Detached { id: ipad6().id });
+    assert!(flow.linux_password.is_none());
+    let (flow, e) = step(app, flow, recovery(ipad6()));
+    assert!(e.contains(&Effect::PrepareRecovery(ipad6().id)) && flow.state.recovery().is_some(), "{e:?}");
+    assert_eq!(flow.runs, None, "it no longer runs Debian");
+    // The password never shows in what is logged.
+    let said = format!("{:?} {:?}", Event::EditLinuxPassword("hunter2-pass".into()), Effect::RestartLinuxWithPassword { id: ipad6().id, password: "hunter2-pass".into() });
+    assert!(!said.contains("hunter2"), "{said}");
+}
+
+#[test]
+fn a_linux_that_refuses_or_is_not_asked_leaves_the_round_to_the_buttons() {
+    let app = App::Launcher;
+    // Esc at the question: the round's screen again; Start tries once more.
+    let (flow, _) = steps_in(app, from_linux(), vec![Event::LinuxNeedsPassword { user: None }, Event::Cancel]);
+    assert!(flow.linux_password.is_none());
+    assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), awaits_start: true, by_hand: false, .. }), "{:?}", flow.state);
+    let (_, e) = step(app, flow.clone(), Event::Continue);
+    assert_eq!(e, vec![Effect::RestartLinuxIntoRecovery(ipad6().id)]);
+    // "Buttons only" there: the by-hand steps, nothing sent to the device,
+    // and their countdown on Start.
+    let (hand, e) = steps_in(app, flow.clone(), vec![Event::SetOptions(Options { skip_recovery: true, ..flow.options.clone() }), Event::Continue]);
+    assert!(e.is_empty(), "{e:?}");
+    assert!(matches!(hand.state, State::DfuAgain { by_hand: true, awaits_start: false, .. }) && hand.hand_waits(), "{:?}", hand.state);
+    assert!(hand.options.asks_linux_password, "the program's, whatever the Options say");
+    // It doesn't answer: said, and Start tries again (as before).
+    let (silent, _) = step(app, from_linux(), Event::RecoveryFailed("the device is on USB, but SSH to it did not get in".into()));
+    assert!(silent.enter_problem.is_some() && silent.linux_refusal.is_none());
+    assert!(matches!(silent.state, State::DfuAgain { awaits_start: true, by_hand: false, .. }), "{:?}", silent.state);
+    // The reason stays while it still runs Linux, whatever else comes.
+    let (silent, _) = step(app, silent, seen(ipad6(), UsbMode::Installed));
+    assert!(silent.enter_problem.is_some());
+    // It refuses this computer altogether (no key signs in, sudo says no
+    // whatever the password, the restart doesn't go): the buttons do it.
+    for (refusal, text) in [
+        (LinuxRefusal::SignIn, "This computer can't sign in to Debian, so the buttons restart it."),
+        (LinuxRefusal::NotAllowed, "Debian doesn't let this computer restart it, so the buttons do."),
+        (LinuxRefusal::Restart, "Debian couldn't restart into recovery, so the buttons do it."),
+    ] {
+        let (flow, e) = steps_in(app, from_linux(), vec![Event::LinuxNeedsPassword { user: None }, Event::LinuxRefused(refusal, "tablet is not in the sudoers file".into())]);
+        assert!(e.is_empty());
+        assert!(matches!(flow.state, State::DfuAgain { by_hand: true, awaits_start: false, seen: Some(UsbMode::Installed), .. }), "{:?}", flow.state);
+        assert_eq!((flow.linux_refusal, flow.enter_problem.as_deref()), (Some(refusal), Some("tablet is not in the sudoers file")));
+        assert!(flow.linux_password.is_none() && flow.hand_waits());
+        assert_eq!(linux_refusal_text(refusal, flow.runs.as_deref().unwrap()), text);
+        // With the buttons: off USB, then DFU mode, where the round ends.
+        let (flow, _) = steps_in(app, flow, vec![Event::Detached { id: ipad6().id }]);
+        assert!(flow.linux_refusal.is_none() && flow.enter_problem.is_none());
+        let (flow, _) = step(app, flow, dfu(ipad6()));
+        assert!(matches!(flow.state, State::Found { mode: UsbMode::Dfu, .. }), "{:?}", flow.state);
+    }
+    // Nothing of it without a round from a running Linux.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::LinuxNeedsPassword { user: None }, Event::LinuxRefused(LinuxRefusal::SignIn, "no".into())]);
+    assert!(flow.linux_password.is_none() && flow.linux_refusal.is_none() && matches!(flow.state, State::Found { .. }));
+}

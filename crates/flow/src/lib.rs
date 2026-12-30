@@ -1303,6 +1303,19 @@ pub enum Event {
     StartsByItself { picker: bool },
     /// A command to the device in recovery mode didn't go through, with why.
     RecoveryFailed(String),
+    /// What the running Linux of ours calls itself on USB ("Debian"), for
+    /// the device the flow is about; None once it runs something else.
+    Runs(Option<String>),
+    /// The running Linux wants its user's password before it restarts
+    /// into recovery mode (`user`; None: it doesn't say whose).
+    LinuxNeedsPassword { user: Option<String> },
+    /// The person typed it.
+    EditLinuxPassword(Secret),
+    /// It is not the password.
+    LinuxPasswordRefused,
+    /// The running Linux can't be restarted by this computer at all, with
+    /// what it said: the buttons do it.
+    LinuxRefused(LinuxRefusal, String),
     // The helper app (Dopamine, Amethyst)
     /// Signing the helper app needs an Apple sign-in first.
     HelperNeedsSignIn,
@@ -1381,6 +1394,8 @@ pub enum Effect {
     /// Restart a device running Orchard Linux (a RAM payload or an installed
     /// system) into recovery mode: iBoot's auto-boot off, then a restart.
     RestartLinuxIntoRecovery(DeviceId),
+    /// The same, with its user's password, which it asked for.
+    RestartLinuxWithPassword { id: DeviceId, password: Secret },
     /// Sign the helper app and install it on the device running iOS.
     InstallHelper(DeviceId),
     /// The same, also where a copy that is still good should be there: the
@@ -1523,6 +1538,15 @@ pub struct Flow {
     /// Why the device couldn't be sent into recovery mode (locked, or it
     /// hasn't trusted this computer): shown until it gets there.
     pub enter_problem: Option<String>,
+    /// What the running Linux of ours calls itself on USB ([`Event::Runs`]).
+    pub runs: Option<String>,
+    /// The running Linux asks for its user's password before it restarts
+    /// into recovery mode: the question over the round's screen.
+    pub linux_password: Option<LinuxPassword>,
+    /// The running Linux can't be restarted by this computer, and the
+    /// round's by-hand steps took over: why ([`linux_refusal_text`]);
+    /// what it said itself is `enter_problem`.
+    pub linux_refusal: Option<LinuxRefusal>,
     /// tvOS couldn't be reached on a device that enters DFU mode through its
     /// cable (Sequence::Cable): the round shows the power cord steps (out
     /// and back in, the cable connected) until it ends.
@@ -1599,6 +1623,45 @@ pub struct Flow {
     /// form, which opens with it: nobody answers twice, and the command
     /// line, which asks once, goes on with it.
     pub answered: Option<(Device, Account)>,
+}
+
+/// The password a running Linux of ours asks for before this computer may
+/// restart it into recovery mode (sudo's): the question over the round's
+/// screen, as iOS's root password is asked for kDFU.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinuxPassword {
+    /// Whose it is, where the system says.
+    pub user: Option<String>,
+    pub password: Secret,
+    /// Why the last one was not taken.
+    pub problem: Option<String>,
+    /// It is being tried.
+    pub busy: bool,
+}
+
+/// What the password question says when the system didn't take it.
+pub const NOT_THE_PASSWORD: &str = "That's not the password";
+
+/// Why this computer can't restart a running Linux of ours into recovery
+/// mode, so that the buttons do it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxRefusal {
+    /// No key of this computer signs in to it.
+    SignIn,
+    /// It doesn't let its user restart it (sudo refused, whatever the password).
+    NotAllowed,
+    /// The restart itself didn't go (iBoot's settings, the reboot).
+    Restart,
+}
+
+/// What a frontend says of a [`LinuxRefusal`]; `name`: what the system
+/// calls itself ("Debian").
+pub fn linux_refusal_text(refusal: LinuxRefusal, name: &str) -> String {
+    match refusal {
+        LinuxRefusal::SignIn => format!("This computer can't sign in to {name}, so the buttons restart it."),
+        LinuxRefusal::NotAllowed => format!("{name} doesn't let this computer restart it, so the buttons do."),
+        LinuxRefusal::Restart => format!("{name} couldn't restart into recovery, so the buttons do it."),
+    }
 }
 
 /// A system's channel, by the name the system gives it. The name says
@@ -2147,7 +2210,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2554,6 +2617,15 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.options.skip_recovery = false;
     }
     keep_answered(&mut flow, on_form);
+    // What a running Linux asks or refuses belongs to the round that
+    // found it running; its name, to the device while it runs it.
+    if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Installed), .. }) {
+        flow.linux_password = None;
+        flow.linux_refusal = None;
+    }
+    if matches!(flow.state, State::Connect | State::Several { .. }) || flow.ctx().at.is_some_and(|mode| mode != UsbMode::Installed) {
+        flow.runs = None;
+    }
     // The buttons' countdown belongs to the round's by-hand steps.
     if !matches!(flow.state, State::DfuAgain { by_hand: true, recovery: None, .. }) {
         flow.hand = None;
@@ -2897,6 +2969,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             // the start), never the Options.
             let orchard = flow.options.orchard.clone();
             let (wait_for_start, from_proxy, only_room) = (flow.options.wait_for_start, flow.options.from_proxy, flow.options.only_room);
+            let asks_linux_password = flow.options.asks_linux_password;
             flow.options = options.clone();
             flow.options.orchard = orchard;
             // How the program asks, what it starts from and what it is for
@@ -2904,6 +2977,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.options.wait_for_start = wait_for_start;
             flow.options.from_proxy = from_proxy;
             flow.options.only_room = only_room;
+            flow.options.asks_linux_password = asks_linux_password;
             // A helper app (Dopamine, Amethyst), chosen during a round into
             // DFU mode for the split, ends that round (update_plain); any
             // other choice waits for the next step.
@@ -2933,9 +3007,65 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Event::RecoveryFailed(why) if matches!(flow.state, State::DfuAgain { recovery: None, .. }) => {
             flow.power_cord |= matches!(&flow.state, State::DfuAgain { device, seen: Some(UsbMode::Normal), .. } if device.sequence == Sequence::Cable);
             flow.enter_problem = Some(why);
+            flow.linux_password = None;
             // It didn't go: Start again (the device still runs iOS or Linux).
             if let State::DfuAgain { seen: Some(UsbMode::Normal | UsbMode::Installed), awaits_start, .. } = &mut flow.state {
                 *awaits_start = true;
+            }
+            return (flow, out);
+        }
+        Event::Runs(name) => {
+            flow.runs = name;
+            return (flow, out);
+        }
+        // A running Linux of ours wants its user's password before it
+        // restarts into recovery mode: asked over the round's screen.
+        Event::LinuxNeedsPassword { user } => {
+            if matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), recovery: None, .. }) {
+                flow.linux_password = Some(LinuxPassword { user, ..LinuxPassword::default() });
+                flow.enter_problem = None;
+            }
+            return (flow, out);
+        }
+        Event::EditLinuxPassword(password) => {
+            if let Some(asked) = flow.linux_password.as_mut().filter(|asked| !asked.busy) {
+                asked.password = password;
+            }
+            return (flow, out);
+        }
+        Event::Continue if flow.linux_password.is_some() => {
+            let id = flow.state.device().map(|d| d.id.clone());
+            if let (Some(asked), Some(id)) = (flow.linux_password.as_mut().filter(|asked| !asked.busy && !asked.password.is_empty()), id) {
+                asked.busy = true;
+                asked.problem = None;
+                out.push(Effect::RestartLinuxWithPassword { id, password: asked.password.clone() });
+            }
+            return (flow, out);
+        }
+        Event::LinuxPasswordRefused => {
+            if let Some(asked) = flow.linux_password.as_mut() {
+                *asked = LinuxPassword { user: asked.user.take(), problem: Some(NOT_THE_PASSWORD.to_owned()), ..LinuxPassword::default() };
+            }
+            return (flow, out);
+        }
+        // Not asked after all (Esc): the round's screen again, where Start
+        // tries once more and the buttons are the other way.
+        Event::Cancel if flow.linux_password.is_some() => {
+            flow.linux_password = None;
+            if let State::DfuAgain { awaits_start, started, .. } = &mut flow.state {
+                *awaits_start = true;
+                *started = false;
+            }
+            return (flow, out);
+        }
+        // It can't be restarted from here at all: the buttons do it, and
+        // the round shows their steps with why.
+        Event::LinuxRefused(refusal, why) => {
+            if let State::DfuAgain { seen: Some(UsbMode::Installed), recovery: None, awaits_start, by_hand, started, .. } = &mut flow.state {
+                (*awaits_start, *by_hand, *started) = (false, true, false);
+                flow.linux_password = None;
+                flow.linux_refusal = Some(refusal);
+                flow.enter_problem = Some(why);
             }
             return (flow, out);
         }
@@ -3451,7 +3581,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.start_problem = None;
         flow.power_cord = false;
     }
-    if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Normal), .. }) {
+    if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Normal | UsbMode::Installed), .. }) {
         flow.enter_problem = None;
     }
     // The tool's attempts and log belong to the start under way, and stay
@@ -4720,7 +4850,9 @@ fn round(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>, go: bool) -
         Some(UsbMode::Normal) if go && ctx.options.skip_recovery => (Vec::new(), true),
         Some(UsbMode::Normal) if go => (vec![Effect::EnterRecovery(id)], false),
         // Only `orchard dfu enter` and a launch of another entry go on
-        // from Linux (rules::found).
+        // from Linux (rules::found). "Buttons only" chosen on the round's
+        // screen: its steps, as from iOS.
+        Some(UsbMode::Installed) if go && ctx.options.skip_recovery => (Vec::new(), true),
         Some(UsbMode::Installed) if go => (vec![Effect::RestartLinuxIntoRecovery(id)], false),
         _ => (Vec::new(), false),
     };
