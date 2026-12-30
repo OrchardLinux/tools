@@ -311,8 +311,7 @@ fn before(ui: &Ui, unit: &Unit, args: &InstallArgs, (name, space): (&str, Space)
     if !resizable && !erasable {
         return Ok((Next::Install, Agreed::No));
     }
-    ui.now("Reading the storage");
-    if let Some(layout) = listed(unit, args) {
+    if let Some(layout) = listed(ui, unit, args) {
         if let Some(place) = Place::of(&layout, &unit.os, name).filter(|_| layout.goes_in(&space)) {
             let place = Place { resizable, erasable, ..place };
             loop {
@@ -372,13 +371,20 @@ fn wishes(os: &str, name: &str, resizable: bool, erasable: bool) -> (Vec<(String
     ways.into_iter().unzip()
 }
 
-/// The storage as a Linux of ours that runs on the device lists it.
-fn listed(unit: &Unit, args: &InstallArgs) -> Option<Layout> {
+/// The storage as a Linux of ours that runs on the device lists it. Its own
+/// system tells nothing of it, so nothing is said to be read there.
+fn listed(ui: &Ui, unit: &Unit, args: &InstallArgs) -> Option<Layout> {
+    const READING: &str = "Reading the storage";
     if let Some(case) = args.demo {
+        if case != DemoInstall::Existing {
+            return None;
+        }
+        ui.now(READING);
         std::thread::sleep(Duration::from_secs(1));
-        return (case == DemoInstall::Existing).then(orchard_runtime::demo::storage).flatten();
+        return orchard_runtime::demo::storage();
     }
     let usb = &unit.found.as_ref().filter(|found| found.usb.mode == Mode::Linux && found.usb.system == Some(System::Installed))?.usb;
+    ui.now(READING);
     let store = orchard_cache::store::Store::open(unit.global.cache.as_deref()).ok()?;
     let one = orchard_device::select::Selector { location: Some(usb.location.clone()), ..Default::default() };
     orchard_runtime::storage_now::of_linux(store.dir(), &one).inspect_err(|e| orchard_cache::note!("the storage as it runs: {e}")).ok()
