@@ -116,12 +116,17 @@ the release. Each file is checked before it is used.
    that has no account for the installer to set (its release says
    `account = false`: Android asks its owner on the device) is asked none of
    this. Where the system's way in is USB debugging (`access = "adb"`),
-   `--ssh`, also spelled `--usb-debugging`, allows that from this computer,
-   with its adb key (`~/.android/adbkey`, made if adb hasn't yet).
+   `--usb-debugging` allows that from this computer, with its adb key
+   (`~/.android/adbkey`, made if adb hasn't yet); `--ssh` means the same
+   there, and `--no-ssh` doesn't allow it and doesn't ask. For a system
+   whose way in is SSH, `--usb-debugging` is refused with the way it has.
 6. **Writing.** The system is written and finished on the device, which then
    starts it. A system that brings its own kernel (`base = "none"`) is
    installed and not started: the device restarts, and `orchard launch`
    starts the system. It can't be installed into a disk file (`--disk`).
+   A release with any of these keys (`boards`, `base = "none"`,
+   `account = false`, `access`) says `schema = 3`; one that says them under
+   schema 2 is refused.
 
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.

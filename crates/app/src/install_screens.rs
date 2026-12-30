@@ -112,7 +112,7 @@ fn ssh_row(account: &Account, adb: bool, cx: &mut Context<Installer>) -> impl In
 /// 3.2i: what "Allow SSH from this computer" does.
 pub fn ssh_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
     // The same for USB debugging: what it adds, and no command to show.
-    if installer.adb {
+    if installer.adb() {
         return crate::screens::dialog(480.)
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("USB debugging from this computer"))
             .child(crate::screens::paragraph(format!(
@@ -1301,7 +1301,7 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
             form.child(row("Lock screen PIN", secret(inputs, 2, cx), false)).child(row("Repeat PIN", secret(inputs, 3, cx), false))
         });
     // A system without an account here: no form, and nothing typed counts.
-    let none = installer.no_account;
+    let none = installer.no_account();
     let valid = account.valid() || none;
     // The device is ready and a file of the system isn't: Install stays off.
     let downloading = installer.flow.downloading();
@@ -1364,7 +1364,7 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
         )
         .when(!none, |d| d.child(form))
         // This computer's way in: SSH for the account, or USB debugging.
-        .when(!none || installer.adb, |d| d.child(ssh_row(account, installer.adb, cx)))
+        .when(!none || installer.adb(), |d| d.child(ssh_row(account, installer.adb(), cx)))
         // The hint beside the button, well apart from it.
         .child(
             div()
@@ -1935,8 +1935,9 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         State::Starting { .. } => {
             let took = crate::install_took();
             // Nothing of a system with its own kernel runs yet: no sign-in to name.
-            let own_kernel = installer.own_kernel;
-            let ssh = (installer.ssh_chosen && !own_kernel).then(|| orchard_flow::ssh_command(&installer.username, installer.flow.ssh_name.as_deref()));
+            let own_kernel = installer.own_kernel();
+            // (USB debugging has no sign-in to name: adb finds the device itself.)
+            let ssh = (installer.ssh_chosen && !own_kernel && !installer.adb()).then(|| orchard_flow::ssh_command(&installer.username, installer.flow.ssh_name.as_deref()));
             starting(took, installer.flow.system_ready, installer.flow.whole_ipad, ssh, own_kernel, cx).into_any_element()
         }
         _ => return None,

@@ -77,12 +77,15 @@ pub struct InstallArgs {
     /// Enter: the buttons are held by a person
     #[arg(long)]
     pub yes: bool,
-    /// Allow SSH from this computer (import its keys); for a system whose
-    /// way in is USB debugging (Android), that, with this computer's adb key
-    #[arg(long, visible_alias = "usb-debugging")]
+    /// Allow SSH from this computer (import its keys)
+    #[arg(long)]
     pub ssh: bool,
-    /// Don't allow SSH and don't ask
+    /// Allow USB debugging from this computer (with its adb key), for a
+    /// system whose way in that is (Android)
     #[arg(long, conflicts_with = "ssh")]
+    pub usb_debugging: bool,
+    /// Don't allow SSH or USB debugging and don't ask
+    #[arg(long, conflicts_with_all = ["ssh", "usb_debugging"])]
     pub no_ssh: bool,
     /// The account's password: a file, or - for the first line of stdin; asked when not given
     #[arg(long)]
@@ -2987,6 +2990,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     out.term.line(vec![s("Orchard Installer", TITLE), s(" · ", MUTED), s(format!("{name} {}", release.version), BLUE)]);
     // A disk file's system is started from the file by the install's own
     // kernel; a system that brings its kernel can't be.
+    // --usb-debugging names a way in: a system with another one doesn't take it for its own.
+    if args.usb_debugging && release.access != Access::Adb {
+        let why = wrong_way(&name);
+        out.fail(&why);
+        return finish(&mut out, Exit::Failed, "usage", &why);
+    }
     if release.finishes_itself() && args.disk.is_some() {
         let why = format!("{name} brings its own kernel, which a disk file on this computer can't start. Install it on the device.");
         out.fail(&why);
@@ -3954,6 +3963,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 let mut done = installed_record(&installed.name, &installed.version, kernel.as_ref());
                 done["event"] = json!("done");
                 done["installed_in"] = json!(took);
+                // (USB debugging has no sign-in to name: adb finds the device itself.)
+                let by_adb = release.access == Access::Adb;
+                let (ssh_chosen, adb_chosen) = (ssh_chosen && !by_adb, ssh_chosen && by_adb);
+                if by_adb {
+                    done["usb_debugging"] = json!(adb_chosen);
+                }
                 done["ssh"] = json!(ssh_chosen.then(|| flow.ssh_name.clone().unwrap_or_else(|| format!("{user}@{}", orchard_flow::USB_ADDRESS))));
                 out.event(done);
                 if installed_at.is_some() {
@@ -4015,6 +4030,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. } => {}
         }
     }
+}
+
+/// What --usb-debugging gets from a system whose way in is SSH.
+pub fn wrong_way(name: &str) -> String {
+    format!("--usb-debugging: {name} lets this computer in by SSH, not by USB debugging. Use --ssh.")
 }
 
 /// Under 12.3's "Starting it again later": what a restart does, and the way
@@ -4157,7 +4177,7 @@ fn make_account(out: &mut Out, user: &str, password: Option<String>, pin: Option
 /// in that is (`access = "adb"`), USB debugging with its adb key. From
 /// --ssh and --no-ssh, else asked on a terminal.
 fn this_computer_in(out: &mut Out, args: &InstallArgs, access: Access, user: &str, ssh_name: Option<&str>, follow: &mut Option<&mut dyn FnMut(&mut Out) -> Follow>) -> Result<bool, Stop> {
-    if args.ssh {
+    if args.ssh || args.usb_debugging {
         return Ok(true);
     }
     if args.no_ssh || !out.term.tty {

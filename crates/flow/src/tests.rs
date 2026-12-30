@@ -4449,6 +4449,87 @@ fn a_system_with_its_own_kernel_is_not_for_a_disk_file() {
     assert!(matches!(flow.state, State::Found { .. }), "{:?}", flow.state);
 }
 
+fn android() -> ReleaseInfo {
+    ReleaseInfo { no_account: true, access: WayIn::Adb, own_kernel: true, ..release_of("Android") }
+}
+
+/// The account form on `layout`, as the install system read it.
+fn form_on(layout: Layout) -> Flow {
+    let s = run(App::Installer, State::start(), vec![dfu(ipad6()), Event::Skip, Event::ConfirmSkip]).0;
+    let (s, _) = update(App::Installer, s, Event::EnvReady { layout });
+    Flow { state: s, ..Flow::new() }
+}
+
+fn account_of(flow: &Flow) -> Account {
+    match &flow.state {
+        State::CreateAccount { account, .. } | State::ConfirmErase { account, .. } => account.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Without an account the erase is still asked, and only Approve approves.
+#[test]
+fn a_no_account_install_still_asks_for_the_erase() {
+    let mut flow = form_on(split_before());
+    flow.release = Some(android());
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::Timeout, Event::Continue]);
+    assert!(matches!(flow.state, State::ConfirmErase { approved: false, .. }) && !writes(&e), "{:?} {e:?}", flow.state);
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::Continue, Event::EditAccount(Account { none: true, ssh: true, ..Account::default() }), Event::Continue]);
+    assert!(matches!(flow.state, State::ConfirmErase { approved: false, .. }) && !writes(&e), "{:?} {e:?}", flow.state);
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::Approve(true), Event::Continue]);
+    assert!(matches!(flow.state, State::Installing { .. }), "{:?}", flow.state);
+    // (It starts once the files are there; the account it starts with is none.)
+    let starts = e.iter().find_map(|e| if let Effect::StartInstall(a) = e { Some(a.clone()) } else { None }).or(flow.start_waiting.clone());
+    assert!(starts.is_some_and(|account| account.none), "{e:?}");
+}
+
+/// "No account" is the release's, both ways: read for a system that has
+/// one, after a system that has none, the account is no longer none, in
+/// the form and in what is kept for the device, and nothing installs
+/// without it.
+#[test]
+fn no_account_ends_with_the_release_that_said_it() {
+    let mut flow = form_on(installed_layout());
+    flow.release = Some(android());
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::Timeout]);
+    assert!(account_of(&flow).none && flow.answered.as_ref().is_some_and(|(_, account)| account.none));
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::Release(release_of("Omarchy A"))]);
+    let account = account_of(&flow);
+    assert!(!account.none && !account.valid(), "{account:?}");
+    assert!(flow.answered.as_ref().is_none_or(|(_, account)| !account.none));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(!e.iter().any(|e| matches!(e, Effect::StartInstall(_))) && matches!(flow.state, State::CreateAccount { .. }), "{:?} {e:?}", flow.state);
+}
+
+/// No frontend can say "none" for a release that has an account.
+#[test]
+fn a_frontend_cant_say_none_for_a_release_with_an_account() {
+    let mut flow = form_on(installed_layout());
+    flow.release = Some(release_of("Omarchy A"));
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::EditAccount(Account { none: true, ..Account::default() }), Event::Continue]);
+    assert!(!account_of(&flow).none);
+    assert!(!e.iter().any(|e| matches!(e, Effect::StartInstall(_))), "{e:?}");
+    // Nor without a release read at all.
+    let (flow, e) = steps_in(App::Installer, form_on(installed_layout()), vec![Event::EditAccount(Account { none: true, ..Account::default() }), Event::Continue]);
+    assert!(!account_of(&flow).none && !e.iter().any(|e| matches!(e, Effect::StartInstall(_))), "{e:?}");
+}
+
+/// For a system without an account the flow's account is one thing only,
+/// whatever a frontend sends: none, with the answer for this computer's
+/// way in. A frontend that compares what it would send with it comes to
+/// rest.
+#[test]
+fn the_account_of_a_no_account_system_is_one_thing_whatever_is_sent() {
+    let mut flow = form_on(installed_layout());
+    flow.release = Some(android());
+    let typed = Account { username: "user".into(), password: "typed".into(), ssh: true, none: true, ..Account::default() };
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::EditAccount(typed)]);
+    let held = account_of(&flow);
+    assert_eq!(held, Account { ssh: true, none: true, ..Account::default() });
+    let (flow, _) = steps_in(App::Installer, flow, vec![Event::EditAccount(held.clone())]);
+    assert_eq!(account_of(&flow), held);
+}
+
 // ---- What the command line does without asking ----
 
 fn terminal() -> Options {

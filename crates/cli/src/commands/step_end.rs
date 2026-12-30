@@ -83,7 +83,12 @@ fn installed(cx: &Cx, device: &orchard_flow::Device, name: &str) -> Step {
     // A system with its own kernel is written, not started: the device
     // restarts into its own system, and a launch starts the new one.
     if flow.release.as_ref().is_some_and(|release| release.own_kernel) {
-        return end(Close { commands: vec![("Start it", "orchard launch".to_owned())], note: cx.says(OWN_KERNEL_RESTARTS), ..Close::default() });
+        // Where the device restarts to: into the system by itself, into
+        // recovery mode where its own system was erased, else into its own.
+        let own = orchard_flow::starts_by_itself(model, name);
+        let commands = if own.is_none() { vec![("Start it", "orchard launch".to_owned())] } else { Vec::new() };
+        let note = own.unwrap_or_else(|| cx.says(if flow.whole_ipad { orchard_flow::RESTART_WITHOUT_IPADOS } else { OWN_KERNEL_RESTARTS }));
+        return end(Close { commands, note, ..Close::default() });
     }
     // The system says when it is up, where its release has it do so.
     let listens = flow.release.as_ref().is_some_and(|release| release.ready) && cx.program.ready > 0;
@@ -133,6 +138,19 @@ mod tests {
         let Some(End::Done(close)) = &step.end else { panic!("{step:?}") };
         assert_eq!(close.commands, [("Start it", "orchard launch".to_owned())]);
         assert_eq!((close.says.as_str(), close.note.as_str(), &close.warns), ("", "Your iPad restarts into iPadOS.", &None));
+    }
+
+    /// Its own system erased for it: the restart leads into recovery mode,
+    /// not into a system that is gone.
+    #[test]
+    fn an_own_kernel_after_erasing_ipados_restarts_into_recovery_mode() {
+        let mut flow = flow(State::Starting { device: device(), title: "Android".into() });
+        flow.release = Some(orchard_flow::ReleaseInfo { name: "Android".into(), own_kernel: true, ..Default::default() });
+        flow.whole_ipad = true;
+        let step = view(&flow, &program(App::Installer), &Local::default());
+        let Some(End::Done(close)) = &step.end else { panic!("{step:?}") };
+        assert_eq!(close.note, "Without iPadOS, your iPad comes up in recovery mode after a restart.");
+        assert_eq!(close.commands, [("Start it", "orchard launch".to_owned())]);
     }
 
     /// SSH's sign-in is named only where SSH is the system's way in.

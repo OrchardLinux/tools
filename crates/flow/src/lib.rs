@@ -3308,6 +3308,9 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     settle_quiet(&mut flow, &mut effects);
     asked_for(app, &mut flow, &mut effects);
+    // (Before, so that what is kept is the release's; after, so that what
+    // was kept under another release comes back as this one's.)
+    no_account(&mut flow);
     keep_answered(&mut flow, on_form);
     no_account(&mut flow);
     // What a running Linux asks or refuses belongs to the round that
@@ -3407,17 +3410,23 @@ fn keep_answered(flow: &mut Flow, on_form: bool) {
     }
 }
 
-/// A system without an account for the installer to set: the flow's
-/// account says so by itself, whatever opened the form or was typed into
-/// it, so nobody answers what isn't asked.
+/// The account is none exactly where the release read has none, whatever
+/// opened the form, was typed into it, was sent by a frontend or was kept
+/// for the device from another release: for a system without an account
+/// it is `none` with only the answer for this computer's way in, so nobody
+/// answers what isn't asked; for any other it is never `none`, so nothing
+/// installs without the account the system asks for.
 fn no_account(flow: &mut Flow) {
-    if !flow.release.as_ref().is_some_and(|release| release.no_account) {
-        return;
-    }
+    let none = flow.release.as_ref().is_some_and(|release| release.no_account);
+    let bind = |account: &mut Account| match none {
+        true => *account = Account { ssh: account.ssh, none: true, ..Account::default() },
+        false => account.none = false,
+    };
     if let State::CreateAccount { account, .. } | State::ConfirmErase { account, .. } = &mut flow.state {
-        if !account.none {
-            *account = Account { ssh: account.ssh, none: true, ..Account::default() };
-        }
+        bind(account);
+    }
+    if let Some((_, account)) = &mut flow.answered {
+        bind(account);
     }
 }
 

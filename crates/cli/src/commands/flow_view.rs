@@ -64,6 +64,8 @@ pub struct Answers {
     pub password: Option<String>,
     pub pin: Option<String>,
     pub ssh: Option<bool>,
+    /// --usb-debugging: the yes above was said for that way in.
+    pub usb_debugging: bool,
     /// --disk.
     pub disk: bool,
     /// --device BOARD, for a board USB shows only in its download mode.
@@ -593,6 +595,10 @@ fn screen(cx: &Cx) -> Step {
             return Step::waiting("dfu allow", step_device::ALLOWING);
         }
         return Step::ends(End::Reached(format!("{} is in DFU mode", short(device))));
+    }
+    // --usb-debugging for a system whose way in is SSH: said once its release is read.
+    if let Some(step) = step_account::wrong_way(cx) {
+        return step;
     }
     // The account is typed while the device starts, whatever that takes.
     if let Some(step) = step_account::asking(cx) {

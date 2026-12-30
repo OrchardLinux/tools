@@ -145,9 +145,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   bring its own kernel (it is then installed, not started: the device
   restarts, and `orchard launch` starts it), and have no account for the
   installer to set, so nothing is asked. Where the system's way in is USB
-  debugging, `--ssh` (also `--usb-debugging`) and the question in its place
-  allow it from this computer, with this computer's adb key (with vgs499p,
-  from lineage-idevice).
+  debugging, `--usb-debugging` and the question in its place allow it from
+  this computer, with this computer's adb key. Such a release says
+  `schema = 3`, so installers from before this one end with "this installer
+  is out of date" instead of installing it as a Linux (with vgs499p, from
+  lineage-idevice).
 - Run logs and the logs of the tools Orchard runs no longer contain your
   Apple ID, its password or the code Apple sends, nor the password and PIN
   you choose for the installed system or iOS's root password. They are

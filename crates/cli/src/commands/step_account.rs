@@ -51,6 +51,13 @@ fn account_step(cx: &Cx) -> Option<Ask> {
     Some(Ask::Account { known: known(cx), needs: meanwhile(cx) })
 }
 
+/// --usb-debugging names a way in: a system with another one doesn't take
+/// it for its own, and the run ends before anything is done.
+pub fn wrong_way(cx: &Cx) -> Option<Step> {
+    let release = cx.flow.release.as_ref().filter(|_| cx.installer() && cx.program.answers.usb_debugging)?;
+    (release.access != orchard_flow::WayIn::Adb).then(|| Step::fails(Error::new(Code::InvalidInput, super::install::wrong_way(&release.name))))
+}
+
 /// The account's form, where it is the step: from the moment the start
 /// goes on by itself until it is answered, also through a start that
 /// failed meanwhile.
@@ -310,6 +317,20 @@ mod tests {
         let step = view(&of(WayIn::Adb), &Program { answers, ..program(App::Installer) }, &Local::default());
         assert_eq!(step.ask, Ask::Nothing);
         assert!(step.said.iter().any(|said| matches!(&said.what, What::Answered(title, answer) if title == "USB debugging" && answer == "No USB debugging")), "{step:?}");
+    }
+
+    /// --usb-debugging on a system whose way in is SSH is refused with the
+    /// way it has; on one whose way in it is, it is the answer.
+    #[test]
+    fn usb_debugging_is_not_taken_for_ssh() {
+        let answers = || Answers { usb_debugging: true, ssh: Some(true), password: Some("correct horse".into()), pin: Some("123456".into()), ..Default::default() };
+        let step = view(&starting(), &Program { answers: answers(), ..program(App::Installer) }, &Local::default());
+        let Some(super::super::flow_view::End::Failed(error)) = &step.end else { panic!("{step:?}") };
+        assert_eq!(error.message, "--usb-debugging: Omarchy A lets this computer in by SSH, not by USB debugging. Use --ssh.");
+        let mut adb = starting();
+        adb.release.as_mut().unwrap().access = orchard_flow::WayIn::Adb;
+        let step = view(&adb, &Program { answers: answers(), ..program(App::Installer) }, &Local::default());
+        assert!(matches!(&step.send[..], [Event::EditAccount(account)] if account.ssh), "{step:?}");
     }
 
     #[test]

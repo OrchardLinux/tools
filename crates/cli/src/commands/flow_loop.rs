@@ -1058,7 +1058,8 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
             apple_password,
             password: given.password.clone(),
             pin: given.pin.clone(),
-            ssh: if args.ssh { Some(true) } else if args.no_ssh { Some(false) } else { None },
+            ssh: if args.ssh || args.usb_debugging { Some(true) } else if args.no_ssh { Some(false) } else { None },
+            usb_debugging: args.usb_debugging,
             disk: args.disk.is_some(),
             // The scripted stick is the one named.
             board: global.device.board.clone().or_else(|| (args.demo == Some(crate::args::DemoInstall::Firetv)).then(|| "tank".to_owned())),

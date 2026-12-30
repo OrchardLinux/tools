@@ -223,6 +223,32 @@ const IN_PLACE_UNSUPPORTED: &str = "This system's install tools can't install in
 const OWN_FINISH: &str = "own-finish";
 const OWN_FINISH_UNSUPPORTED: &str = "This Orchard build's install tools can't install a system that brings its own kernel. Nothing was changed; a newer Orchard build can.";
 /// Why a whole-disk install stops on an install system without `erase`.
+/// Why an install stops on an account that isn't the release's: none for a
+/// system that has one, one for a system that has none, or an incomplete
+/// one. The flow lets none of them through; this is the last check before
+/// the plan.
+const ACCOUNT_NOT_THE_RELEASES: &str = "The account isn't the one this system asks for. Nothing was changed; start the install again.";
+/// Why an install stops where this computer's adb key can't be read or made.
+const NO_ADB_KEY: &str = "USB debugging can't be allowed from this computer. Nothing was changed.";
+/// Why an install onto a whole eMMC stops for a system with its own kernel
+/// or with USB debugging: that install finishes the root with Orchard's
+/// program on this computer's side and knows neither.
+fn emmc_unsupported(system: &str) -> String {
+    format!("{system} can't be installed on this device yet: it brings its own kernel or takes USB debugging, which the install onto a whole storage doesn't set up. Nothing was changed.")
+}
+
+/// Whether a refusal with this message came before anything was written
+/// or planned.
+fn untouched(message: &str) -> bool {
+    [WHOLE_DISK_UNSUPPORTED, OWN_FINISH_UNSUPPORTED, ACCOUNT_NOT_THE_RELEASES].contains(&message) || message.starts_with(NO_ADB_KEY)
+}
+
+/// The account as the release has it: none exactly where the release has
+/// none, else a complete one.
+fn account_fits(release: &Release, account: &Account) -> bool {
+    account.none == release.no_account && account.valid()
+}
+
 const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
 
 /// An install into a disk file (`--disk`) goes only into that file. The
@@ -610,7 +636,7 @@ impl Worker {
                 }
             }
             // Refused before any plan: nothing was written.
-            Fail::Other(e) if e.message == WHOLE_DISK_UNSUPPORTED => self.send(Event::InstallRefusedUntouched(e.to_string())),
+            Fail::Other(e) if untouched(&e.message) => self.send(Event::InstallRefusedUntouched(e.to_string())),
             e => {
                 orchard_cache::note!("install: {e}");
                 // After a lost session, the first failure is the cause.
@@ -743,6 +769,15 @@ impl Worker {
     /// no longer as it was.
     fn run_emmc(&mut self, account: &Account, written: &mut bool) -> Result<()> {
         let device = self.device.clone().ok_or(Error::new(Code::NotFound, "no device"))?;
+        // This install finishes the root with Orchard's program: a system
+        // with its own, or with USB debugging, is refused before it starts.
+        let release = self.executor.release_for(&device.board)?;
+        if release.finishes_itself() || release.access == crate::release::Access::Adb {
+            return Err(Error::new(Code::Unsupported, emmc_unsupported(&release.name)));
+        }
+        if !account_fits(&release, account) {
+            return Err(Error::new(Code::Refused, ACCOUNT_NOT_THE_RELEASES));
+        }
         let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
         let (executor, events) = (self.executor.clone(), self.events.clone());
         // The plan's account, as any install's: SSH keys only when chosen.
@@ -966,7 +1001,20 @@ impl Worker {
         }
     }
 
+    /// A system that finishes itself needs a receiver that runs its
+    /// program: said when the storage is read, before the account and the
+    /// approval, and again at the plan.
+    fn own_finish_known(&mut self, release: &Release) -> std::result::Result<(), Fail> {
+        if release.finishes_itself() && !self.session()?.info()?.features.iter().any(|f| f == OWN_FINISH) {
+            return Err(Fail::Other(Error::new(Code::Unsupported, OWN_FINISH_UNSUPPORTED)));
+        }
+        Ok(())
+    }
+
     fn inspect(&mut self) -> std::result::Result<(), Fail> {
+        if let Some(release) = self.device.clone().and_then(|device| self.executor.release_for(&device.board).ok()) {
+            self.own_finish_known(&release)?;
+        }
         let value = self.session()?.inspect()?;
         let gpt = Gpt::from_inspect(&value)?;
         check_disk_file(&gpt, self.disk_file())?;
@@ -1097,6 +1145,17 @@ impl Worker {
         };
         let device = self.device.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no device")))?;
         let release = self.executor.release_for(&device.board)?;
+        if !account_fits(&release, account) {
+            orchard_cache::note!("{} install: refused: the account is not the release's (none: {}, the release's: {})", stamp(), account.none, release.no_account);
+            return Err(Fail::Other(Error::new(Code::Refused, ACCOUNT_NOT_THE_RELEASES)));
+        }
+        // This computer's adb key, where USB debugging is the system's way
+        // in and was chosen: read or made before the plan, so that a key
+        // that can't be is said with nothing changed.
+        let adb_key = match release.access == crate::release::Access::Adb && account.ssh {
+            true => Some(crate::adb_key::here().map_err(|e| Fail::Other(Error::new(e.code, format!("{NO_ADB_KEY} ({e})"))))?),
+            false => None,
+        };
         let gpt = self.gpt.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no layout yet")))?;
         let platform = release
             .platform_for(&device.board)
@@ -1111,9 +1170,7 @@ impl Worker {
         // A system that finishes itself: only a receiver that runs its
         // program gets the plan; an older one would look for Python in it.
         if release.finishes_itself() {
-            if !self.session()?.info()?.features.iter().any(|f| f == OWN_FINISH) {
-                return Err(Fail::Other(Error::new(Code::Unsupported, OWN_FINISH_UNSUPPORTED)));
-            }
+            self.own_finish_known(&release)?;
             plan["finish"] = json!("own");
         }
         if !erase.is_empty() {
@@ -1128,8 +1185,8 @@ impl Worker {
         }
         // USB debugging, where that is the system's way in and it was
         // chosen: this computer's adb key, for the system's finishing program.
-        if release.access == crate::release::Access::Adb && account.ssh {
-            plan["usb_debugging"] = json!({"key": crate::adb_key::here()?});
+        if let Some(key) = adb_key {
+            plan["usb_debugging"] = json!({"key": key});
         }
         // The started system says when it is ready (orchard's install step adds that to it).
         if let Some(ready) = release.ready.as_ref().filter(|_| self.disk.is_none()) {

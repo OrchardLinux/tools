@@ -154,21 +154,10 @@ impl Observer for Bridge {
     }
     fn system(&mut self, system: &orchard_runtime::distributions::Distribution) {
         assets::WORDMARK.set(system.wordmark.clone().map(String::into_bytes));
-        // --demo with ORCHARD_DEMO_RELEASE: what the chosen system's release
-        // declares, in the words of the terminal's demo cases ("no-account
-        // usb-debugging own-kernel" is an Android image), to click through
-        // its screens.
-        if let Some(declared) = std::env::var("ORCHARD_DEMO_RELEASE").ok().filter(|_| DEMO.load(std::sync::atomic::Ordering::Relaxed)) {
-            let says = |what: &str| declared.split_whitespace().any(|word| word == what);
-            *SYSTEM_ACCOUNT.lock().unwrap() = Some(SystemAccount { user: "tablet".into(), pin: true, none: says("no-account"), adb: says("usb-debugging"), own_kernel: says("own-kernel") });
-            return;
-        }
         // The account form's defaults from its release, read off this thread.
         std::thread::spawn(|| {
             if let Some(rel) = EXECUTOR.get().and_then(|e| e.release().ok()) {
-                let (own_kernel, adb) = (rel.finishes_itself(), rel.access == orchard_runtime::release::Access::Adb);
-                *SYSTEM_ACCOUNT.lock().unwrap() =
-                    Some(SystemAccount { user: rel.account_user.unwrap_or_else(|| "user".into()), pin: rel.account_pin, none: rel.no_account, adb, own_kernel });
+                *SYSTEM_ACCOUNT.lock().unwrap() = Some((rel.account_user.unwrap_or_else(|| "user".into()), rel.account_pin));
             }
         });
     }
@@ -334,24 +323,27 @@ const APPEAR: f32 = 0.6;
 /// names (`--system`), if any; unset in the launcher and with `--local`.
 static LINK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
-/// What the chosen system's release says for the account screen and the end
-/// of the install, once it was read.
-struct SystemAccount {
-    /// The account user the release creates.
-    user: String,
-    /// It asks for a lock screen PIN.
-    pin: bool,
-    /// It has no account for the installer to set (`account = false`).
-    none: bool,
-    /// "Allow this computer in" is USB debugging (`access = "adb"`).
-    adb: bool,
-    /// It brings its own kernel (`base = "none"`): installed, not started.
-    own_kernel: bool,
-}
-
-static SYSTEM_ACCOUNT: Mutex<Option<SystemAccount>> = Mutex::new(None);
+/// The chosen system's account user and whether it wants a PIN, once its
+/// release was read (the account form's defaults).
+static SYSTEM_ACCOUNT: Mutex<Option<(String, bool)>> = Mutex::new(None);
 
 impl Installer {
+    /// What the chosen system's release declares, as the flow has it: no
+    /// account for the installer to set (`account = false`).
+    pub fn no_account(&self) -> bool {
+        self.flow.release.as_ref().is_some_and(|release| release.no_account)
+    }
+
+    /// "Allow this computer in" is USB debugging (`access = "adb"`).
+    pub fn adb(&self) -> bool {
+        self.flow.release.as_ref().is_some_and(|release| release.access == orchard_flow::WayIn::Adb)
+    }
+
+    /// It brings its own kernel (`base = "none"`): installed, not started.
+    pub fn own_kernel(&self) -> bool {
+        self.flow.release.as_ref().is_some_and(|release| release.own_kernel)
+    }
+
     /// "Orchard", and the system once it is chosen or a link names it.
     fn window_title(&self) -> SharedString {
         if !self.flow.one_app {
@@ -425,12 +417,6 @@ pub struct Installer {
     pub username: SharedString,
     /// The release asks for a lock screen PIN.
     pub pin: bool,
-    /// The system has no account for the installer to set: no form.
-    pub no_account: bool,
-    /// "Allow this computer in" is USB debugging for this system.
-    pub adb: bool,
-    /// The system brings its own kernel: installed, not started.
-    pub own_kernel: bool,
     /// The storage layout last shown, for the screens after the split.
     pub layout: Option<orchard_flow::Layout>,
     /// When the current screen appeared (elapsed times, estimates).
@@ -703,7 +689,7 @@ impl Installer {
         // The password field takes focus as the form opens. gpui drops focus
         // on a field not drawn yet, so ask again until it holds.
         // Without an account there is no field to take it.
-        if self.focus_password && !self.no_account && !screens::dialog_open(self) {
+        if self.focus_password && !self.no_account() && !screens::dialog_open(self) {
             let focus = gpui::Focusable::focus_handle(self.inputs.as_ref().unwrap()[0].read(cx), cx);
             if focus.is_focused(window) {
                 self.focus_password = false;
@@ -713,15 +699,19 @@ impl Installer {
             }
         }
         let texts: Vec<String> = self.inputs.as_ref().unwrap().iter().map(|i| i.read(cx).text().to_string()).collect();
-        let typed = orchard_flow::Account {
-            username: self.username.to_string(),
-            password: texts[0].clone(),
-            password_again: texts[1].clone(),
-            pin: texts[2].clone(),
-            pin_again: texts[3].clone(),
-            ssh: account.ssh,
-            pin_asked: self.pin,
-            none: self.no_account,
+        let typed = match self.no_account() {
+            // Nothing is typed: the flow's account, as the flow holds it.
+            true => orchard_flow::Account { ssh: account.ssh, none: true, ..Default::default() },
+            false => orchard_flow::Account {
+                username: self.username.to_string(),
+                password: texts[0].clone(),
+                password_again: texts[1].clone(),
+                pin: texts[2].clone(),
+                pin_again: texts[3].clone(),
+                ssh: account.ssh,
+                pin_asked: self.pin,
+                none: false,
+            },
         };
         self.ssh_chosen = account.ssh;
         if typed != *account {
@@ -1502,12 +1492,9 @@ pub fn run(app: Kind) {
                             cx.quit();
                         } else if let Some(flow) = next {
                             // The chosen system's account defaults, once its release was read.
-                            if let Some(system) = SYSTEM_ACCOUNT.lock().unwrap().take() {
-                                installer.username = system.user.into();
-                                installer.pin = system.pin;
-                                installer.no_account = system.none;
-                                installer.adb = system.adb;
-                                installer.own_kernel = system.own_kernel;
+                            if let Some((user, pin)) = SYSTEM_ACCOUNT.lock().unwrap().take() {
+                                installer.username = user.into();
+                                installer.pin = pin;
                             }
                             installer.take_flow(flow);
                             cx.notify();
@@ -1568,9 +1555,6 @@ pub fn run(app: Kind) {
                     options_tip: None,
                     ssh_info: false,
                     ssh_chosen: false,
-                    no_account: false,
-                    adb: false,
-                    own_kernel: false,
                     progress: Tween::new(0., 900.),
                     root_focus: cx.focus_handle(),
                     slider_focus: cx.focus_handle().tab_stop(true).tab_index(0),
