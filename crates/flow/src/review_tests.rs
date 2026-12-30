@@ -816,9 +816,6 @@ fn by_hand(flow: &Flow) -> Option<&'static str> {
         State::Found { device, mode, .. } if !rules::found(App::Launcher, &flow.options, device, *mode, false).can_continue => Some("what Found says for this mode"),
         // On its way between two modes, or unplugged: USB says where it is.
         State::DfuAgain { seen: None, .. } => Some("off USB during a round: it shows up again, or is plugged in"),
-        // The helper never starts from pwned DFU mode: restarted with the
-        // buttons, the round takes it up in whatever mode it comes back.
-        State::DfuAgain { seen: Some(UsbMode::PwnedDfu), why, .. } if !why.installs() => Some("out of pwned DFU mode with the buttons: the helper doesn't start from it"),
         // The helper app goes onto a running iOS alone: Try again acts
         // once the device is back in it.
         State::HelperInstallFailed { .. } if flow.at.as_ref().is_none_or(|(_, mode)| *mode != UsbMode::Normal) => Some("back into iOS, where Try again puts the helper app on it"),
@@ -1012,4 +1009,38 @@ fn the_window_keeps_its_round_in_pwned_dfu_mode_and_its_wait_for_linux() {
         let (next, effects) = step(app, flow.clone(), Event::Timeout);
         assert!(next.state == flow.state && !next.linux_stayed && acts(&effects).is_empty());
     }
+}
+
+/// 8. The helper's start got into pwned DFU mode and failed later: the
+/// round is left there, where "Try again" starts nothing (`tries_again`
+/// is false). For the terminal it is the buttons' run, with Start for
+/// their countdown; so is a helper's round whose device shows up there.
+/// The window's round is as it was.
+#[test]
+fn a_helpers_round_left_in_pwned_dfu_mode_is_the_buttons_run() {
+    let app = App::Installer;
+    let waiting = || State::WaitingForIpados { device: ipad6(), slow: false };
+    let (flow, effects) = run(app, at(waiting(), Some(UsbMode::Dfu)), vec![seen(ipad6(), UsbMode::PwnedDfu), Event::ChainFailed("the ramdisk didn't answer".into())]);
+    assert!(acts(&effects).is_empty(), "{effects:?}");
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::RetryPrepare, seen: Some(UsbMode::PwnedDfu), by_hand: true, awaits_start: false, recovery: None, .. }), "{:?}", flow.state);
+    assert!(!flow.tries_again(app) && flow.hand_waits());
+    let (counting, effects) = step(app, flow.clone(), Event::Continue);
+    assert!(acts(&effects).is_empty() && counting.hand.is_some_and(|hand| hand.running()));
+    assert!(counting.timer().is_some(), "each step has its time");
+    // Out by the buttons: DFU mode starts the helper again.
+    let (again, effects) = run(app, counting, vec![Event::Detached { id: ipad6().id }, seen(ipad6(), UsbMode::Dfu)]);
+    assert!(matches!(again.state, State::WaitingForIpados { .. }), "{:?}", again.state);
+    assert!(effects.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))), "{effects:?}");
+    // Showing up there during a helper's round: the same.
+    let round = State::DfuAgain { device: ipad6(), why: Again::Prepare, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let (shown, _) = step(app, at(round, None), seen(ipad6(), UsbMode::PwnedDfu));
+    assert!(matches!(shown.state, State::DfuAgain { seen: Some(UsbMode::PwnedDfu), by_hand: true, .. }) && shown.hand_waits(), "{:?}", shown.state);
+    // An install's round there starts by Start, as before (finding 1).
+    let (install, _) = run(app, at(State::CreateAccount { device: ipad6(), account: account(), env: None, erase_approved: false, slow: false }, Some(UsbMode::Dfu)), vec![seen(ipad6(), UsbMode::PwnedDfu), Event::ChainFailed("no".into())]);
+    assert!(matches!(install.state, State::DfuAgain { why: Again::Retry, by_hand: false, .. }) && install.tries_again(app), "{:?}", install.state);
+    // The window.
+    let mut window = at(waiting(), Some(UsbMode::Dfu));
+    window.options = Options::default();
+    let (window, _) = run(app, window, vec![seen(ipad6(), UsbMode::PwnedDfu), Event::ChainFailed("no".into())]);
+    assert!(matches!(window.state, State::DfuAgain { why: Again::RetryPrepare, seen: Some(UsbMode::PwnedDfu), by_hand: false, .. }), "{:?}", window.state);
 }

@@ -5940,7 +5940,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             // that waits for Start, the round goes on as one that begins
             // there does. The buttons' steps with their countdown, or
             // Start for the restart of Linux; never a screen without a key.
-            let waits = ctx.options.wait_for_start && rules::user_restarts(mode);
+            // Likewise in pwned DFU mode, where this round (the helper's:
+            // an install's is taken above) starts nothing.
+            let waits = ctx.options.wait_for_start && (rules::user_restarts(mode) || mode == UsbMode::PwnedDfu);
             let (awaits_start, by_hand) = match (waits, mode) {
                 (true, UsbMode::Installed) => (!by_hand, by_hand),
                 (true, _) => (false, true),
@@ -6412,6 +6414,10 @@ fn round(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>, go: bool) -
         // for a program that counts their steps down (the command line),
         // the round is the buttons' run, not a wait for a restart.
         Some(mode) if ctx.options.wait_for_start && rules::user_restarts(mode) && !(mode == UsbMode::Installed && !go) => (Vec::new(), true),
+        // Left in pwned DFU mode with a round for the helper, which never
+        // starts from it (its start got in and failed later): only the
+        // buttons lead out, and the same program counts their steps.
+        Some(UsbMode::PwnedDfu) if ctx.options.wait_for_start && !why.installs() => (Vec::new(), true),
         _ => (Vec::new(), false),
     };
     let state = match dfu_round(device, why, at) {
