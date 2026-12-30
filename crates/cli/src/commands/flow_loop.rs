@@ -737,11 +737,13 @@ impl<'a> Loop<'a> {
         while orchard_runtime::disk_file::serving() {
             match PRESSES.load(Ordering::SeqCst) {
                 0 => {}
-                1 if !warned => {
+                1 | 2 if !warned => {
                     warned = true;
                     self.ui.warn(&format!("Shut {name} down first. Ctrl-C twice more stops anyway, like pulling the power."));
                 }
-                _ => {}
+                1 | 2 => {}
+                // The third: stopped under the running system.
+                _ => return Ended::Failed(Error::new(Code::Refused, format!("{name} lost its disk while it ran"))),
             }
             std::thread::sleep(Duration::from_millis(200));
         }
