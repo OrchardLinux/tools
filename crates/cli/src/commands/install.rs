@@ -5911,7 +5911,7 @@ channels = [{ name = "stable" }]
     #[test]
     fn the_guided_run_says_what_went_wrong() {
         // The words are an iPad's once the device is known to be one.
-        orchard_flow::set_device_model(orchard_flow::Model::IpadHome);
+        orchard_flow::set_device_model_here(orchard_flow::Model::IpadHome);
         let first = |phase: Phase| {
             let block = recovery_block(&run(Sequence::HomePower, phase), 0., None);
             (plain(&block[0]), block[0][1].1)
@@ -5977,7 +5977,7 @@ channels = [{ name = "stable" }]
     /// earlier Debian after it.
     fn split_layout() -> Layout {
         // The words depend on the device kind, which other tests set too.
-        orchard_flow::set_device_model(orchard_flow::Model::IpadHome);
+        orchard_flow::set_device_model_here(orchard_flow::Model::IpadHome);
         let part = |name: &str, filesystem: &str, gb| orchard_flow::Partition { name: name.into(), filesystem: filesystem.into(), gb };
         Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], goes: None, outside_bytes: 0, stays: vec![] }
     }

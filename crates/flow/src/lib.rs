@@ -647,7 +647,7 @@ pub fn replaces_data(model: Model) -> bool {
 /// cable.
 pub fn erases_text() -> &'static str {
     // 6: a Galaxy, whose data partition the system takes (`replaces_data`).
-    match DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+    match device_kind() {
         6 => "Installing erases Android and its data.",
         _ => for_device("Installing erases these partitions. iPadOS and its data stay as they are."),
     }
@@ -3128,6 +3128,22 @@ pub fn set_device_model(model: Model) {
     DEVICE_KIND.store(kind_of(model), std::sync::atomic::Ordering::Relaxed);
 }
 
+std::thread_local! {
+    /// The kind of device for this thread alone ([`set_device_model_here`]).
+    static KIND_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`set_device_model`] for this thread alone, over what any other sets: a
+/// test's words don't change under it while other tests' flows run.
+#[doc(hidden)]
+pub fn set_device_model_here(model: Model) {
+    KIND_HERE.set(Some(kind_of(model)));
+}
+
+fn device_kind() -> u8 {
+    KIND_HERE.get().unwrap_or_else(|| DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// TEXT, written for an iPad, for a device of `model`, whatever device the
 /// flow knows (as [`for_device`] for the device on the cable).
 pub fn for_model(model: Model, text: &str) -> String {
@@ -3147,7 +3163,7 @@ fn kind_of(model: Model) -> u8 {
 
 /// "iPad", "iPhone", "iPod touch", "Apple TV" or "Fire TV Stick".
 pub fn device_word() -> &'static str {
-    match DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+    match device_kind() {
         1 => "iPhone",
         3 => "iPod touch",
         4 => "Apple TV",
@@ -3159,7 +3175,7 @@ pub fn device_word() -> &'static str {
 
 /// "iPadOS", "iOS" or "tvOS".
 pub fn device_os() -> &'static str {
-    match DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+    match device_kind() {
         1 | 3 => "iOS",
         4 => "tvOS",
         5 => "Fire OS",
@@ -3171,7 +3187,7 @@ pub fn device_os() -> &'static str {
 /// Whether the device on the cable has a Lock Screen to unlock (an Apple TV
 /// and a Fire TV Stick have none).
 pub fn device_locks() -> bool {
-    !matches!(DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed), 4 | 5 | 6)
+    !matches!(device_kind(), 4 | 5 | 6)
 }
 
 /// What an Apple TV, which has no Lock Screen, leaves out of the sentences
@@ -3220,7 +3236,7 @@ pub fn for_device(text: &str) -> &'static str {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static SEEN: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
-    let out = words_for(DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed), text);
+    let out = words_for(device_kind(), text);
     let mut seen = SEEN.lock().unwrap();
     let seen = seen.get_or_insert_with(HashMap::new);
     if let Some(s) = seen.get(&out) {
