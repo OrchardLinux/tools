@@ -768,11 +768,14 @@ impl<'a> Loop<'a> {
                 }
                 None => self.look(),
             };
+            // The step's own end first: the driver that ended behind its last
+            // flow has said there why.
+            if let Some(end) = step.end.clone() {
+                self.ending = None;
+                return self.end(end);
+            }
             if let Some(ended) = self.ending.take() {
                 return ended;
-            }
-            if let Some(end) = step.end.clone() {
-                return self.end(end);
             }
             // A run that only makes room is over once the flow says so: the
             // device restarts into its own system.

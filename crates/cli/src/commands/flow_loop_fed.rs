@@ -142,3 +142,24 @@ fn a_cancel_that_was_taken_says_so() {
     assert!(e.message.starts_with("the resize was cancelled:"), "{}", e.message);
     assert_eq!(sent, vec![Event::CancelSplit, Event::Quit]);
 }
+
+/// The iPhone 5 whose install failed is back in iOS: the driver sends that
+/// flow and ends. The run says why the install failed, whether the driver
+/// is still there or not.
+#[test]
+fn the_iphone_5_back_in_ios_ends_with_why_the_install_failed() {
+    let mut device = orchard_runtime::demo::device();
+    device.board = "n42".into();
+    let mut failed = started();
+    failed.install_problem = Some("the write stopped at 41%".into());
+    failed.state = State::InstallFailed { device: device.clone() };
+    failed.at = None;
+    let mut back = failed.clone();
+    back.at = Some((device.id.clone(), UsbMode::Normal));
+    for hangs_up in [false, true] {
+        let fed = Fed { flows: vec![(0., failed.clone()), (0., back.clone())], hangs_up, ..Default::default() };
+        let (ended, ..) = run_with(&program(Default::default()), fed);
+        let Ended::Failed(e) = ended else { panic!("ended otherwise") };
+        assert!(e.message.contains("couldn't be installed: the write stopped at 41%"), "{hangs_up}: {}", e.message);
+    }
+}
