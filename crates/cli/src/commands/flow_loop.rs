@@ -873,8 +873,18 @@ impl<'a> Loop<'a> {
                             return Pump::Moot;
                         }
                     }
-                    if PRESSES.load(Ordering::SeqCst) > 0 {
+                    // The steps with the buttons stand while the device is
+                    // taken somewhere: there Ctrl-C stops what runs.
+                    if PRESSES.load(Ordering::SeqCst) > 0 && matches!(step.ask, Ask::Steps { .. }) {
                         (open.kept, stopped) = (true, true);
+                        return Pump::Moot;
+                    }
+                    // Ctrl-C at a question is leaving it, as Esc at its
+                    // first screen does: nothing runs that it would stop.
+                    if PRESSES.swap(0, Ordering::SeqCst) > 0 {
+                        let cx = flow_view::Cx { flow: &self.flow, program: self.program, local: &self.local };
+                        open.left = true;
+                        ending = super::step_device::leave(&cx).end;
                         return Pump::Moot;
                     }
                     let mut changed = false;
@@ -1520,11 +1530,13 @@ mod launch_tests {
     /// install a system, on the one driver it started with.
     #[test]
     fn a_launch_with_nothing_installed_installs_in_the_same_run() {
-        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Nothing is installed on your iPad", "\r"), ("◆  System", "")];
+        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Nothing is installed on your iPad", "\r"), ("● Omarchy A", "")];
         let played = plays_as(program_of(App::Launcher), &[("ORCHARD_DEMO_ENTRIES", "0")], &steps);
         assert_eq!(played.starts, 1);
         let shown = played.shown.join("\n");
-        assert!(shown.contains("◇  Nothing is installed on your iPad\n│  Install a system") && shown.contains("● Omarchy A"), "{shown}");
+        // (The list of systems was there: the last step waited for it.
+        // Ctrl-C, which ends the play, leaves that question.)
+        assert!(shown.contains("◇  Nothing is installed on your iPad\n│  Install a system") && shown.contains("■  System"), "{shown}");
         // What is installed was asked for once, and nothing was started.
         let listed = played.effects.iter().filter(|e| matches!(e, Effect::ListEntries(_))).count();
         assert!(listed == 1 && !played.effects.iter().any(|e| matches!(e, Effect::BootEntry(_))), "{:#?}", played.effects);
@@ -1564,14 +1576,16 @@ mod room_tests {
         program.ends = flow_view::EndsAt::Room;
         options.asks_system = false;
         options.flow_options = orchard_flow::Options { only_room: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
-        let steps = [("◆  Access method", "\r"), ("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Enter apply", "64"), ("64 GB  −64 GB", "\r"), ("Resize iPadOS to 64 GB?", "\r"), ("end:restarting into iPadOS", "")];
+        // (No way with an app is offered in a demo: those go on outside
+        // the flow, for real.)
+        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Enter apply", "64"), ("64 GB  −64 GB", "\r"), ("Resize iPadOS to 64 GB?", "\r"), ("end:restarting into iPadOS", "")];
         let played = plays_as((program, options), &[], &steps);
         assert!(played.done && played.starts == 1, "{:#?}", played.shown);
         let effects = &played.effects;
         assert!(effects.contains(&Effect::Resize { ipados_bytes: 64 * GB }) && effects.contains(&Effect::RestartIpad), "{effects:#?}");
         assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch(Asset::RootImage | Asset::PlatformLayer) | Effect::BootInstallEnv(_) | Effect::StartSplit { .. })), "{effects:#?}");
         let shown = played.shown.join("\n");
-        assert!(shown.contains("◇  Access method\n│  Ramdisk") && shown.contains("◇  Storage\n│  iPadOS 128 GB → 64 GB\n") && shown.contains("└  Your iPad is restarting into iPadOS"), "{shown}");
+        assert!(!shown.contains("Access method") && shown.contains("◇  Storage\n│  iPadOS 128 GB → 64 GB\n") && shown.contains("└  Your iPad is restarting into iPadOS"), "{shown}");
     }
 }
 
