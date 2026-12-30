@@ -78,18 +78,55 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
     tools
 }
 
-/// How often the system (with its channel) and the orchard have changed.
+/// How often each thing a fetch is for has changed: the system (with its
+/// channel), the orchard, the tools of the helper and start in effect (the
+/// route), and the board.
 #[derive(Default)]
 struct Epochs {
     system: std::sync::atomic::AtomicU64,
     orchard: std::sync::atomic::AtomicU64,
+    route: std::sync::atomic::AtomicU64,
+    board: std::sync::atomic::AtomicU64,
+}
+
+/// The epochs at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Epoch {
+    system: u64,
+    orchard: u64,
+    route: u64,
+    board: u64,
 }
 
 impl Epochs {
-    fn now(&self) -> (u64, u64) {
+    fn now(&self) -> Epoch {
         use std::sync::atomic::Ordering::SeqCst;
-        (self.system.load(SeqCst), self.orchard.load(SeqCst))
+        Epoch { system: self.system.load(SeqCst), orchard: self.orchard.load(SeqCst), route: self.route.load(SeqCst), board: self.board.load(SeqCst) }
     }
+}
+
+/// Whether a fetch of `asset` begun at `started` is for nothing at `now`:
+/// what it is for was replaced since. Its root follows the system and
+/// channel; the board's layer, firmware, Pongo and m1n1 the orchard and the
+/// board; the kernel package all three; the tools the route. The overlay
+/// is built here, for whichever of them.
+/// (Pongo and m1n1 are the same for every route until they are fetched by
+/// it; from then on `Chain` follows the route too.)
+fn stale(asset: Asset, started: Epoch, now: Epoch) -> bool {
+    let (system, orchard, route, board) = match asset {
+        Asset::RootImage => (true, false, false, false),
+        Asset::KernelPackage => (true, true, false, true),
+        Asset::PlatformLayer | Asset::Firmware | Asset::Chain => (false, true, false, true),
+        Asset::Palera1n => (false, false, true, false),
+        Asset::Overlay => (false, false, false, false),
+    };
+    (system && now.system != started.system) || (orchard && now.orchard != started.orchard) || (route && now.route != started.route) || (board && now.board != started.board)
+}
+
+/// On a fetch's thread: whether what it fetches is still needed. A
+/// download asks it every moment and stops, keeping what came, on a no.
+fn needed() -> bool {
+    !STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale()))
 }
 
 thread_local! {
@@ -114,9 +151,13 @@ pub struct Executor {
     /// a system of orchard's list and its channel (`system:` + repository
     /// `#` channel, read when the release is), as the user chose it.
     index: Arc<Mutex<String>>,
-    /// How often the system (with its channel) and the orchard have changed:
-    /// a download started for an earlier one is no longer needed.
+    /// How often the system (with its channel), the orchard, the tools and
+    /// the board have changed: a download started for an earlier one is no
+    /// longer needed.
     epochs: Arc<Epochs>,
+    /// A fetch in place of the real one, for the tests of what surrounds it.
+    #[cfg(test)]
+    fetcher: Option<Arc<dyn Fn(&Executor, Asset) -> Result<()> + Send + Sync>>,
     /// The root architecture the device on the cable takes, once its board
     /// is known: 0 not yet, 1 64-bit, 2 32-bit. A root fetched on a guess
     /// before stops when the device turns out to take the other one.
@@ -173,12 +214,17 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
-    /// The tools the next `Fetch(Asset::Palera1n)` brings.
+    /// The tools the next `Fetch(Asset::Palera1n)` brings. Other ones than
+    /// before: a fetch of those still under way stops, and says nothing.
     pub fn want(&self, tools: Vec<Tool>) {
-        *self.wanted.lock().expect("wanted lock") = tools;
+        let mut wanted = self.wanted.lock().expect("wanted lock");
+        if *wanted != tools {
+            self.epochs.route.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *wanted = tools;
+        }
     }
 
     /// A device's serial number was seen (iBoot says it in recovery mode).
@@ -213,7 +259,12 @@ impl Executor {
         use std::sync::atomic::Ordering::SeqCst;
         if let Some(board) = &board {
             self.root_arch.store(if self.is_arm(board) { 2 } else { 1 }, SeqCst);
-            *self.root_board.lock().expect("root board lock") = Some(board.clone());
+            // Another board than the one before (the same unit, told apart
+            // in DFU mode): what was fetched for that one is for nothing.
+            let before = self.root_board.lock().expect("root board lock").replace(board.clone());
+            if before.is_some_and(|b| b != *board) {
+                self.epochs.board.fetch_add(1, SeqCst);
+            }
         }
         // The root of a guess: the architecture it is for (0: none).
         let guessed = Arc::new(std::sync::atomic::AtomicU8::new(match (asset, &board, self.platform.as_ref().and_then(|p| p.boards.first())) {
@@ -222,22 +273,17 @@ impl Executor {
         }));
         let root_arch = self.root_arch.clone();
         let root_board = self.root_board.clone();
-        // What the asset is for: the system and channel (its root), the
-        // orchard (the board's layer, firmware, Pongo and m1n1), both (the
-        // kernel package), or neither (the tools, the overlay).
-        let (system, orchard) = match asset {
-            Asset::RootImage => (true, false),
-            Asset::KernelPackage => (true, true),
-            Asset::PlatformLayer | Asset::Firmware | Asset::Chain => (false, true),
-            Asset::Palera1n | Asset::Overlay => (false, false),
-        };
         let epochs = self.epochs.clone();
         let started = epochs.now();
         let (chosen, guess) = (epochs.clone(), guessed.clone());
-        // Another system, channel or orchard: nobody needs it any more.
+        // Fetched before any board was known (the launcher's Pongo and
+        // m1n1): for no board, so no other board replaces it.
+        let for_board = board.is_some();
+        // Another system, channel, orchard, board or set of tools: nobody
+        // needs it any more ([`stale`]).
         let replaced = move || {
             let now = chosen.now();
-            (system && now.0 != started.0) || (orchard && now.1 != started.1)
+            stale(asset, started, if for_board { now } else { Epoch { board: started.board, ..now } })
         };
         // A root guessed before the device was known, which takes the other one.
         let other_arch = move || {
@@ -271,7 +317,7 @@ impl Executor {
             };
             let event = loop {
                 if replaced() {
-                    orchard_cache::note!("fetch {asset:?}: no longer needed (another system, channel or orchard)");
+                    orchard_cache::note!("fetch {asset:?}: no longer needed (another system, channel, orchard, board or tools)");
                     return;
                 }
                 if other_arch() {
@@ -302,6 +348,10 @@ impl Executor {
     }
 
     fn fetch(&self, asset: Asset, board: Option<&str>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(fetcher) = self.fetcher.clone() {
+            return fetcher(self, asset);
+        }
         let need_board = || board.ok_or_else(|| Error::new(Code::NotFound, "no board known yet"));
         match asset {
             Asset::RootImage => {
@@ -1031,7 +1081,6 @@ impl Executor {
         let gate = self.downloads.lock().expect("downloads lock").entry(receipt.sha256.clone()).or_default().clone();
         let _one_at_a_time = gate.lock().expect("download lock");
         // A newer choice no longer needs it: what came so far stays.
-        let needed = || !STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale()));
         // What an earlier run got of it is kept and added to; the SHA-256
         // over the whole file decides at the end, as for a fresh download.
         // One that does not match is fetched once more before it counts as
@@ -1375,6 +1424,139 @@ mod tests {
         };
         assert!(matches!(ready, Ok(Event::AssetReady(Asset::RootImage))), "{ready:?}");
         assert!(me.verified.lock().unwrap().contains_key(&dir.join("root-armv7")), "the 32-bit root");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Which change ends which fetch: every asset against every epoch.
+    #[test]
+    fn a_fetch_is_stale_once_what_it_is_for_was_replaced() {
+        let started = Epoch::default();
+        let system = Epoch { system: 1, ..started };
+        let orchard = Epoch { orchard: 1, ..started };
+        let route = Epoch { route: 1, ..started };
+        let board = Epoch { board: 1, ..started };
+        // (asset, another system or channel, another orchard, other tools, another board)
+        let table = [
+            (Asset::RootImage, true, false, false, false),
+            (Asset::KernelPackage, true, true, false, true),
+            (Asset::PlatformLayer, false, true, false, true),
+            (Asset::Firmware, false, true, false, true),
+            (Asset::Chain, false, true, false, true),
+            (Asset::Palera1n, false, false, true, false),
+            (Asset::Overlay, false, false, false, false),
+        ];
+        assert_eq!(table.len(), orchard_flow::assets::ALL.len());
+        for (asset, by_system, by_orchard, by_route, by_board) in table {
+            assert!(!stale(asset, started, started), "{asset:?}: nothing changed");
+            assert_eq!(stale(asset, started, system), by_system, "{asset:?}: another system");
+            assert_eq!(stale(asset, started, orchard), by_orchard, "{asset:?}: another orchard");
+            assert_eq!(stale(asset, started, route), by_route, "{asset:?}: other tools");
+            assert_eq!(stale(asset, started, board), by_board, "{asset:?}: another board");
+        }
+    }
+
+    /// An executor whose fetches are `fetcher`, and what it reports.
+    fn faked(dir: &Path, fetcher: impl Fn(&Executor, Asset) -> Result<()> + Send + Sync + 'static) -> (Executor, std::sync::mpsc::Receiver<Event>) {
+        let (events, heard) = std::sync::mpsc::channel();
+        let mut me = Executor::new(Some(dir), &dir.join("cache"), events);
+        me.fetcher = Some(Arc::new(fetcher));
+        (me, heard)
+    }
+
+    /// Two files of a fetch, as receipts of files on this computer.
+    fn two_files(dir: &Path) -> [Receipt; 2] {
+        std::fs::create_dir_all(dir).unwrap();
+        ["first", "second"].map(|name| {
+            std::fs::write(dir.join(name), name).unwrap();
+            Receipt { url: format!("file://{}", dir.join(name).display()), bytes: name.len() as u64, sha256: hex(&Sha256::digest(name.as_bytes())), expanded_bytes: None }
+        })
+    }
+
+    /// The tools of a helper or start chosen in place of the one before:
+    /// the fetch of the old ones ends between two of its files (its download
+    /// is asked whether to go on, and hears no), and it reports nothing, so
+    /// its "ready" is never taken for the new choice's. The new fetch reports.
+    #[test]
+    fn the_tools_of_another_choice_end_the_fetch_before() {
+        let dir = std::env::temp_dir().join(format!("route-epoch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = two_files(&dir);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        // The first fetch is held after its first file until the choice changed.
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(Some(wait));
+        let (at_first, first_in) = std::sync::mpsc::channel::<()>();
+        let at_first = Mutex::new(at_first);
+        let (said, files_in) = (asked.clone(), files.clone());
+        let (me, heard) = faked(&dir, move |me, _| {
+            let held = wait.lock().unwrap().take();
+            me.download(&files_in[0])?;
+            if let Some(held) = held {
+                at_first.lock().unwrap().send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(10)).expect("the choice changes");
+            }
+            let go = needed();
+            said.lock().unwrap().push(go);
+            if !go {
+                return Err(Error::new(Code::Io, "stopped: no longer needed"));
+            }
+            me.download(&files_in[1]).map(drop)
+        });
+        me.want(vec![Tool::Palera1n { two: false }]);
+        me.run(&Effect::Fetch(Asset::Palera1n), None);
+        first_in.recv_timeout(Duration::from_secs(10)).expect("the first file is in");
+        // The same tools asked for again change nothing.
+        let before = me.epochs.now();
+        me.want(vec![Tool::Palera1n { two: false }]);
+        assert_eq!(me.epochs.now(), before);
+        me.want(vec![Tool::Gaster]);
+        assert_eq!(me.epochs.now(), Epoch { route: before.route + 1, ..before });
+        go_on.send(()).unwrap();
+        me.run(&Effect::Fetch(Asset::Palera1n), None);
+        // One report: the new choice's.
+        assert_eq!(heard.recv_timeout(Duration::from_secs(10)), Ok(Event::AssetReady(Asset::Palera1n)));
+        assert!(heard.recv_timeout(Duration::from_millis(300)).is_err(), "the fetch of the tools before reports nothing");
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, [false, true], "the old fetch heard no, the new one yes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same unit turns out to be another board (iOS names one model for
+    /// two boards): what was fetched for the first reports nothing, and a
+    /// fetch begun before any board was known is no board's.
+    #[test]
+    fn the_files_of_another_board_end_the_fetch_before() {
+        let dir = std::env::temp_dir().join(format!("board-epoch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (me, heard) = faked(&dir, move |_, asset| {
+            // The first board's layer is still on its way when the second comes.
+            if matches!(asset, Asset::PlatformLayer | Asset::Chain) {
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("the other board comes");
+            }
+            Ok(())
+        });
+        let device = |board: &str| {
+            let mut device = crate::demo::device();
+            device.board = board.into();
+            device
+        };
+        // The launcher's Pongo and m1n1, before a device: no board's.
+        me.run(&Effect::Fetch(Asset::Chain), None);
+        let before = me.epochs.now();
+        me.run(&Effect::Fetch(Asset::PlatformLayer), Some(&device("n71")));
+        assert_eq!(me.epochs.now(), before, "the first board replaces none");
+        me.run(&Effect::Fetch(Asset::Firmware), Some(&device("n71m")));
+        assert_eq!(me.epochs.now(), Epoch { board: before.board + 1, ..before });
+        go_on.send(()).unwrap();
+        go_on.send(()).unwrap();
+        let mut ready = vec![heard.recv_timeout(Duration::from_secs(10)), heard.recv_timeout(Duration::from_secs(10))];
+        ready.sort_by_key(|e| format!("{e:?}"));
+        assert_eq!(ready, [Ok(Event::AssetReady(Asset::Chain)), Ok(Event::AssetReady(Asset::Firmware))]);
+        assert!(heard.recv_timeout(Duration::from_millis(300)).is_err(), "the first board's layer reports nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
