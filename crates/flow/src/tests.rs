@@ -5420,3 +5420,163 @@ fn a_storage_that_was_so_already_says_so() {
     let (flow, _) = step(App::Installer, Flow::new(), Event::SplitUnchanged);
     assert!(!flow.split_unchanged);
 }
+
+// ---- The route question (the terminal's "Access method") ----
+
+/// The access routes as routes.toml gives them to a chip that has them
+/// all but the ramdisk, which `ramdisk` adds first.
+fn routed(os: &str, a11: bool, ramdisk: bool) -> Device {
+    let mut access = vec![
+        Access { named: false, helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+        Access { named: false, helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] },
+        Access { named: false, helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
+        Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
+    ];
+    if ramdisk {
+        access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] });
+    }
+    Device { os: OsVersion::Exact(v(os)), a11, routes: Routes { access, boot: a10().boot, kdfu: false }, ..ipad6() }
+}
+
+#[test]
+fn the_ramdisk_route_is_recommended_before_the_a11() {
+    use Helper::*;
+    assert_eq!(rules::helper_choices(&routed("17.7.11", false, true), true), [Ramdisk, Palera1n, Dopamine]);
+    assert_eq!(rules::helper_choices(&routed("12.5.8", false, true), true), [Ramdisk, Amethyst, Checkra1n]);
+    // Wherever the data puts it.
+    let mut last = routed("15.3.1", false, true);
+    last.routes.access.rotate_left(1);
+    assert_eq!(rules::helper_choices(&last, true), [Ramdisk, Palera1n, Dopamine]);
+    // Board data from before: the routes it has, its default first.
+    assert_eq!(rules::helper_choices(&routed("17.7.11", false, false), true), [Palera1n, Dopamine]);
+    // One that doesn't run its own system: an app can't be put on it.
+    assert_eq!(rules::helper_choices(&routed("17.7.11", false, true), false), [Ramdisk, Palera1n]);
+    assert_eq!(rules::helper_choices(&Device { os: OsVersion::Unknown, ..routed("17.7.11", false, true) }, false), [Ramdisk, Palera1n, Checkra1n]);
+}
+
+#[test]
+fn on_the_a11_dopamine_goes_first_and_the_ramdisk_route_is_offered_last() {
+    use Helper::*;
+    assert_eq!(rules::helper_choices(&routed("16.7.16", true, false), true), [Dopamine, Palera1n, Ramdisk]);
+    // Where Dopamine doesn't take the version.
+    assert_eq!(rules::helper_choices(&routed("26.2", true, false), true), [Palera1n, Ramdisk]);
+    assert_eq!(rules::helper_choices(&routed("16.7.16", true, false), false), [Palera1n, Ramdisk]);
+}
+
+#[test]
+fn a_program_that_recommends_takes_the_first_choice_and_the_window_the_datas_default() {
+    let terminal = Options { recommend_named: true, ..Options::default() };
+    let ipad = routed("17.7.11", false, true);
+    // The data marks the ramdisk route as taken only by name.
+    assert_eq!(rules::helper(&Options::default(), &ipad), Some(Helper::Palera1n));
+    assert_eq!(rules::helper(&terminal, &ipad), Some(Helper::Ramdisk));
+    // A choice stays a choice.
+    let chosen = |helper| Options { helper: Some(helper), ..terminal.clone() };
+    assert_eq!(rules::helper(&chosen(Helper::Dopamine), &ipad), Some(Helper::Dopamine));
+    // One that doesn't fit the version gives way to the recommended one.
+    assert_eq!(rules::helper(&chosen(Helper::Checkra1n), &ipad), Some(Helper::Ramdisk));
+    // The A11: Dopamine first; the ramdisk route only where it is chosen,
+    // and only for the program that offers it there.
+    let a11 = routed("16.7.16", true, false);
+    assert_eq!(rules::helper(&terminal, &a11), Some(Helper::Dopamine));
+    assert_eq!(rules::helper(&chosen(Helper::Ramdisk), &a11), Some(Helper::Ramdisk));
+    assert_eq!(rules::helper(&Options { helper: Some(Helper::Ramdisk), ..Options::default() }, &a11), Some(Helper::Dopamine));
+    // The flow's tools and its helper follow the same rule.
+    let flow = Flow { state: State::Found { device: ipad.clone(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, options: terminal.clone(), ..Flow::new() };
+    assert_eq!(flow.helper(), Some(Helper::Ramdisk));
+    // SetOptions keeps what is the program's.
+    let (flow, _) = step(App::Installer, flow, Event::SetOptions(Options { helper: Some(Helper::Palera1n), ..Options::default() }));
+    assert!(flow.options.recommend_named && flow.helper() == Some(Helper::Palera1n));
+}
+
+// ---- The A11's question ----
+
+fn a11_flow(helper: Helper, asks: bool, mode: UsbMode) -> Flow {
+    let options = Options { helper: Some(helper), recommend_named: true, asks_passcode_history: asks, ..Options::default() };
+    let flow = Flow { options, ..Flow::new() };
+    steps_in(App::Installer, flow, vec![Event::Started, seen(routed("16.7.16", true, false), mode)]).0
+}
+
+#[test]
+fn the_a11_is_asked_about_its_passcode_history_before_palera1n_or_the_ramdisk() {
+    let phone = routed("16.7.16", true, false);
+    for helper in [Helper::Palera1n, Helper::Ramdisk] {
+        let (flow, e) = step(App::Installer, a11_flow(helper, true, UsbMode::Normal), Event::Continue);
+        assert!(flow.confirming_a11 && matches!(flow.state, State::Found { .. }), "{helper:?}");
+        assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::BootIpadosWithOverlay(_) | Effect::ConfirmA11)), "{e:?}");
+        // Nothing goes on while it is open.
+        let (flow, e) = step(App::Installer, flow, Event::Continue);
+        assert!(e.is_empty() && flow.confirming_a11);
+        // Yes, or not sure: nothing is started, and Continue asks again.
+        for leave in [Event::ConfirmA11(true), Event::Cancel] {
+            let (left, e) = step(App::Installer, flow.clone(), leave);
+            assert!(e.is_empty() && !left.confirming_a11 && left.a11_confirmed.is_none() && matches!(left.state, State::Found { .. }));
+            let (left, _) = step(App::Installer, left, Event::Continue);
+            assert!(left.confirming_a11);
+        }
+        // Never: the runtime is told, and the round begins.
+        let (flow, e) = step(App::Installer, flow, Event::ConfirmA11(false));
+        assert_eq!(e, vec![Effect::ConfirmA11, Effect::EnterRecovery(phone.id.clone())], "{helper:?}");
+        assert!(matches!(flow.state, State::DfuAgain { why: Again::Prepare, .. }) && !flow.confirming_a11);
+        assert_eq!(flow.a11_confirmed, Some(phone.id.clone()));
+        // Not asked again for this phone.
+        let (flow, e) = steps_in(App::Installer, flow, vec![dfu(phone.clone())]);
+        assert!(e.contains(&Effect::BootIpadosWithOverlay(phone.id.clone())) || flow.boot_waiting.is_some(), "{e:?}");
+        assert!(!flow.confirming_a11);
+    }
+    // A program that doesn't ask (the window), another helper, another chip: straight on.
+    let straight = [a11_flow(Helper::Palera1n, false, UsbMode::Normal), a11_flow(Helper::Dopamine, true, UsbMode::Normal)];
+    for flow in straight {
+        let (flow, e) = step(App::Installer, flow, Event::Continue);
+        assert!(!flow.confirming_a11 && !e.is_empty(), "{:?}", flow.state);
+    }
+    let other = Flow { options: Options { asks_passcode_history: true, ..Options::default() }, ..Flow::new() };
+    let (flow, _) = steps_in(App::Installer, other, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Continue]);
+    assert!(!flow.confirming_a11 && matches!(flow.state, State::DfuAgain { .. }));
+    // An answer nobody asked for does nothing.
+    let (flow, e) = step(App::Installer, a11_flow(Helper::Ramdisk, true, UsbMode::Normal), Event::ConfirmA11(false));
+    assert!(e.is_empty() && flow.a11_confirmed.is_none());
+}
+
+#[test]
+fn an_a11_that_reaches_dfu_mode_unasked_waits_there_for_the_answer() {
+    let phone = routed("16.7.16", true, false);
+    // Found in DFU mode: Continue would start the helper at once.
+    for helper in [Helper::Palera1n, Helper::Ramdisk] {
+        let found = a11_flow(helper, true, UsbMode::Dfu);
+        let (flow, e) = step(App::Installer, found, Event::Continue);
+        assert!(flow.confirming_a11 && !e.contains(&Effect::BootIpadosWithOverlay(phone.id.clone())));
+    }
+    // A round nothing asked before (the storage wasn't split: back for it),
+    // DFU mode by hand: the start is held, not sent.
+    let flow = Flow { state: State::NotPrepared { device: phone.clone(), env: None }, at: Some((phone.id.clone(), UsbMode::Install)), ..a11_flow(Helper::Ramdisk, true, UsbMode::Normal) };
+    let (flow, e) = steps_in(App::Installer, flow, vec![dfu(phone.clone())]);
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }), "{:?}", flow.state);
+    assert!(flow.confirming_a11 && flow.a11_waiting.is_some());
+    assert!(!e.contains(&Effect::BootIpadosWithOverlay(phone.id.clone())), "{e:?}");
+    // Never: it starts.
+    let (went, e) = step(App::Installer, flow.clone(), Event::ConfirmA11(false));
+    assert_eq!(e, vec![Effect::ConfirmA11, Effect::BootIpadosWithOverlay(phone.id.clone())]);
+    assert!(!went.confirming_a11 && went.a11_waiting.is_none());
+    // Yes, or not sure: nothing starts; the phone is found in DFU mode again.
+    let (stayed, e) = step(App::Installer, flow.clone(), Event::ConfirmA11(true));
+    assert!(e.is_empty() && matches!(stayed.state, State::Found { mode: UsbMode::Dfu, .. }), "{:?}", stayed.state);
+    assert!(!stayed.confirming_a11 && stayed.a11_waiting.is_none());
+    // The phone left meanwhile: the question goes with the start it held.
+    let (gone, _) = steps_in(App::Installer, flow, vec![Event::ChainFailed("gone".into())]);
+    assert!(gone.a11_waiting.is_none() && !gone.confirming_a11);
+}
+
+#[test]
+fn a_passcode_set_now_blocks_the_ramdisk_route_too_where_the_history_is_asked() {
+    let locked = Device { passcode: Some(true), ..routed("16.7.16", true, false) };
+    let asks = Options { helper: Some(Helper::Ramdisk), recommend_named: true, asks_passcode_history: true, ..Options::default() };
+    let view = rules::found(App::Installer, &asks, &locked, UsbMode::Normal, false);
+    assert_eq!((view.next, view.can_continue), (rules::Next::PasscodeBlocksPalera1n, false));
+    // palera1n as ever, whoever asks.
+    let palera1n = Options { helper: Some(Helper::Palera1n), ..Options::default() };
+    assert_eq!(rules::found(App::Installer, &palera1n, &locked, UsbMode::Normal, false).next, rules::Next::PasscodeBlocksPalera1n);
+    // Dopamine works whatever the passcode.
+    let dopamine = Options { helper: Some(Helper::Dopamine), ..asks };
+    assert!(rules::found(App::Installer, &dopamine, &locked, UsbMode::Normal, false).can_continue);
+}

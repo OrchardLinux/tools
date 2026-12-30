@@ -104,10 +104,19 @@ fn ipad6() -> Device {
     }
 }
 
+/// The demo's device has the ramdisk route too, as routes.toml has it
+/// (taken only by name): for a program that recommends it
+/// (`Options::recommend_named`), whose route question shows it.
+static RAMDISK_ROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The iPad as it is seen in a mode: it tells its version only in iPadOS.
 fn seen(mode: UsbMode) -> Device {
     let os = if mode == UsbMode::Normal { OsVersion::Exact(Version(16, 5, 0)) } else { OsVersion::Unknown };
-    Device { os, ..ipad() }
+    let mut device = Device { os, ..ipad() };
+    if RAMDISK_ROUTE.load(std::sync::atomic::Ordering::Relaxed) && !device.routes.access.is_empty() {
+        device.routes.access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(12, 0, 0), None)] });
+    }
+    device
 }
 
 fn attached(mode: UsbMode) -> Event {
@@ -337,6 +346,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ..Flow::new() };
     // What is the program's in the Options, as the driver hands it on.
     flow.options.keep_program(&given);
+    RAMDISK_ROUTE.store(given.recommend_named, std::sync::atomic::Ordering::Relaxed);
     flow.options.stop_in_dfu = given.stop_in_dfu;
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.

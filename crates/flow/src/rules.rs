@@ -286,15 +286,45 @@ pub fn default_helper(device: &Device) -> Option<Helper> {
 /// in the data's order. `runs`: the device's own system runs; an app
 /// (Dopamine, Amethyst) is put on a running iOS only.
 pub fn helper_choices(device: &Device, runs: bool) -> Vec<Helper> {
-    let _ = (device, runs);
-    Vec::new()
+    let mut fitting: Vec<Helper> = device.routes.access.iter().map(|a| a.helper).filter(|h| helper_fit(device, *h) != Fit::No).collect();
+    if device.a11 && !fitting.contains(&Helper::Ramdisk) {
+        fitting.push(Helper::Ramdisk);
+    }
+    let first = match fitting.contains(&Helper::Ramdisk) && !device.a11 {
+        true => Some(Helper::Ramdisk),
+        false => default_helper(device),
+    };
+    if let Some(default) = first.filter(|d| fitting.contains(d)) {
+        fitting.retain(|h| *h != default);
+        fitting.insert(0, default);
+    }
+    if !runs {
+        fitting.retain(|h| !h.is_app());
+    }
+    fitting
 }
 
 /// Whether a passcode set on `device` prevents palera1n from starting the
 /// helper: on A11 (iPhone 8, 8 Plus, X) palera1n boots stock iOS while a
 /// passcode or Face ID / Touch ID is set (tools#129). No effect on other chips.
+/// The ramdisk route there is under the same condition: a program that
+/// asks about the passcode's history ([`Options::asks_passcode_history`])
+/// refuses it too while one is set.
 pub fn passcode_blocks_palera1n(options: &Options, device: &Device) -> bool {
-    device.a11 && device.passcode == Some(true) && helper(options, device) == Some(Helper::Palera1n)
+    let blocked = match helper(options, device) {
+        Some(Helper::Palera1n) => true,
+        Some(Helper::Ramdisk) => options.asks_passcode_history,
+        _ => false,
+    };
+    device.a11 && device.passcode == Some(true) && blocked
+}
+
+/// Whether the helper in effect starts on `device` only where no passcode
+/// was set since its last restore, which the device doesn't tell: palera1n
+/// and the ramdisk route on the A11. A program that asks
+/// ([`Options::asks_passcode_history`]) asks its owner before either starts.
+pub fn asks_passcode_history(options: &Options, device: &Device) -> bool {
+    options.asks_passcode_history && device.a11 && matches!(helper(options, device), Some(Helper::Palera1n | Helper::Ramdisk))
 }
 
 /// Plain guidance shown in both the CLI and the graphical installer when an
@@ -308,8 +338,15 @@ pub fn passcode_message(device: &Device) -> String {
     }
 }
 
-/// The helper a start of the split uses: the chosen one where it works.
+/// The helper a start of the split uses: the chosen one where it works,
+/// else the default. For a program that recommends by [`helper_choices`]
+/// ([`Options::recommend_named`]): any of those where chosen (the ramdisk
+/// route on the A11, which the data doesn't list there), else their first.
 pub fn helper(options: &Options, device: &Device) -> Option<Helper> {
+    if options.recommend_named {
+        let choices = helper_choices(device, true);
+        return options.helper.filter(|h| choices.contains(h)).or_else(|| choices.first().copied());
+    }
     options.helper.filter(|h| helper_fit(device, *h) != Fit::No).or_else(|| default_helper(device))
 }
 

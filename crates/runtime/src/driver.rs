@@ -771,6 +771,9 @@ impl<O: Observer> Driver<O> {
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
+                // The owner answered for the A11's passcode history: the
+                // ramdisk route may start on it (it refuses the chip else).
+                Effect::ConfirmA11 => crate::ramdisk_access::confirm_a11(),
                 Effect::Resize { ipados_bytes } => drop(self.companion_jobs.send(CompanionJob::Resize { ipados: ipados_bytes })),
                 // Only our program in the ramdisk can give a shrink up: APFS
                 // puts the container back and the device restarts into iOS.
