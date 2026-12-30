@@ -549,6 +549,10 @@ impl Worker {
         self.read = Some(layout.clone());
         self.send(match whole {
             true => Event::EnvReadWhole { device, layout },
+            // What it is of: the disk file this computer serves, or the
+            // device's own storage. The flow takes only the one its
+            // install is for.
+            false if self.disk.is_some() => Event::DiskRead { device, layout },
             false => Event::EnvRead { device, layout },
         });
     }
@@ -857,7 +861,7 @@ impl Worker {
         // own eMMC): the interface is added there, and the install goes on
         // with it as the device comes back on USB.
         let added;
-        let usb = if self.executor.disk_file().is_some() && orchard_usb::disk::has_interface(usb).is_ok_and(|has| !has) {
+        let usb = if self.executor.disk_file().is_some() && lacks_disk_interface(usb) {
             // Only where the install system lets this computer in as root
             // (the add-on's key, [`crate::mediatek_emmc::add_on_keys`]):
             // every other one has no way in while it runs, and is started
@@ -1554,6 +1558,28 @@ const DISK_INTERFACE_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// `usb` is, then the device as it comes back with the interface. A moment
 /// more before going on: the driver sees it leave and come back first, so
 /// what this session reports finds the flow at the device again.
+/// How long an install system that just showed up is looked at for its
+/// disk interface before it is taken to have none: its descriptors are
+/// read as the device appears, and can be read before they are whole.
+const DISK_INTERFACE_LOOK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether the install system on `usb` has no interface for a disk file:
+/// looked at for a short while, and only a look that reads its interfaces
+/// and finds none each time says so.
+fn lacks_disk_interface(usb: &orchard_usb::Device) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        match orchard_usb::disk::has_interface(usb) {
+            Ok(true) => return false,
+            Ok(false) if start.elapsed() >= DISK_INTERFACE_LOOK => return true,
+            // It can't be looked at (gone, or not this run's to open): as
+            // before, the session's own open says why.
+            Err(_) if start.elapsed() >= DISK_INTERFACE_LOOK => return false,
+            _ => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+}
+
 fn add_disk_interface(executor: &Executor, usb: &orchard_usb::Device, device: &Device) -> std::result::Result<orchard_usb::Device, Fail> {
     orchard_cache::note!("{} install: the install system running on the device has no disk interface: adding it", stamp());
     crate::mediatek_emmc::add_disk_interface(executor, device)

@@ -893,7 +893,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 // The stick: its install system through the boot ROM and
                 // Amazon's preloader, about 17 s from download mode, while
                 // the account is typed.
-                Effect::BootInstallEnv(_) if firetv() => {
+                Effect::BootInstallEnv(_) if firetv() && !next.disk_install => {
                     due.push((at(1.5), Event::Detached { id: stick().id }));
                     due.push((at(15.), attached(UsbMode::Install)));
                     let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] };
@@ -942,7 +942,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 }
                 // The stick: its backup to this computer first, then the eMMC;
                 // it finishes in its install system and is unplugged.
-                Effect::StartInstall(_) if firetv() => {
+                Effect::StartInstall(_) if firetv() && !next.disk_install => {
                     for i in 1..=20u8 {
                         due.push((at(i as f32 * 0.3), Event::BackupProgress(i * 5)));
                     }
@@ -958,6 +958,14 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 }
                 // The install system that runs was started for the device's
                 // own storage: it has no disk program, and says so.
+                // (The stick's lets this computer in, and takes the program.)
+                Effect::OpenInstall(_) if firetv() => {
+                    let name = next.release.as_ref().map_or("omarchy-a", |release| release.name.as_str());
+                    due.push((at(2.), Event::DiskFile(crate::disk_file::default_path(name, &ipad().board).display().to_string())));
+                    let goes = orchard_flow::Goes { bytes: 32_000_000_000 - orchard_flow::BOOT_BYTES, replaces: None, boot: None };
+                    let layout = Layout { total_gb: 32, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: Some(goes), outside_bytes: 0, stays: vec![] };
+                    due.push((at(3.), Event::EnvReady { layout }));
+                }
                 Effect::OpenInstall(id) => due.push((at(0.8), Event::NoDiskInterface(id))),
                 Effect::StartInstall(_) => {
                     for i in 1..=50u8 {
