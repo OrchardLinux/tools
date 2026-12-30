@@ -16,11 +16,24 @@ use orchard_cache::{Code, Error};
 use orchard_flow::assets::Asset;
 use orchard_flow::{Account, App, Device, Event, Flow, Helper, OsVersion, State, UsbMode};
 
+/// Where a program's run ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EndsAt {
+    /// The system runs (`install`, `launch`).
+    #[default]
+    Started,
+    /// The device is in DFU mode, and nothing starts there (`dfu enter`).
+    Dfu,
+    /// Room is made (`resize`).
+    Room,
+}
+
 /// A command as the loop runs it: which flow, and what its flags answer.
 #[derive(Debug, Clone)]
 pub struct Program {
     pub app: App,
     pub answers: Answers,
+    pub ends: EndsAt,
     /// A scripted device: what a real run says only when this computer
     /// asks (Allow) is said as the recordings have it.
     pub demo: bool,
@@ -59,6 +72,10 @@ pub struct Answers {
     pub kernel: Option<(String, Vec<String>)>,
     /// launch --entry: the one entry to start.
     pub entry: Option<String>,
+    /// resize --erase-linux: the partitions after the own system may go.
+    pub erase_linux: bool,
+    /// Nobody is at a terminal: what the flags don't answer can't be asked.
+    pub script: bool,
 }
 
 /// The sub-question of a flow screen that is up, as the window keeps its
@@ -94,9 +111,6 @@ pub struct Local {
     pub installs: bool,
     /// Where the system goes was said before the device left its system.
     pub placed: bool,
-    /// Touch ID's own calibration goes with the device's system (the
-    /// loop reads it from the board data once the board is known).
-    pub touch_id: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -236,7 +250,8 @@ pub enum Ask {
     Erase { things: Vec<String>, notes: Vec<String>, above: Option<(String, String)> },
     /// A line typed, unseen where `secret`; `problem`: why the last one
     /// wasn't taken. `stays`: it stays open until the flow answers.
-    Line { title: String, secret: bool, problem: Option<String>, stays: bool },
+    /// `busy`: the flow is trying what was typed.
+    Line { title: String, secret: bool, problem: Option<String>, stays: bool, busy: bool },
     Account { known: Known, needs: Option<String> },
     /// Where the system goes; `true`: what that erases is asked for by
     /// the flow afterwards, not with it.
@@ -276,6 +291,11 @@ pub enum End {
     Done(Close),
     /// The person left: the last line.
     Left(String),
+    /// What the run was for is reached: the last line.
+    Reached(String),
+    /// Room is made by a way that isn't the flow's here (`resize` with an
+    /// app): the command goes on with it by itself.
+    Route(Helper),
     Failed(Error),
 }
 
@@ -528,6 +548,10 @@ fn stops(cx: &Cx) -> Option<End> {
 }
 
 fn screen(cx: &Cx) -> Step {
+    // DFU mode is where a run that only goes there ends.
+    if let (EndsAt::Dfu, State::Found { device, mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. }) = (cx.program.ends, &cx.flow.state) {
+        return Step::ends(End::Reached(format!("{} is in DFU mode", short(device))));
+    }
     // The account is typed while the device starts, whatever that takes.
     if let Some(step) = step_account::asking(cx) {
         return step;
@@ -555,6 +579,10 @@ pub fn act(flow: &Flow, program: &Program, local: &Local, step: &Step, answer: A
         }
     }
     use StepId::*;
+    // The lit row moving is an answer only where the flow follows it.
+    if matches!(answer, Answer::Moved(_)) && !matches!(step.id, System | Version | Entry) {
+        return Act::default();
+    }
     match step.id {
         Connect | Device | Usbmuxd | DiskExists | Wait | End => step_device::act(&cx, step, answer),
         System | Version => step_system::act(&cx, step, answer),
@@ -571,7 +599,8 @@ pub fn act(flow: &Flow, program: &Program, local: &Local, step: &Step, answer: A
 /// where the step took it (DFU mode, download mode), and what stands as
 /// its answer then. None: it went away, and what comes next says why.
 pub fn passed(step: &Step, next: &Flow) -> Option<String> {
-    let on = matches!(next.state, State::Connect | State::Several { .. } | State::Unsupported { .. } | State::Found { .. } | State::DfuAgain { .. } | State::DownloadSteps { .. });
+    let there = matches!(next.state, State::Found { mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. });
+    let on = !there && matches!(next.state, State::Connect | State::Several { .. } | State::Unsupported { .. } | State::Found { .. } | State::DfuAgain { .. } | State::DownloadSteps { .. });
     step.passed.clone().filter(|_| !on)
 }
 
@@ -614,7 +643,7 @@ pub mod tests {
     use orchard_flow::{Again, Layout, Link, SplitRecord};
 
     pub fn program(app: App) -> Program {
-        Program { app, answers: Answers::default(), demo: false, ready: 0 }
+        Program { app, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 }
     }
 
     pub fn device() -> Device {
@@ -631,6 +660,13 @@ pub mod tests {
         flow.release = Some(orchard_flow::ReleaseInfo { name: "Omarchy A".into(), account_user: Some("tablet".into()), account_pin: true, ..Default::default() });
         flow.state = state;
         flow
+    }
+
+    /// A storage with a Debian after iPadOS, which an install replaces.
+    pub fn existing() -> Layout {
+        let part = |name: &str, filesystem: &str, gb: u32| orchard_flow::Partition { name: name.into(), filesystem: filesystem.into(), gb };
+        let goes = orchard_flow::Goes { bytes: 31_000_000_000, replaces: Some(1), boot: Some(0) };
+        Layout { total_gb: 128, ipados_gb: 96, outside: vec![part("BOOT", "FAT32", 1), part("Debian", "ext4", 31)], goes: Some(goes), outside_bytes: 32_000_000_000, ..layout() }
     }
 
     fn layout() -> Layout {

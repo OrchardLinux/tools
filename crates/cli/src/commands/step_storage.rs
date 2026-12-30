@@ -2,11 +2,11 @@
 //! bar, what goes with it, the resize, and what a restart in its middle
 //! leaves. The marks are the flow's events; nothing here resizes.
 use super::flow_view::{Act, Answer, Ask, Cx, Guard, Live, Local, SplitAt, Step, StepId, What};
-use super::resize::storage;
 use super::split_bar::{in_gb, GB};
 use super::step_device::leave;
 use super::step_found::erase_notes;
 use super::storage::{all_of, Adds, Storage};
+use orchard_flow::SnapshotOffer as Offer;
 use orchard_cache::{Code, Error};
 use orchard_flow::{Event, Helper, Layout, Link, SnapshotOffer, State};
 
@@ -46,11 +46,17 @@ pub fn step(cx: &Cx) -> Step {
                 _ if flow.split_unchanged && cx.local.split.change.is_none() => (format!("Resized {os}"), false),
                 // Watched to its end from an earlier run.
                 None => (format!("Resized {os}"), false),
+                // Its size stays: what went is what was done.
+                Some((before, after)) if in_gb(before) == in_gb(after) && !cx.local.split.named.is_empty() && !flow.split_unchanged => (format!("Erased {}", cx.local.split.named.join(" and ")), false),
                 Some((before, after)) if in_gb(before) == in_gb(after) => (format!("{os} has {} GB already", in_gb(after)), false),
                 Some((before, after)) => (format!("Resized {os} from {} GB to {} GB", in_gb(before), in_gb(after)), true),
             };
-            let step = Step::waiting("split done", cx.says("Waiting for your iPad")).says("resized", What::Done(said, timed));
-            step.sends(flow.unasked(cx.program.app))
+            // A run that only made room ends here: the device restarts.
+            let step = match flow.options.only_room {
+                true => Step::new(StepId::Wait, "split done"),
+                false => Step::waiting("split done", cx.says("Waiting for your iPad")),
+            };
+            step.says("resized", What::Done(said, timed)).sends(flow.unasked(cx.program.app))
         }
         State::SplitInterrupted { record, .. } => {
             let text = cx.says(&format!("Your iPad restarted while iPadOS was being resized.\n{}", orchard_flow::resume::interrupted_terminal_text(record, app, &name)));
@@ -65,6 +71,26 @@ pub fn step(cx: &Cx) -> Step {
             Step::fails(Error::new(Code::Io, format!("{os} couldn't be resized")).hint(cx.says(&text)))
         }
         _ => unreachable!("a storage state"),
+    }
+}
+
+/// The storage as the person sees and changes it.
+pub fn storage(layout: &Layout, os: &str) -> Storage {
+    let held = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
+    let exact = layout.bytes();
+    Storage {
+        total: exact.total,
+        os: os.to_owned(),
+        now: exact.ipados,
+        used: exact.used.saturating_sub(u64::from(held.unwrap_or(0)) * GB),
+        floor: exact.floor,
+        snapshot: layout.snapshot.is_some(),
+        held,
+        removable: matches!(layout.snapshot_offer(), Some((_, Offer::Remove))),
+        parts: layout.outside.iter().map(|p| (p.name.clone(), p.gb)).collect(),
+        stays: layout.stays.iter().map(|(name, bytes)| (name.to_lowercase(), format!("{:.1}", *bytes as f64 / 1e9))).collect(),
+        adds: None,
+        whole: false,
     }
 }
 
@@ -122,7 +148,7 @@ fn choose(cx: &Cx, layout: &Layout) -> Step {
             return Step::fails(Error::new(Code::InvalidInput, format!("{os} can spare {} GB, not {new}", in_gb(disk.total - disk.least(removing)))).hint("Nothing was changed."));
         }
         let going = disk.erased(removing);
-        let named = answers.yes || going.is_empty() || (going.len() == 1 && removing && answers.remove_snapshot);
+        let named = answers.yes || answers.erase_linux || going.is_empty() || (going.len() == 1 && removing && answers.remove_snapshot);
         if !named {
             return asked(Step::new(StepId::Split, "split named").ask(Ask::Erase { things: going, notes: Vec::new(), above: None }));
         }
@@ -139,7 +165,7 @@ fn choose(cx: &Cx, layout: &Layout) -> Step {
         // Approved: the flow does what the marks say.
         return Step::waiting("split approved", format!("Resizing {os}"));
     }
-    asked(Step::new(StepId::Split, "split").ask(Ask::Storage { disk, from: cx.local.split.marked.clone(), approved: cx.local.split.named.clone(), yes: answers.yes }))
+    asked(Step::new(StepId::Split, "split").ask(Ask::Storage { disk, from: cx.local.split.marked.clone(), approved: cx.local.split.named.clone(), yes: answers.yes || answers.erase_linux }))
 }
 
 /// The events of an approved size: the mark, what goes with it, and on.

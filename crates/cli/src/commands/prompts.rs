@@ -1240,54 +1240,9 @@ pub struct Ui {
     screen: Option<Arc<Mutex<Screen>>>,
     json: bool,
     ended: Arc<AtomicBool>,
-    given: Given,
-    /// What was said already of what can come up at any time.
-    told: Arc<Told>,
-}
-
-#[derive(Default)]
-struct Told {
-    allow: AtomicBool,
-    restore: AtomicBool,
-    used: Mutex<super::install::UsedNotice>,
-}
-
-impl Told {
-    /// The words for PROGRAM having the device open, unless they stand there.
-    fn used(&self, program: Option<&str>, connected: bool) -> Option<String> {
-        let say = self.used.lock().unwrap_or_else(|e| e.into_inner()).say(program, connected, Instant::now());
-        program.filter(|_| say).map(|name| orchard_flow::for_device(&format!("{name} is using your iPad.")).to_owned())
-    }
-}
-
-/// What the flags of a run say for every step in it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Given {
-    /// --yes: what has a recommended answer takes it.
-    pub yes: bool,
-    /// --wait: how long the person is waited for at a step; None: no limit.
-    pub wait: Option<Duration>,
 }
 
 impl Ui {
-    /// As this one, in a run with these flags.
-    pub fn with(mut self, yes: bool, wait: u64) -> Ui {
-        self.given = Given { yes, wait: (wait > 0).then(|| Duration::from_secs(wait)) };
-        self
-    }
-
-    pub fn yes(&self) -> bool {
-        self.given.yes
-    }
-
-    /// Ends a step the person was waited for too long, by --wait.
-    pub fn waited(&self, since: Instant) -> orchard_cache::Result<()> {
-        match self.given.wait.filter(|limit| since.elapsed() > *limit) {
-            Some(limit) => Err(orchard_cache::Error::new(orchard_cache::Code::NoDevice, format!("the device wasn't there within {}", spoken(limit))).hint("Give --wait more seconds, or leave it out to wait without a limit.")),
-            None => Ok(()),
-        }
-    }
-
     /// Takes the terminal over where a person is at it; `title` is the
     /// command's.
     pub fn start(title: &str, json: bool) -> Ui {
@@ -1301,7 +1256,7 @@ impl Ui {
                 let usual = orchard_cache::runlog::default_path(title.rsplit(' ').next().unwrap_or(title));
                 Ui::on(Term::new(log.or(usual.as_deref())), title)
             }
-            false => Ui { screen: None, json, ended: Default::default(), given: Given::default(), told: Default::default() },
+            false => Ui { screen: None, json, ended: Default::default() },
         }
     }
 
@@ -1314,7 +1269,7 @@ impl Ui {
         let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0, open: None, asking: false, pointed: None };
         let intro: Vec<String> = Look.format_intro(&strong(TITLE, title)).lines().map(str::to_owned).collect();
         screen.settle(&intro);
-        let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default(), told: Default::default() };
+        let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default() };
         // The live line turns while a step runs. A question holds the
         // terminal, so nothing is drawn into it.
         let (screen, ended) = (ui.screen.clone().expect("just set"), ui.ended.clone());
@@ -1431,98 +1386,6 @@ impl Ui {
         }
     }
 
-    /// Looks after the device while the result is kept, and says what the
-    /// person has to know, whenever it comes up. On macOS, to click Allow: it
-    /// holds back each mode it hasn't seen until then, up to four on the way
-    /// into the ramdisk (said once a run). And which other program has the
-    /// device open, also one that was opened in the middle of the run.
-    pub fn watch(&self, selector: orchard_device::select::Selector) -> Watching {
-        let over = Arc::new(AtomicBool::new(false));
-        if let Some(screen) = self.screen.clone() {
-            let (over, ended, told) = (over.clone(), self.ended.clone(), self.told.clone());
-            std::thread::spawn(move || {
-                let mut next = Instant::now();
-                // Since when macOS holds the device back, what the live line
-                // said before, and whether the replug was offered.
-                let mut held: Option<(Instant, Option<String>, bool)> = None;
-                loop {
-                    let there: Vec<_> = orchard_usb::list().unwrap_or_default().into_iter().filter(|d| selector.matches(d)).collect();
-                    let asks = cfg!(target_os = "macos") && there.iter().any(|d| d.approval_pending);
-                    // Looked up before the terminal is taken: it runs a tool.
-                    let used = (Instant::now() >= next).then(|| {
-                        next = Instant::now() + Duration::from_secs(1);
-                        there.iter().find_map(|d| orchard_runtime::using::program(&d.location)).map(|(_, name)| name)
-                    });
-                    let mut screen = lock(&screen);
-                    if over.load(Ordering::SeqCst) || ended.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    if asks && !told.allow.swap(true, Ordering::SeqCst) {
-                        screen.warn(orchard_flow::for_device(ALLOW));
-                    }
-                    match &mut held {
-                        // Only over a line of ours: a question or a list stays.
-                        None if asks => {
-                            let before = match &screen.live {
-                                Some(Live::Turning(text, part)) if part.is_empty() && text != ALLOWING => Some(text.clone()),
-                                _ => None,
-                            };
-                            if before.is_some() {
-                                shown(ALLOWING);
-                                screen.live = Some(Live::Turning(ALLOWING.into(), String::new()));
-                            }
-                            held = Some((Instant::now(), before, false));
-                        }
-                        // macOS asks again when it is plugged in again.
-                        Some((since, _, offered)) if asks && !*offered && since.elapsed() >= ALLOW_AGAIN => {
-                            *offered = true;
-                            screen.warn(orchard_flow::for_device(REPLUG));
-                        }
-                        // Gone from USB is the replug itself: still waiting.
-                        Some((_, before, _)) if !asks && !there.is_empty() => {
-                            if let (Some(before), Some(Live::Turning(now, _))) = (before.take(), &screen.live) {
-                                if now == ALLOWING {
-                                    screen.live = Some(Live::Turning(before, String::new()));
-                                }
-                            }
-                            held = None;
-                        }
-                        _ => {}
-                    }
-                    if let Some(text) = used.and_then(|name| told.used(name.as_deref(), !there.is_empty())) {
-                        screen.warn(&text);
-                    }
-                    drop(screen);
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            });
-        }
-        Watching(over)
-    }
-
-    /// Which other program has the device open, as looked up just now.
-    pub fn used_by(&self, program: Option<&str>, connected: bool) {
-        if let Some(text) = self.told.used(program, connected) {
-            self.warn(&text);
-        }
-    }
-
-    /// The same without waiting for macOS to ask.
-    pub fn allow_now(&self) {
-        if cfg!(target_os = "macos") && !self.told.allow.swap(true, Ordering::SeqCst) {
-            self.warn(orchard_flow::for_device(ALLOW));
-        }
-    }
-
-    /// Says to click Cancel when the Finder offers to update or restore the
-    /// device, as it does for each in recovery or DFU mode: said once a run,
-    /// when the device goes there or is found there.
-    pub fn say_restore(&self) {
-        if cfg!(target_os = "macos") && !self.told.restore.swap(true, Ordering::SeqCst) {
-            self.warn(orchard_flow::for_device("If your Mac asks to update or restore your iPad, click **Cancel**."));
-        }
-    }
-
     /// What to do or to know, a paragraph a line; `**words**` are bold.
     pub fn tell(&self, text: &str) {
         let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
@@ -1599,6 +1462,8 @@ impl Ui {
         self.ask(&mut Select::new(title, rows)?, &mut idle).flatten()
     }
 
+    // The question as a call, for the tests of its widget.
+    #[cfg(test)]
     /// A password, typed unseen; `check` says what is wrong with it, and it
     /// is asked again. None where the person leaves.
     pub fn password(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
@@ -1606,6 +1471,8 @@ impl Ui {
         self.ask(&mut Line::secret(title, check), &mut idle).flatten()
     }
 
+    // The question as a call, for the tests of its widget.
+    #[cfg(test)]
     /// Asks before `things` are erased, once for all of them: true when the
     /// word was typed. Esc goes back to what asked.
     pub fn erases(&self, things: &[String]) -> bool {
@@ -1618,6 +1485,8 @@ impl Ui {
         self.ask(&mut Erase::new(&[], things, notes), &mut idle) == Some(true)
     }
 
+    // The question as a call, for the tests of its widget.
+    #[cfg(test)]
     /// The device's storage, what the person marks on it, and the last
     /// question before it is done; None where they leave. Every question
     /// after the storage goes back to it, with the marks as they were.
@@ -1721,28 +1590,6 @@ impl Ui {
         }
     }
 
-    /// Rows of several questions, drawn over the ones before; `over`: they
-    /// stay.
-    pub fn questions(&self, rows: impl FnOnce(usize) -> Vec<String>, over: bool) {
-        if let Some(mut screen) = self.screen() {
-            screen.live = None;
-            let rows = rows(screen.room());
-            if over {
-                screen.settle(&rows);
-            } else {
-                screen.block(&rows);
-            }
-        }
-    }
-
-    /// A try that failed ([`failed_rows`]).
-    pub fn didnt_work(&self, why: &str, over: bool) {
-        if !over {
-            shown(&format!("That didn't work: {why}"));
-        }
-        self.questions(|room| failed_rows(why, over, room), over);
-    }
-
     /// The next key at a step, waited for at most this long. The terminal
     /// is not held meanwhile.
     pub fn key(&self, wait: Duration) -> Key {
@@ -1760,23 +1607,8 @@ fn idle<W>(_: &mut W) -> Pump {
     Pump::Idle
 }
 
-/// The live line while macOS holds the device back.
-pub const ALLOWING: &str = "Waiting for you to click Allow";
-/// How long Allow may take before the replug that brings the question back.
-const ALLOW_AGAIN: Duration = Duration::from_secs(15);
 /// What brings back a device that got lost on the way.
 pub const REPLUG: &str = "Unplug the cable at your iPad and plug it back in.";
-const ALLOW: &str = "If your Mac asks to connect your iPad, click **Allow** each time.";
-
-/// The watch over the device ([`Ui::watch`]); ends when dropped.
-pub struct Watching(Arc<AtomicBool>);
-
-impl Drop for Watching {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 impl Drop for Ui {
     fn drop(&mut self) {
         self.ended.store(true, Ordering::SeqCst);
@@ -1812,7 +1644,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_script_is_asked_nothing() {
-        let ui = Ui { screen: None, json: true, ended: Default::default(), given: Given::default(), told: Default::default() };
+        let ui = Ui { screen: None, json: true, ended: Default::default() };
         assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default(), None, |_| false).is_none());
     }
 
@@ -1929,7 +1761,7 @@ pub(crate) mod tests {
         let written = Written::default();
         let (term, input) = Term::given(Box::new(written.clone()), Some(60));
         let screen = Screen { term, live: None, since: Instant::now(), drawn: 0, open: None, asking: false, pointed: None };
-        (Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default(), told: Default::default() }, written, input)
+        (Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default() }, written, input)
     }
 
     /// Asks with `widget` and types `keys`, each once the one before is

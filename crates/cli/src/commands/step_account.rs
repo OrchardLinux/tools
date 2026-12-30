@@ -81,6 +81,8 @@ pub fn step(cx: &Cx) -> Step {
     let flow = cx.flow;
     let starting = cx.says("Starting your iPad");
     let mut step = match &flow.state {
+        // Erased from the install system, which reads the storage again.
+        State::CreateAccount { env: None, .. } if flow.whole_ipad && cx.at() == Some(orchard_flow::UsbMode::Install) => Step::waiting("storage erased", "Reading the storage"),
         State::CreateAccount { env: None, .. } => {
             let mut step = Step::waiting("starting", starting);
             if let Some(asset) = flow.start_waits_for().filter(|_| !flow.boot_stalled) {
@@ -113,7 +115,11 @@ fn storage(cx: &Cx, device: &Device, layout: &Layout) -> Step {
     let (os, name) = (cx.os(), cx.system());
     let starting = cx.says("Starting your iPad");
     let prepared = matches!(flow.state, State::CreateAccount { .. });
-    let go = || Step::waiting("storage goes", starting.clone()).sends(prepared.then_some(Event::Continue));
+    // (Read again after an erase, the line that says so stands until it writes.)
+    let go = || match flow.whole_ipad {
+        true => Step::new(StepId::Wait, "storage goes").sends(prepared.then_some(Event::Continue)),
+        false => Step::waiting("storage goes", starting.clone()).sends(prepared.then_some(Event::Continue)),
+    };
     // A disk file, or an empty one: the plan is on the device from an
     // earlier run.
     if answers.disk || layout.total_gb == 0 {
@@ -269,8 +275,7 @@ mod tests {
 
     #[test]
     fn the_storage_is_asked_once_the_install_system_read_it() {
-        std::env::set_var("ORCHARD_DEMO_ENV", "existing");
-        let layout = orchard_runtime::demo::storage().expect("the demo's");
+        let layout = super::super::flow_view::tests::existing();
         let mut flow = starting();
         flow.at = Some((device().id, UsbMode::Install));
         flow.state = State::CreateAccount { device: device(), account: Account::default(), env: Some(layout), erase_approved: false, slow: false };

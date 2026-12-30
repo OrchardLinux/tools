@@ -417,6 +417,19 @@ pub enum DemoDfu {
     Locked,
 }
 
+/// What the pretend device of `orchard resize --demo` has on its storage.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoResize {
+    /// Its own system has all of it: the ramdisk through DFU mode
+    Ramdisk,
+    /// A system snapshot holds space (iOS 12 to 14)
+    Snapshot,
+    /// An earlier system after it, which a resize erases
+    Linux,
+    /// Hardly any room: its own system can't get much smaller
+    Full,
+}
+
 /// What the pretend device of `orchard launch --demo` has installed.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemoLaunch {

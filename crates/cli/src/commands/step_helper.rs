@@ -22,8 +22,8 @@ pub fn step(cx: &Cx) -> Step {
             }
             let typed = cx.local.apple_id.clone().or_else(|| answers.apple_id.clone().filter(|_| !cx.local.signed_in));
             let mut step = match typed {
-                Some(id) => Step::new(StepId::ApplePassword, "apple password").ask(Ask::Line { title: format!("Password for {}", id.trim()), secret: true, problem: None, stays: false }),
-                None => Step::new(StepId::AppleId, "apple id").ask(Ask::Line { title: "Apple ID".into(), secret: false, problem: None, stays: false }),
+                Some(id) => Step::new(StepId::ApplePassword, "apple password").ask(Ask::Line { title: format!("Password for {}", id.trim()), secret: true, problem: None, stays: false, busy: false }),
+                None => Step::new(StepId::AppleId, "apple id").ask(Ask::Line { title: "Apple ID".into(), secret: false, problem: None, stays: false, busy: false }),
             };
             match problem {
                 Some(why) => step = step.notice(&format!("sign in {why}"), why.clone()),
@@ -33,7 +33,7 @@ pub fn step(cx: &Cx) -> Step {
         }
         State::HelperCode { busy: true, .. } => Step::waiting("checking code", "Checking the code"),
         State::HelperCode { problem, .. } => {
-            let step = Step::new(StepId::AppleCode, "apple code").ask(Ask::Line { title: "Code Apple sent to your devices".into(), secret: false, problem: None, stays: false });
+            let step = Step::new(StepId::AppleCode, "apple code").ask(Ask::Line { title: "Code Apple sent to your devices".into(), secret: false, problem: None, stays: false, busy: false });
             match problem {
                 Some(why) => step.notice(&format!("code {why}"), why.clone()),
                 None => step,

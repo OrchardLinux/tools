@@ -53,7 +53,7 @@ pub fn step(cx: &Cx) -> Step {
                 return Step::fails(Error::new(Code::NeedsInput, "iOS turned the root password down").hint("Give it with --ios-password-file FILE, or add Orchard's key to root's authorized_keys."));
             }
             // Asked anew when the last one was refused, not while one is on its way.
-            let step = Step::new(StepId::KdfuPassword, format!("kdfu password {problem:?}")).ask(Ask::Line { title: "Root password of iOS".into(), secret: true, problem: None, stays: false });
+            let step = Step::new(StepId::KdfuPassword, format!("kdfu password {problem:?}")).ask(Ask::Line { title: "Root password of iOS".into(), secret: true, problem: None, stays: false, busy: false });
             match problem {
                 Some(why) => step.notice(&format!("kdfu password {why}"), why.clone()),
                 None => step,
@@ -123,7 +123,7 @@ fn round(cx: &Cx) -> Step {
             Some(user) => format!("Password for {user} on {name}"),
             None => format!("Password on {name}"),
         };
-        return Step::new(StepId::LinuxPassword, "linux password").ask(Ask::Line { title, secret: true, problem: asked.problem.clone(), stays: true });
+        return Step::new(StepId::LinuxPassword, "linux password").ask(Ask::Line { title, secret: true, problem: asked.problem.clone(), stays: true, busy: asked.busy });
     }
     // Through recovery mode: the flow restarts the device and lights the rows.
     if let Some(run) = recovery {
@@ -195,6 +195,10 @@ fn round(cx: &Cx) -> Step {
             // there, and take it on.
             if *why == Again::Split {
                 return Step::waiting("dfu split", cx.says("Waiting for your iPad")).sends([Event::SetOptions(buttons), Event::Continue]);
+            }
+            // Nobody to ask or to press Enter: DFU mode by hand is taken.
+            if cx.program.answers.script {
+                return Step::waiting("dfu script", "Put it into DFU mode now").for_device();
             }
             match recovery::way(sequence) {
                 // Its remote's own steps restart it, and it has no recovery screen.
@@ -307,6 +311,6 @@ mod tests {
         flow.runs = Some("Debian".into());
         flow.linux_password = Some(orchard_flow::LinuxPassword { user: Some("tablet".into()), problem: Some(orchard_flow::NOT_THE_PASSWORD.into()), ..Default::default() });
         let step = view(&flow, &program(App::Installer), &Local::default());
-        assert_eq!(step.ask, Ask::Line { title: "Password for tablet on Debian".into(), secret: true, problem: Some("That's not the password".into()), stays: true });
+        assert_eq!(step.ask, Ask::Line { title: "Password for tablet on Debian".into(), secret: true, problem: Some("That's not the password".into()), stays: true, busy: false });
     }
 }

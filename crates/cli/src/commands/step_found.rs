@@ -25,6 +25,10 @@ pub fn step(cx: &Cx) -> Step {
     if flow.system_open() {
         return Step::waiting("systems", "Reading the list of systems");
     }
+    // A run that only makes room installs no system.
+    if flow.options.only_room {
+        return asked(cx, device, *mode, *confirm_skip, *restart);
+    }
     // The system's name, what it needs and its account come with its release.
     if flow.release.is_none() {
         let mut step = Step::waiting("release", "Reading the release");
@@ -79,7 +83,8 @@ fn asked(cx: &Cx, device: &Device, mode: UsbMode, confirm_skip: bool, restart: b
         return Step::waiting("found install", starting);
     }
     // The one thing the screen offers goes without a question.
-    if let Some(event) = flow.unasked(cx.program.app) {
+    // (Where only room is made, the way to make it is asked first.)
+    if let Some(event) = flow.unasked(cx.program.app).filter(|_| !flow.options.only_room) {
         return Step::waiting("found goes on", starting).sends([event]);
     }
     let apple = !device.whole_device && !orchard_flow::replaces_data(device.model);
@@ -112,6 +117,9 @@ fn asked(cx: &Cx, device: &Device, mode: UsbMode, confirm_skip: bool, restart: b
     let (resizable, erasable) = (!choices.is_empty(), flow.erase_offered(cx.program.app));
     // The flags answer: room is made, or the storage is as it is.
     let wish = match cx.local.found {
+        // Only room is made: by which way is the one question.
+        FoundAsk::Wish if flow.options.only_room => FoundAsk::Route,
+        _ if flow.options.only_room => cx.local.found,
         _ if !ours || skips(cx) => return Step::new(StepId::Wait, "found skips").sends(skip(&view)),
         FoundAsk::Wish if makes_room(cx) => FoundAsk::Route,
         FoundAsk::Wish if !resizable && !erasable => return Step::new(StepId::Wait, "found skips").sends(skip(&view)),
@@ -202,7 +210,7 @@ pub fn erase_notes(cx: &Cx) -> Vec<String> {
         format!("**Back up your {word} first.** To get {os} back, restore it with Finder or Apple Devices."),
         format!("From then on your {word} only starts with a computer: orchard launch."),
     ];
-    if cx.local.touch_id {
+    if cx.flow.touch_id_calibrated() {
         notes.push(format!("Touch ID in Linux needs this {word}'s **FSCl.bin**. Save it from {os} first: only restoring {os} brings it back."));
     }
     notes
@@ -239,6 +247,9 @@ fn route(cx: &Cx, device: &Device, runs: bool, choices: &[Helper], view: &FoundV
     let answers = &cx.program.answers;
     // Taken without a question: the way in effect from now on, and on.
     let take = |helper: Helper, said: Option<String>| {
+        if let Some(end) = other_way(cx, helper) {
+            return Step::ends(end);
+        }
         let mut step = go(cx, device, view);
         if cx.flow.options.helper != Some(helper) {
             step.send.splice(0..0, chosen(cx, helper));
@@ -272,6 +283,12 @@ fn route(cx: &Cx, device: &Device, runs: bool, choices: &[Helper], view: &FoundV
     };
     let rows = choices.iter().enumerate().map(|(i, h)| (format!("{}{}", route_name(*h), if i == 0 { RECOMMENDED } else { "" }), hint(*h))).collect();
     Step::new(StepId::Route, "found route").ask(Ask::Select { title: "Access method".into(), rows, on: 0 })
+}
+
+/// `resize` makes room with the flow's ramdisk route; the routes that put
+/// an app on the device are the command's own from there.
+fn other_way(cx: &Cx, helper: Helper) -> Option<End> {
+    (cx.program.ends == super::flow_view::EndsAt::Room && helper != Helper::Ramdisk).then_some(End::Route(helper))
 }
 
 /// The events that make `helper` the way in effect.
@@ -326,6 +343,7 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
         (StepId::EraseOwn, Answer::Word) => Act::send([Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::UseWholeIpad]),
         (StepId::EraseOwn, Answer::Left) => Act::local(local(FoundAsk::Wish)),
         (StepId::Route, Answer::Row(i)) => match routes(cx, device, runs).get(i) {
+            Some(helper) if other_way(cx, *helper).is_some() => Act { end: other_way(cx, *helper), ..Act::default() },
             Some(helper) => Act::send(chosen(cx, *helper)).with(local(FoundAsk::Go)),
             None => Act::default(),
         },
@@ -388,14 +406,13 @@ mod tests {
     /// settled on it, before the device leaves it.
     #[test]
     fn a_running_linux_settles_the_storage_on_what_it_lists() {
-        std::env::set_var("ORCHARD_DEMO_ENV", "existing");
         let mut flow = found(UsbMode::Installed);
         flow.options.restart_linux = true;
         flow.runs = Some("Debian".into());
         flow.reading_storage = true;
         assert_eq!(view(&flow, &program(App::Installer), &Local::default()).live, Some(super::super::flow_view::Live::Now("Reading the storage".into())));
         flow.reading_storage = false;
-        flow.storage = orchard_runtime::demo::storage();
+        flow.storage = Some(super::super::flow_view::tests::existing());
         let step = view(&flow, &program(App::Installer), &Local::default());
         let Ask::Place(place, false) = &step.ask else { panic!("{step:?}") };
         assert!(place.erased() == ["Debian (31 GB)"] && place.resizable && place.erasable, "{place:?}");
@@ -418,5 +435,25 @@ mod tests {
             Ask::Nothing => assert!(!step.send.is_empty(), "{step:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A run that only makes room asks for the way and nothing else; a way
+    /// with an app is the command's own from there.
+    #[test]
+    fn a_resize_asks_only_how_room_is_made() {
+        use super::super::flow_view::EndsAt;
+        let mut flow = found(UsbMode::Normal);
+        flow.options = orchard_flow::Options { only_room: true, wait_for_start: true, recommend_named: true, ..Default::default() };
+        flow.release = None;
+        let room = Program { ends: EndsAt::Room, ..program(App::Installer) };
+        let step = view(&flow, &room, &Local::default());
+        let Ask::Select { title, rows, .. } = &step.ask else { panic!("{step:?}") };
+        assert!(title == "Access method" && rows.iter().any(|(name, hint)| name == "Dopamine" && hint == "Apple ID, app"), "{rows:?}");
+        let app = rows.iter().position(|(name, _)| name == "Dopamine").unwrap();
+        let cx = Cx { flow: &flow, program: &room, local: &Local::default() };
+        assert!(matches!(act(&cx, &step, Answer::Row(app)).end, Some(End::Route(Helper::Dopamine))));
+        // In an install the same answer is the flow's.
+        let cx = Cx { flow: &flow, program: &program(App::Installer), local: &Local::default() };
+        assert!(act(&cx, &step, Answer::Row(app)).end.is_none());
     }
 }

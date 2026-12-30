@@ -58,13 +58,7 @@ pub fn dfu_enter(global: &Global, wait: u64, demo: Option<crate::args::DemoDfu>)
             None => install::dfu_enter(global, wait),
         };
     }
-    match dfu_steps::enter(global, wait, demo) {
-        Ok(None) => install::dfu_enter(global, wait),
-        Ok(Some(output)) => crate::output::finish(global, Ok(output)),
-        // Left at a question: one exit status for it in every command.
-        Err(e) if e.message == prompts::LEFT => std::process::ExitCode::from(install::Exit::Interrupted as u8),
-        Err(e) => crate::output::finish(global, Err(e)),
-    }
+    flow_loop::dfu_enter(global, wait, demo)
 }
 
 /// A session on the one connected device in `mode` that the device flags

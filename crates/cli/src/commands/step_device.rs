@@ -46,8 +46,10 @@ fn connect(cx: &Cx) -> Step {
     let flow = cx.flow;
     let mut step = Step::new(StepId::Connect, "connect").for_device();
     // The board the flags name is one of them: its steps at once.
+    // (Nothing of them is resized: a run that only makes room offers none.)
+    let installs = cx.installer() && !flow.options.only_room;
     let named = cx.program.answers.board.as_ref().and_then(|board| flow.download_boards.iter().find(|d| d.board == *board));
-    if let Some(board) = named.filter(|_| cx.installer()) {
+    if let Some(board) = named.filter(|_| installs) {
         return step.now(CONNECT).sends([Event::DownloadSteps(board.board.clone())]);
     }
     if let Some(device) = &flow.restarting {
@@ -56,7 +58,7 @@ fn connect(cx: &Cx) -> Step {
     if flow.in_use().is_some() {
         return step.now("Waiting for it to be free");
     }
-    match flow.download_boards.first().filter(|_| cx.installer()) {
+    match flow.download_boards.first().filter(|_| installs) {
         Some(board) => {
             step.keys.push(('f', vec![Event::DownloadSteps(board.board.clone())]));
             step.now(format!("{CONNECT} (f: {})", short(board)))
@@ -110,7 +112,8 @@ pub fn around(cx: &Cx, step: &mut Step) {
     let says = |text: &str| cx.says(text);
     // Finder offers to update or restore a device in recovery or DFU mode.
     let there = match &flow.state {
-        State::DfuAgain { recovery, by_hand, started, seen, .. } => recovery.is_some() || *by_hand || *started || matches!(seen, Some(UsbMode::Dfu | UsbMode::Recovery)),
+        // (A running Linux is reached first; it may ask for its password.)
+        State::DfuAgain { recovery, by_hand, started, seen, .. } => recovery.is_some() || *by_hand || (*started && *seen != Some(UsbMode::Installed)) || matches!(seen, Some(UsbMode::Dfu | UsbMode::Recovery)),
         State::Found { mode, .. } => matches!(mode, UsbMode::Dfu | UsbMode::Recovery | UsbMode::PwnedDfu) && cx.device().is_some_and(|d| !d.model.download_mode() && d.model != orchard_flow::Model::Galaxy),
         _ => false,
     };

@@ -50,6 +50,16 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   for its version.
 - The log's path under a failure stays inside the frame where it is longer
   than the row.
+- `orchard dfu enter` and `orchard resize` run on the installer's flow, as
+  `orchard install` does. A device that is unplugged, comes back in another
+  mode or starts its own system in the middle is followed, and a question it
+  has made pointless goes away. In a resize, Apple's restore system downloads
+  from the moment the ramdisk is the way, a device that restarts in the
+  middle is looked at again from its own record instead of being waited for,
+  and other devices have to be unplugged only where the start would take
+  any. `orchard resize --demo` goes through the ramdisk's way with a pretend
+  device (`ramdisk`, `snapshot`, `linux`, `full`). The ways with an app and
+  a run without a terminal work as before.
 - `orchard launch` goes step by step in the look of `orchard install` for a
   person at the terminal: the device, the way into DFU mode and its steps,
   and the start, with how to sign in over USB below the finished steps. It
