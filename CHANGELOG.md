@@ -34,47 +34,53 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   question the device has made pointless goes away by itself. What you need
   to know meanwhile (Allow, the cable, another program on the device) stands
   above the open question, which stays.
+- `orchard launch`, `orchard dfu enter` and `orchard resize` run the same
+  way for a person at the terminal, step by step in the look of `orchard
+  install`. Launch asks which system to start only where several are
+  installed, each with its kernel beside it; with nothing installed it
+  offers to install one in the same run. It ends with "Started Omarchy A."
+  and, where this computer installed the system, how to sign in (`orchard
+  shell`). Leaving its list restarts the device into its own system instead
+  of leaving it with a black screen. In a resize, Apple's restore system
+  downloads from the moment the ramdisk is the way, a device that restarts
+  in the middle is looked at again from its own record, and other devices
+  have to be unplugged only where the start would take any. The ways with
+  an app, a script, `--json`, `--list` and `--from-proxy` work as before.
+- `orchard launch --demo` (`start`, `choose`, `nothing`, `again`) and
+  `orchard resize --demo` (`ramdisk`, `snapshot`, `linux`, `full`,
+  `interrupted`) go through them with a pretend device.
+- The storage screen names a partition after iOS or iPadOS as the system it
+  holds (Omarchy A, with its boot partition counted in), and a resize says
+  when it removed the system snapshot.
 - `--yes` and `--erase-linux` no longer remove the system snapshot that
   holds iOS or iPadOS at its size: only `--remove-snapshot` does, or the
   typed word. A size from `--split` or `--size` that needs the snapshot gone
   asks for the word first, with everything it erases named; without a
   terminal it ends with what would be erased and changes nothing.
-- Ctrl-C in `orchard install` tells the installer first, so a device it took
-  into a temporary system or into recovery mode is restarted into its own.
-  Where nothing runs behind a question it is leaving, as Esc is: the question
-  closes with "Nothing was changed" and status 8. "Stopped by Ctrl-C." and
-  status 130 are for when something runs.
+- A download that fails while nothing waits for it is fetched again by
+  itself. One that a step waits for is said there, with "Try again"; it used
+  to end the run wherever it was.
+- With several devices connected, the one you pick is the run's: while it
+  is off USB the run waits for it by name, with `c` to choose another.
+- Ctrl-C tells the installer first, so a device it took into a temporary
+  system or into recovery mode is restarted into its own. At a question
+  with nothing running behind it, it is leaving, as Esc is: "Nothing was
+  changed" and status 8. "Stopped by Ctrl-C." and status 130 are for when
+  something runs. Esc leaves every step that only waits.
 - Leaving `orchard dfu enter` at a question ends with status 8, as leaving
   `orchard install` does (it was 14). Leaving its steps before they start
   restarts only the device the run is for; it used to take whatever device
-  was the only one on USB, also in a `--demo`.
+  was the only one on USB.
 - A password that wasn't taken starts empty: the account's, when it was too
   short, and a running system's or iOS's, when it was wrong. More typed behind
   the dots that stood there was wrong again. The Delete key works in what is
-  typed.
+  typed, and "Checking the password" shows while a running system checks it.
 - A system named on the command line has its step at once, above the question
   for its version.
 - The log's path under a failure stays inside the frame where it is longer
   than the row.
-- `orchard dfu enter` and `orchard resize` run on the installer's flow, as
-  `orchard install` does. A device that is unplugged, comes back in another
-  mode or starts its own system in the middle is followed, and a question it
-  has made pointless goes away. In a resize, Apple's restore system downloads
-  from the moment the ramdisk is the way, a device that restarts in the
-  middle is looked at again from its own record instead of being waited for,
-  and other devices have to be unplugged only where the start would take
-  any. `orchard resize --demo` goes through the ramdisk's way with a pretend
-  device (`ramdisk`, `snapshot`, `linux`, `full`). The ways with an app and
-  a run without a terminal work as before.
 - A list of systems or a release that takes more than half a second to come
-  says that it is being read; where it is there at once, nothing flickers.
-- `orchard launch` goes step by step in the look of `orchard install` for a
-  person at the terminal: the device, the way into DFU mode and its steps,
-  and the start, with how to sign in over USB below the finished steps. It
-  asks which system to start only where several are installed, and with
-  nothing installed it offers to install one in the same run. `--demo` goes
-  through it with a pretend device (`start`, `choose`, `nothing`, `again`).
-  A script, `--json`, `--list` and `--from-proxy` run as before.
+  says that it is being read.
 - A system names its channels as it likes: the installers show its own names
   and descriptions, and `--channel` takes them. A name the system doesn't have
   is refused with the ones it has.
