@@ -742,7 +742,7 @@ impl Ahead {
     }
 }
 
-/// The account, typed while the device starts.
+/// The account, answered while the device starts.
 fn ask_account(ui: &Ui, known: Known, round: &mut Round, unit: &Unit) -> Result<Account> {
     let mut form = Form::new(known);
     if form.answered() {
@@ -751,13 +751,13 @@ fn ask_account(ui: &Ui, known: Known, round: &mut Round, unit: &Unit) -> Result<
     }
     super::term::forget_typed();
     let mut redraw = true;
-    let mut shown = (String::new(), false);
+    let mut shown = None;
     loop {
         while round.step(None, Duration::ZERO)? {}
-        let below = meanwhile(round, unit);
-        if redraw || below != shown {
-            ui.step("Account", |room| form.rows(room, (&below.0, below.1)));
-            (redraw, shown) = (false, below);
+        let needs = meanwhile(round, unit);
+        if redraw || needs != shown {
+            ui.questions(|room| form.rows(room, needs.as_deref()), false);
+            (redraw, shown) = (false, needs);
         }
         let key = ui.key(Duration::from_millis(100));
         if key == Key::Nothing {
@@ -766,10 +766,11 @@ fn ask_account(ui: &Ui, known: Known, round: &mut Round, unit: &Unit) -> Result<
         redraw = true;
         match form.press(key) {
             Some(Ends::Done) => {
-                ui.step_over("Account", Some(&form.answer()));
+                ui.questions(|_| form.over(true), true);
+                orchard_cache::runlog::line("shown", &format!("Account: {}", form.answer()));
                 return Ok(form.account());
             }
-            Some(Ends::Left) if !form.begun() || ui.leaves(LEAVE, "Leave") => {
+            Some(Ends::Left) if ui.leaves(LEAVE, "Leave") => {
                 ui.step_over("Account", None);
                 return Err(leave(ui, unit));
             }
@@ -778,26 +779,21 @@ fn ask_account(ui: &Ui, known: Known, round: &mut Round, unit: &Unit) -> Result<
     }
 }
 
-/// What the device does while the account is typed, and whether it needs
-/// the person now.
-fn meanwhile(round: &Round, unit: &Unit) -> (String, bool) {
+/// What the device needs from the person while the account is answered; None
+/// while it goes on by itself.
+fn meanwhile(round: &Round, unit: &Unit) -> Option<String> {
     let flow = round.flow.as_ref();
-    if flow.is_some_and(|flow| matches!(flow.state, State::UsbAccessNeeded)) {
-        return ("Then this computer asks to allow USB access".into(), false);
-    }
-    if flow.is_some_and(|flow| flow.boot_stalled) || round.stuck() == Some(Stuck::Plug) {
-        return (unit.says("Unplug the cable at your iPad and plug it back in"), true);
+    match round.stuck() {
+        Some(Stuck::Allow) => return Some("Your Mac asks to connect it: click Allow".into()),
+        Some(Stuck::Plug) => return Some(unit.says("Unplug the cable at your iPad and plug it back in")),
+        None if flow.is_some_and(|flow| flow.boot_stalled) => return Some(unit.says("Unplug the cable at your iPad and plug it back in")),
+        None => {}
     }
     if flow.is_some_and(Flow::refusing) {
-        return ("Unplug the devices you don't want to install on".into(), true);
+        return Some("Unplug the devices you don't want to install on".into());
     }
-    match round.turn() {
-        Turn::Waits if cfg!(target_os = "macos") => (unit.says("Your iPad is starting. If your Mac asks, click Allow"), false),
-        Turn::Waits => (unit.says("Your iPad is starting"), false),
-        // Said, with the way on, once the account is there.
-        Turn::Failed(_) => (unit.says("Starting your iPad didn't work, it is tried again after this"), true),
-        _ => (unit.says("Your iPad is ready"), false),
-    }
+    // Said, with the way on, once the account is there.
+    matches!(round.turn(), Turn::Failed(_)).then(|| unit.says("Starting your iPad didn't work, it is tried again after this"))
 }
 
 /// The person leaves with the install system started: how the device gets
@@ -969,7 +965,7 @@ fn finish(ui: &Ui, unit: &Unit, args: &InstallArgs, mut round: Round, release: &
                 round.send(Event::Approve(true));
                 round.send(Event::Continue);
             }
-            State::Installing { percent, streamed, link, .. } => {
+            State::Installing { percent, streamed, step, link, .. } => {
                 let gone = matches!(link, Link::Lost);
                 if gone && !lost {
                     ui.warn(for_device("The connection to your iPad dropped. Plug the cable back in, it goes on where it was."));
@@ -978,7 +974,7 @@ fn finish(ui: &Ui, unit: &Unit, args: &InstallArgs, mut round: Round, release: &
                 if let Some(percent) = flow.backup {
                     ui.percent(&format!("Backing up the {}", flow.state.device().map_or("device", |d| orchard_flow::whole_word(d.model))), percent.into());
                 } else if *streamed {
-                    ui.now(&format!("Finishing {name}"));
+                    ui.now_at(&format!("Finishing {name}"), step.as_deref().unwrap_or_default());
                 } else if fetching.is_none() {
                     since.get_or_insert_with(Instant::now);
                     ui.percent(&writing, (*percent).into());
@@ -1004,7 +1000,7 @@ fn finish(ui: &Ui, unit: &Unit, args: &InstallArgs, mut round: Round, release: &
         round.step(Some(ui), Duration::from_millis(100))?;
     }
     resize::end_on_interrupt();
-    ui.done(&match since {
+    ui.achieved(&match since {
         Some(since) => format!("Installed {name} in {}", spoken(since.elapsed())),
         None => format!("Installed {name}"),
     });
@@ -1015,9 +1011,10 @@ fn finish(ui: &Ui, unit: &Unit, args: &InstallArgs, mut round: Round, release: &
     }
     // One that starts by itself where it belongs has nothing to wait for.
     if let Some(line) = model.and_then(orchard_flow::after_install) {
-        ui.end(line);
+        ui.close("", &[], line);
         return Ok(());
     }
+    let mut running = String::new();
     // The system says when it is up, where its release has it do so.
     let wait = orchard_runtime::ready::listen();
     if release.ready.is_some() && !wait.is_zero() {
@@ -1035,20 +1032,22 @@ fn finish(ui: &Ui, unit: &Unit, args: &InstallArgs, mut round: Round, release: &
             round.step(None, Duration::from_millis(200))?;
         }
         match ready(&round) {
-            true => ui.done(&format!("{name} is running")),
+            true => running = format!("{name} is running."),
             false => ui.warn(&format!("{name} hasn't said yet that it is up. Look at the screen of your {}.", orchard_flow::device_word())),
         }
     }
+    let flow = round.flow.as_ref();
+    let mut commands = Vec::new();
     if let Some(account) = account.filter(|account| account.ssh) {
-        let alias = round.flow.as_ref().and_then(|flow| flow.ssh_name.clone());
-        ui.answered("Sign in", &orchard_flow::ssh_command(&account.username, alias.as_deref()));
+        commands.push(("Sign in", orchard_flow::ssh_command(&account.username, flow.and_then(|flow| flow.ssh_name.as_deref()))));
     }
-    let erased = round.flow.as_ref().is_some_and(|flow| flow.whole_ipad);
-    ui.end(&match model.and_then(|model| orchard_flow::starts_by_itself(model, name)) {
-        Some(line) => line,
-        None if erased => format!("{} Start it with orchard launch", for_device(orchard_flow::RESTART_WITHOUT_IPADOS)),
-        None => "After a restart, start it with orchard launch".to_owned(),
-    });
+    let own = model.and_then(|model| orchard_flow::starts_by_itself(model, name));
+    if own.is_none() {
+        commands.push(("After a restart", "orchard launch".to_owned()));
+    }
+    let erased = flow.is_some_and(|flow| flow.whole_ipad);
+    let note = own.unwrap_or_else(|| if erased { for_device(orchard_flow::RESTART_WITHOUT_IPADOS).to_owned() } else { String::new() });
+    ui.close(&running, &commands, &note);
     Ok(())
 }
 

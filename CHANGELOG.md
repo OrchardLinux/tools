@@ -15,10 +15,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 - `orchard install` goes step by step in the look of `orchard resize`, on
   every device and with every option: the device, the system, the storage,
-  DFU mode and the account, typed while the device starts. On 64-bit
+  DFU mode and the account, answered while the device starts. On 64-bit
   devices the storage comes first, so making room takes two rounds into DFU
-  mode instead of three. It
-  shows the boot partition, the new system and what stays or is erased.
+  mode instead of three. It shows the boot partition, the new system and what
+  stays or is erased, and asks for the password, the PIN and SSH one after
+  the other, with Esc to go back. How to sign in and start the system again
+  stands below the finished steps.
   Without a terminal and with `--json` it runs as before.
 - A system names its channels as it likes: the installers show its own names
   and descriptions, and `--channel` takes them. A name the system doesn't have

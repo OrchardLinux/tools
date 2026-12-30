@@ -1,16 +1,15 @@
-//! The account of the new system as one step: every field in the same rows
-//! from the start, typed while the device starts. Plain functions of the
-//! keys and a width; [`super::install_steps`] draws them.
-use super::prompts::{ink, strong, Key};
-use super::term::{self, BLUE, FG, MUTED, SUB, TITLE, YELLOW};
+//! The account of the new system, one question at a time: the password, the
+//! lock screen PIN and SSH, answered while the device starts. All of them are
+//! one block until the last answer, so Esc goes back to the one before. Plain
+//! functions of the keys and a width; [`super::install_steps`] draws them.
+use super::prompts::{answer_rows, choice_row, footed, ink, strong, Key};
+use super::term::{self, BLUE, SUB, TITLE};
 use orchard_flow::Account;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Field {
+enum Question {
     Password,
-    PasswordAgain,
     Pin,
-    PinAgain,
     Ssh,
 }
 
@@ -33,8 +32,10 @@ pub enum Ends {
 
 pub struct Form {
     known: Known,
-    fields: Vec<Field>,
+    questions: Vec<Question>,
     at: usize,
+    /// On the second row, where the answer is repeated.
+    repeating: bool,
     password: [String; 2],
     pin: [String; 2],
     ssh: bool,
@@ -43,56 +44,48 @@ pub struct Form {
 }
 
 /// The columns of the names.
-const NAMES: usize = 15;
+const NAMES: usize = 8;
 
 impl Form {
     pub fn new(known: Known) -> Form {
-        let mut fields = Vec::new();
+        let mut questions = Vec::new();
         if known.password.is_none() {
-            fields.extend([Field::Password, Field::PasswordAgain]);
+            questions.push(Question::Password);
         }
         if known.wants_pin && known.pin.is_none() {
-            fields.extend([Field::Pin, Field::PinAgain]);
+            questions.push(Question::Pin);
         }
         if known.ssh.is_none() {
-            fields.push(Field::Ssh);
+            questions.push(Question::Ssh);
         }
-        Form { fields, at: 0, password: Default::default(), pin: Default::default(), ssh: known.ssh.unwrap_or(true), known, note: None }
+        Form { questions, at: 0, repeating: false, password: Default::default(), pin: Default::default(), ssh: known.ssh.unwrap_or(true), known, note: None }
     }
 
     /// Nothing is left to ask.
     pub fn answered(&self) -> bool {
-        self.fields.is_empty()
+        self.questions.is_empty()
     }
 
-    /// Whether something was typed that leaving throws away.
-    pub fn begun(&self) -> bool {
-        self.at > 0 || !self.password[0].is_empty() || !self.pin[0].is_empty()
+    fn here(&self) -> Option<Question> {
+        self.questions.get(self.at).copied()
     }
 
-    fn typed(&mut self) -> Option<&mut String> {
-        match self.fields.get(self.at)? {
-            Field::Password => Some(&mut self.password[0]),
-            Field::PasswordAgain => Some(&mut self.password[1]),
-            Field::Pin => Some(&mut self.pin[0]),
-            Field::PinAgain => Some(&mut self.pin[1]),
-            Field::Ssh => None,
+    /// Both rows of the question the person is on.
+    fn typed(&mut self) -> Option<&mut [String; 2]> {
+        match self.here()? {
+            Question::Password => Some(&mut self.password),
+            Question::Pin => Some(&mut self.pin),
+            Question::Ssh => None,
         }
     }
 
-    /// What keeps the field the person is on from being taken.
-    fn wrong(&mut self) -> Option<&'static str> {
-        match self.fields.get(self.at)? {
-            Field::Password if self.password[0].chars().count() < 8 => Some("The password needs 8 or more characters"),
-            Field::PasswordAgain if self.password[0] != self.password[1] => {
-                self.password[1].clear();
-                Some("The passwords don't match, repeat it")
-            }
-            Field::Pin if self.pin[0].len() != 6 => Some("The PIN needs 6 digits"),
-            Field::PinAgain if self.pin[0] != self.pin[1] => {
-                self.pin[1].clear();
-                Some("The PINs don't match, repeat it")
-            }
+    /// What keeps the row the person is on from being taken.
+    fn wrong(&self) -> Option<&'static str> {
+        match (self.here()?, self.repeating) {
+            (Question::Password, false) if self.password[0].chars().count() < 8 => Some("The password needs 8 or more characters"),
+            (Question::Password, true) if self.password[0] != self.password[1] => Some("The passwords don't match, repeat it"),
+            (Question::Pin, false) if self.pin[0].len() != 6 => Some("The PIN needs 6 digits"),
+            (Question::Pin, true) if self.pin[0] != self.pin[1] => Some("The PINs don't match, repeat it"),
             _ => None,
         }
     }
@@ -101,35 +94,54 @@ impl Form {
         if key != Key::Nothing {
             self.note = None;
         }
-        let here = self.fields.get(self.at).copied();
+        let ssh = self.here() == Some(Question::Ssh);
+        let row = usize::from(self.repeating);
         match key {
-            Key::Leave => return Some(Ends::Left),
+            // Back to the question before, which is answered anew.
+            Key::Leave => {
+                if self.at == 0 {
+                    return Some(Ends::Left);
+                }
+                self.clear();
+                self.at -= 1;
+                self.clear();
+            }
+            Key::Up | Key::Down if ssh => self.ssh = key == Key::Up,
             Key::Enter | Key::Down => {
                 self.note = self.wrong();
-                if self.note.is_none() {
-                    if self.at + 1 < self.fields.len() {
-                        self.at += 1;
-                    } else if key == Key::Enter {
+                if self.note.is_some() {
+                    if let Some(typed) = self.typed().filter(|_| row == 1) {
+                        typed[1].clear();
+                    }
+                } else if !ssh && row == 0 {
+                    self.repeating = true;
+                } else if key == Key::Enter {
+                    // Only Enter answers a question.
+                    if self.at + 1 == self.questions.len() {
                         return Some(Ends::Done);
+                    }
+                    (self.at, self.repeating) = (self.at + 1, false);
+                }
+            }
+            Key::Up => self.repeating = false,
+            Key::Back => {
+                if let Some(typed) = self.typed() {
+                    typed[row].pop();
+                    if row == 0 {
+                        typed[1].clear();
                     }
                 }
             }
-            Key::Up => self.at = self.at.saturating_sub(1),
-            Key::Left | Key::Right | Key::Char(' ') if here == Some(Field::Ssh) => self.ssh = !self.ssh,
-            Key::Back => {
-                let first = matches!(here, Some(Field::Password | Field::Pin));
-                if let Some(text) = self.typed() {
-                    text.pop();
-                }
-                self.unrepeat(first);
-            }
             Key::Char(c) => {
-                let digits = matches!(here, Some(Field::Pin | Field::PinAgain));
-                if digits && !c.is_ascii_digit() {
+                let pin = self.here() == Some(Question::Pin);
+                if pin && !c.is_ascii_digit() {
                     self.note = Some("The PIN takes digits only");
-                } else if let Some(text) = self.typed().filter(|text| !digits || text.len() < 6) {
-                    text.push(c);
-                    self.unrepeat(matches!(here, Some(Field::Password | Field::Pin)));
+                } else if let Some(typed) = self.typed().filter(|typed| !pin || typed[row].len() < 6) {
+                    typed[row].push(c);
+                    // A changed one is repeated anew.
+                    if row == 0 {
+                        typed[1].clear();
+                    }
                 }
             }
             _ => {}
@@ -137,60 +149,60 @@ impl Form {
         None
     }
 
-    /// A changed password is repeated anew.
-    fn unrepeat(&mut self, changed: bool) {
-        match self.fields.get(self.at) {
-            Some(Field::Password) if changed => self.password[1].clear(),
-            Some(Field::Pin) if changed => self.pin[1].clear(),
-            _ => {}
+    fn clear(&mut self) {
+        self.repeating = false;
+        if let Some(typed) = self.typed() {
+            *typed = Default::default();
         }
     }
 
-    /// The step's rows, always as many. `below`: what goes on meanwhile, and
-    /// whether it needs the person.
-    pub fn rows(&self, room: usize, below: (&str, bool)) -> Vec<String> {
-        let row = |name: &str, value: String| format!("{}  {value}", ink(SUB, &format!("{name:<NAMES$}")));
-        let left = room.saturating_sub(NAMES + 5);
-        let mut rows = vec![row("Username", ink(FG, &term::cut_end(&self.known.user, left)))];
-        for (i, field) in self.fields.iter().enumerate() {
-            let on = i == self.at;
-            let hidden = |text: &str| {
-                // A long one shows its end: the dots never leave the row.
-                let dots = "•".repeat(text.chars().count().min(left));
-                format!("{}{}", ink(BLUE, &dots), if on { ink(TITLE, "▏") } else { String::new() })
-            };
-            rows.push(match field {
-                Field::Password => row("Password", hidden(&self.password[0])),
-                Field::PasswordAgain => row("Repeat password", hidden(&self.password[1])),
-                Field::Pin => row("Lock screen PIN", hidden(&self.pin[0])),
-                Field::PinAgain => row("Repeat PIN", hidden(&self.pin[1])),
-                Field::Ssh => {
-                    let choice = |name: &str, chosen: bool| {
-                        let mark = if chosen { ink(BLUE, "●") } else { ink(MUTED, "○") };
-                        let text = if chosen && on { strong(TITLE, name) } else { ink(if chosen { FG } else { MUTED }, name) };
-                        format!("{mark} {text}")
-                    };
-                    row("SSH", format!("{}   {}", choice(HERE, self.ssh), choice("Off", !self.ssh)))
-                }
-            });
+    fn title(&self, question: Question) -> String {
+        match question {
+            Question::Password => format!("{}{}{}", strong(TITLE, "Password for the "), strong(BLUE, &self.known.user), strong(TITLE, " user")),
+            Question::Pin => strong(TITLE, "Lock screen PIN"),
+            Question::Ssh => strong(TITLE, "SSH"),
         }
-        rows.push(String::new());
-        let last = self.at + 1 == self.fields.len();
-        let keys = match self.fields.get(self.at) {
-            Some(Field::Ssh) => "← → choose · Enter done · Esc cancel",
-            _ if last => "Enter done · Esc cancel",
-            _ => "Enter next · Esc cancel",
+    }
+
+    /// The questions answered so far, as they stay.
+    pub fn over(&self, done: bool) -> Vec<String> {
+        let answered = if done { self.questions.len() } else { self.at };
+        self.questions[..answered]
+            .iter()
+            .flat_map(|question| {
+                let answer = match question {
+                    Question::Ssh if self.ssh => HERE,
+                    Question::Ssh => "Off",
+                    _ => "Set",
+                };
+                answer_rows(&self.title(*question), answer)
+            })
+            .collect()
+    }
+
+    /// The whole block. `needs`: what the device needs from the person
+    /// meanwhile; it stands in the frame's end, where a wrong answer is said.
+    pub fn rows(&self, room: usize, needs: Option<&str>) -> Vec<String> {
+        let mut block = self.over(false);
+        let Some(question) = self.here() else { return block };
+        let left = room.saturating_sub(NAMES + 6);
+        let row = |name: &str, i: usize, text: &str| {
+            // A long one shows its end: the dots never leave the row.
+            let dots = "•".repeat(text.chars().count().min(left));
+            let on = usize::from(self.repeating) == i;
+            format!("  {}  {}{}", ink(SUB, &format!("{name:<NAMES$}")), ink(BLUE, &dots), if on { ink(TITLE, "▏") } else { String::new() })
         };
-        let cut = |text: &str| term::cut_end(text, room);
-        rows.push(match self.note {
-            Some(note) => ink(YELLOW, &cut(note)),
-            None => ink(MUTED, &cut(keys)),
-        });
-        rows.push(ink(if below.1 { YELLOW } else { MUTED }, &cut(below.0)));
-        rows
+        let rows = match question {
+            Question::Password => vec![row("Password", 0, &self.password[0]), row("Repeat", 1, &self.password[1])],
+            Question::Pin => vec![row("6 digits", 0, &self.pin[0]), row("Repeat", 1, &self.pin[1])],
+            Question::Ssh => vec![choice_row(self.ssh, HERE, KEY, room), choice_row(!self.ssh, &format!("{:<width$}", "Off", width = HERE.len()), "", room)],
+        };
+        let end = self.note.or(needs).map(|text| term::cut_end(text, room.saturating_sub(3)));
+        block.extend(footed(&self.title(question), rows, end.as_deref()));
+        block
     }
 
-    /// The step's answer: "tablet, SSH from this Mac".
+    /// The answer in one line where nothing is asked: "tablet, SSH from this Mac".
     pub fn answer(&self) -> String {
         match self.ssh {
             true => format!("{}, SSH from this {}", self.known.user, computer()),
@@ -208,6 +220,8 @@ impl Form {
     }
 }
 
+/// What SSH from here means.
+const KEY: &str = if cfg!(target_os = "macos") { "sign in with this Mac's key" } else { "sign in with this computer's key" };
 const HERE: &str = if cfg!(target_os = "macos") { "From this Mac" } else { "From this computer" };
 
 fn computer() -> &'static str {
@@ -227,34 +241,55 @@ mod tests {
     }
 
     fn plain(form: &Form, room: usize) -> Vec<String> {
-        form.rows(room, ("Starting your iPad", false)).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect()
+        form.rows(room, None).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect()
     }
 
     #[test]
-    fn the_account_is_typed_in_one_go() {
+    fn one_question_after_the_other() {
         let mut f = form(true);
-        assert_eq!(write(&mut f, "correct horse\ncorrect horse\n123456\n123456\n"), None);
+        assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password  ▏", "│  Repeat", "└"]);
+        write(&mut f, "correct horse\ncorrect horse\n");
+        assert_eq!(plain(&f, 60), ["◇  Password for the tablet user", "│  Set", "│", "◆  Lock screen PIN", "│  6 digits  ▏", "│  Repeat", "└"]);
+        assert_eq!(write(&mut f, "123456\n123456\n"), None);
+        let ssh = plain(&f, 60);
+        assert!(ssh[6] == "◆  SSH" && ssh[7].starts_with("│  ● From this ") && ssh[8] == "│  ○ Off", "{ssh:#?}");
         assert_eq!(f.press(Key::Enter), Some(Ends::Done));
         let account = f.account();
         assert!(account.valid() && account.ssh && account.pin == "123456" && account.password == "correct horse");
-        assert!(f.answer().starts_with("tablet, SSH from this "));
+        assert_eq!(f.over(true).len(), 9);
     }
 
     #[test]
-    fn a_wrong_answer_is_said_and_asked_again() {
+    fn ssh_is_a_list() {
+        let mut f = Form::new(Known { user: "tablet".into(), password: Some("12345678".into()), ..Default::default() });
+        f.press(Key::Down);
+        assert!(!f.account().ssh);
+        f.press(Key::Up);
+        assert!(f.account().ssh);
+    }
+
+    #[test]
+    fn a_wrong_answer_is_said_and_only_it_is_asked_again() {
         let mut f = form(false);
         write(&mut f, "short\n");
-        assert!(plain(&f, 60).contains(&"The password needs 8 or more characters".to_owned()));
+        assert_eq!(plain(&f, 60).last().unwrap(), "└  The password needs 8 or more characters");
         write(&mut f, "er one\nshorter two\n");
-        assert_eq!((f.at, f.password[1].as_str()), (1, ""));
+        assert_eq!((f.repeating, f.password[0].as_str(), f.password[1].as_str()), (true, "shorter one", ""));
         assert_eq!(f.note, Some("The passwords don't match, repeat it"));
-        write(&mut f, "shorter one\n");
-        assert_eq!(f.at, 2);
         // Changed afterwards: repeated again.
-        f.press(Key::Up);
+        write(&mut f, "shorter");
         f.press(Key::Up);
         f.press(Key::Back);
-        assert!(f.password[1].is_empty());
+        assert!(f.password[1].is_empty() && f.password[0] == "shorter on");
+    }
+
+    #[test]
+    fn esc_goes_back_one_question_and_leaves_from_the_first() {
+        let mut f = form(true);
+        write(&mut f, "12345678\n12345678\n123456\n1");
+        assert_eq!(f.press(Key::Leave), None);
+        assert_eq!((f.here(), f.repeating, f.password[0].as_str(), f.pin[0].as_str()), (Some(Question::Password), false, "", ""));
+        assert_eq!(f.press(Key::Leave), Some(Ends::Left));
     }
 
     #[test]
@@ -270,11 +305,13 @@ mod tests {
         let mut f = form(true);
         let rows = plain(&f, 60).len();
         write(&mut f, "a very long password that is wider than the row it is typed in\n");
-        for room in [47, 60, 89] {
+        for room in [30, 47, 60, 89] {
             let shown = plain(&f, room);
             assert_eq!(shown.len(), rows);
-            assert!(shown.iter().all(|row| term::text_width(row) <= room && !row.contains("wider")), "{room}: {shown:#?}");
+            assert!(shown.iter().skip(1).all(|row| term::text_width(row) <= room && !row.contains("wider")), "{room}: {shown:#?}");
         }
+        // What the device needs stands in the frame's end: no row more.
+        assert_eq!(f.rows(60, Some("Unplug the cable")).len(), rows);
     }
 
     #[test]

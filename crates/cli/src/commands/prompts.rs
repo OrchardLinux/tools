@@ -101,9 +101,38 @@ fn open(mark: &str, rgb: u32, title: &str, rows: impl IntoIterator<Item = String
     block
 }
 
+/// As [`open`], for a painted title and rows; `end` stands in the frame's
+/// end, as a list says what is wrong there.
+pub fn footed(title: &str, rows: Vec<String>, end: Option<&str>) -> Vec<String> {
+    let rgb = if end.is_some() { YELLOW } else { BLUE };
+    let mut block = open("◆", rgb, title, rows);
+    if let (Some(end), Some(last)) = (end, block.last_mut()) {
+        *last = ink(rgb, &format!("└  {end}"));
+    }
+    block
+}
+
+/// A row of a list, as the lists draw theirs; the hint only where it fits.
+pub fn choice_row(on: bool, name: &str, hint: &str, room: usize) -> String {
+    let hint = if term::text_width(name) + term::text_width(hint) + 8 <= room { hint } else { "" };
+    format!("  {} {}   {}", Look.radio_symbol(&ThemeState::Active, on), ink(if on { TITLE } else { SUB }, name), ink(MUTED, hint))
+}
+
 /// A step that is over: its title and its answer.
-fn answer_rows(title: &str, answer: &str) -> Vec<String> {
+pub fn answer_rows(title: &str, answer: &str) -> Vec<String> {
     vec![format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, title)), format!("{}  {}", side(TRACK), ink(SUB, answer)), side(TRACK)]
+}
+
+/// The frame's end and what stands below it ([`Ui::close`]).
+fn closing(says: &str, commands: &[(&str, String)], note: &str, room: usize) -> Vec<String> {
+    let text = |text: &str, rgb| match text {
+        "" => vec![],
+        text => [String::new()].into_iter().chain(rich(text, rgb, room.saturating_sub(3)).into_iter().map(|row| format!("   {row}"))).collect(),
+    };
+    let widest = commands.iter().map(|(what, _)| term::text_width(what)).max().unwrap_or(0);
+    let rows = commands.iter().map(|(what, run)| format!("   {}   {}", ink(SUB, &format!("{what:<widest$}")), ink(BLUE, run)));
+    let gap = (!commands.is_empty()).then(String::new);
+    [vec![side(TRACK).replace('│', "└")], text(says, TITLE), gap.into_iter().chain(rows).collect(), text(note, MUTED), vec![String::new()]].concat()
 }
 
 /// TEXT in rows of at most ROOM columns, `**words**` in bold.
@@ -174,7 +203,8 @@ enum Left {
 
 /// What turns on the last line.
 enum Live {
-    Turning(String),
+    /// What goes on, and which part of it, muted.
+    Turning(String, String),
     Filling(String, u32),
 }
 
@@ -222,7 +252,13 @@ impl Screen {
         let room = self.room();
         let row = match &self.live {
             None => return,
-            Some(Live::Turning(text)) => format!("{mark}  {}", ink(FG, &term::cut_end(text, room.saturating_sub(3)))),
+            Some(Live::Turning(text, part)) => {
+                let text = term::cut_end(text, room.saturating_sub(3));
+                let left = room.saturating_sub(term::text_width(&text) + 5);
+                // No room for a word of it: none.
+                let part = if part.is_empty() || left < 8 { String::new() } else { format!("  {}", ink(MUTED, &term::cut_end(part, left))) };
+                format!("{mark}  {}{part}", ink(FG, &text))
+            }
             Some(Live::Filling(text, percent)) => {
                 let width = BAR.min(room.saturating_sub(term::text_width(text) + 11));
                 format!("{mark}  {}  {}  {percent:>3}%", strong(TITLE, text), cells(width * *percent as usize / 100, width))
@@ -615,11 +651,17 @@ impl Ui {
 
     /// What goes on now, until the next step or line.
     pub fn now(&self, text: &str) {
-        let Some(mut screen) = self.screen() else { return self.plain(text) };
+        self.now_at(text, "");
+    }
+
+    /// As [`Ui::now`], with the part of it that runs.
+    pub fn now_at(&self, text: &str, part: &str) {
+        let said = if part.is_empty() { text.to_owned() } else { format!("{text}: {part}") };
+        let Some(mut screen) = self.screen() else { return self.plain(&said) };
         // Said again, it turns on.
-        if !matches!(&screen.live, Some(Live::Turning(now)) if now == text) {
-            shown(text);
-            screen.live = Some(Live::Turning(text.to_owned()));
+        if !matches!(&screen.live, Some(Live::Turning(now, at)) if now == text && at == part) {
+            shown(&said);
+            screen.live = Some(Live::Turning(text.to_owned(), part.to_owned()));
             screen.tick();
         }
     }
@@ -650,6 +692,32 @@ impl Ui {
         lines.extend(rows.map(|row| format!("{}  {row}", side(TRACK))));
         lines.push(side(TRACK));
         screen.settle(&lines);
+    }
+
+    /// As [`Ui::done`], for the one thing the whole run was for: in
+    /// orchard's gradient.
+    pub fn achieved(&self, text: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(text) };
+        shown(text);
+        let room = screen.room().saturating_sub(3);
+        let painted: String = term::gradient(&term::cut_end(text, room)).iter().map(|(text, rgb)| strong(*rgb, text)).collect();
+        screen.settle(&[format!("{}  {painted}", ink(VIOLET, "◇")), side(TRACK)]);
+    }
+
+    /// The steps are over: the frame closes, and what is good to know now
+    /// stands below it, no step of its own: a sentence, commands with what
+    /// each is for, and a note.
+    pub fn close(&self, says: &str, commands: &[(&str, String)], note: &str) {
+        let screen = self.screen();
+        let widest = commands.iter().map(|(what, _)| term::text_width(what)).max().unwrap_or(0);
+        let plain: Vec<String> = [says.to_owned()].into_iter().chain(commands.iter().map(|(what, run)| format!("{what:<widest$}   {run}"))).chain([note.to_owned()]).filter(|line| !line.is_empty()).collect();
+        let Some(mut screen) = screen else {
+            plain.iter().for_each(|line| self.plain(line));
+            return;
+        };
+        plain.iter().for_each(|line| shown(line));
+        let rows = closing(says, commands, note, screen.room());
+        screen.settle(&rows);
     }
 
     /// Something to know, a paragraph a line; `**words**` are bold. What
@@ -1004,6 +1072,20 @@ impl Ui {
         }
     }
 
+    /// Rows of several questions, drawn over the ones before; `over`: they
+    /// stay.
+    pub fn questions(&self, rows: impl FnOnce(usize) -> Vec<String>, over: bool) {
+        if let Some(mut screen) = self.screen() {
+            screen.live = None;
+            let rows = rows(screen.room());
+            if over {
+                screen.settle(&rows);
+            } else {
+                screen.block(&rows);
+            }
+        }
+    }
+
     /// The next key at a step, waited for at most this long.
     pub fn key(&self, wait: Duration) -> Key {
         self.screen().map_or(Key::Nothing, |mut screen| screen.key(wait))
@@ -1100,6 +1182,14 @@ mod tests {
         ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, "the split stopped").hint("your iPhone restarts into iOS"));
     }
 
+    #[test]
+    fn what_is_good_to_know_stands_below_the_closed_frame() {
+        let plain = |says: &str, commands: &[(&str, String)], note: &str| closing(says, commands, note, 60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>();
+        let commands = [("Sign in", "ssh ipad".to_owned()), ("After a restart", "orchard launch".to_owned())];
+        assert_eq!(plain("Omarchy A is running.", &commands, ""), ["└", "", "   Omarchy A is running.", "", "   Sign in           ssh ipad", "   After a restart   orchard launch", ""]);
+        assert_eq!(plain("", &[], "It starts by itself."), ["└", "", "   It starts by itself.", ""]);
+    }
+
     /// The terminal installer's screens as proposed, for a picture:
     /// `cargo test -p orchard-cli --lib the_install_proposal -- --ignored --nocapture`.
     #[test]
@@ -1118,13 +1208,8 @@ mod tests {
         let dfu = || answer_rows("DFU mode", "Ready, let go of the buttons");
         let account = || answer_rows("Account", "tablet, SSH from this Mac");
         show("1  DFU mode", vec![intro(), device(), browser(), step("DFU mode", super::super::dfu_steps::half_way(76))]);
-        let field = |name: &str, value: String| format!("{}  {value}", ink(SUB, &format!("{name:<16}")));
-        show("2  Account, while the iPhone starts", vec![intro(), device(), browser(), dfu(), step("Account", vec![
-            field("Username", ink(TITLE, "tablet")),
-            field("Password", ink(BLUE, "••••••••••")),
-            field("Repeat password", format!("{}{}", ink(BLUE, "•••••"), ink(TITLE, "▏"))),
-            field("SSH", format!("{} {}   {} {}", ink(BLUE, "●"), ink(TITLE, "From this Mac"), ink(MUTED, "○"), ink(SUB, "Off"))),
-        ])]);
+        let form = super::super::account_step::Form::new(super::super::account_step::Known { user: "tablet".into(), ..Default::default() });
+        show("2  Account, while the iPhone starts", vec![intro(), device(), browser(), dfu(), form.rows(80, None)]);
         let disk = Storage { total: 32 * split_bar::GB, os: "iOS".into(), now: 27 * split_bar::GB, used: 14 * split_bar::GB, floor: 14 * split_bar::GB, parts: vec![("Fedora Remix".into(), 5)], ..Default::default() };
         let rows: Vec<String> = storage::screen(&disk, &disk.start(), 88)
             .into_iter()
