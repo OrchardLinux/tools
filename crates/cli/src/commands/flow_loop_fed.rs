@@ -163,3 +163,29 @@ fn the_iphone_5_back_in_ios_ends_with_why_the_install_failed() {
         assert!(e.message.contains("couldn't be installed: the write stopped at 41%"), "{hangs_up}: {}", e.message);
     }
 }
+
+/// Esc where the run waits for a device: the flow is told once that the
+/// run is over.
+#[test]
+fn leaving_tells_the_flow_once() {
+    let mut connect = started();
+    connect.state = State::Connect;
+    let fed = Fed { flows: vec![(0., connect)], keys: vec![(0.4, "\x1b")], ..Default::default() };
+    let (ended, sent, _) = run_with(&program(Default::default()), fed);
+    assert!(matches!(ended, Ended::Left));
+    assert_eq!(sent, vec![Event::Quit]);
+}
+
+/// Esc leaves every step that only waits, not only one that waits for a
+/// device: here the app being put on the device.
+#[test]
+fn esc_leaves_a_step_that_waits_for_something_else_than_a_device() {
+    let device = orchard_runtime::demo::device();
+    let mut putting = started();
+    putting.at = Some((device.id.clone(), UsbMode::Normal));
+    putting.state = State::HelperInstalling { device };
+    let fed = Fed { flows: vec![(0., putting)], keys: vec![(0.4, "\x1b")], ..Default::default() };
+    let (ended, sent, took) = run_with(&program(Default::default()), fed);
+    assert!(matches!(ended, Ended::Left) && took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(sent, vec![Event::Quit]);
+}

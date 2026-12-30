@@ -111,16 +111,21 @@ pub struct Driven {
 /// As [`start`], saying what it waits for once that takes: the board data
 /// is read before the driver runs, and comes over the network where this
 /// computer doesn't have it yet.
-pub fn start_shown(ui: &Ui, options: driver::Options, demo: bool, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> orchard_cache::Result<Driven> {
+pub fn start_shown(ui: &Ui, options: driver::Options, demo: bool, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> Result<Driven, Ended> {
     let (done, started) = std::sync::mpsc::channel();
     std::thread::spawn(move || drop(done.send(start(options, demo, effects))));
     let since = Instant::now();
     loop {
         match started.recv_timeout(Duration::from_millis(50)) {
-            Ok(driven) => return driven,
+            Ok(driven) => return driven.map_err(|e| Ended::Failed(start_error(e, demo))),
+            // Ctrl-C ends it here as anywhere: nothing runs yet to be told.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if PRESSES.swap(0, Ordering::SeqCst) > 0 => {
+                ui.stopped(STOPPED);
+                return Err(Ended::Stopped);
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if since.elapsed() >= LATE => ui.now("Reading the board data"),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Error::new(Code::Io, "the installer stopped")),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Ended::Failed(Error::new(Code::Io, "the installer stopped"))),
         }
     }
 }
@@ -817,7 +822,8 @@ impl<'a> Loop<'a> {
                 }
                 let answer = match self.ui.key(Duration::from_millis(50)) {
                     Key::Char(c) => Some(Answer::Char(c)),
-                    Key::Leave if step.waits => Some(Answer::Left),
+                    // Whatever is waited for can be left, but what a guard holds.
+                    Key::Leave if step.guard.is_none() => Some(Answer::Left),
                     _ => None,
                 };
                 if let Some(answer) = answer {
@@ -1027,7 +1033,7 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
     catch_interrupts();
     let driven = match start_shown(ui, driver, demo, effects) {
         Ok(driven) => driven,
-        Err(e) => return Ended::Failed(start_error(e, demo)),
+        Err(ended) => return ended,
     };
     let ended = Loop::new(ui, &program, &driven, args.wait, Some(clash)).run();
     // The driver ends before the terminal is given back: nothing of it
@@ -1100,7 +1106,7 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         catch_interrupts();
         let driven = match start_shown(&ui, driver, demo, None) {
             Ok(driven) => driven,
-            Err(e) => return Ended::Failed(start_error(e, demo)),
+            Err(ended) => return ended,
         };
         // --entry starts the one it names, also where it is the only one.
         if args.entry.is_some() {
@@ -1163,7 +1169,7 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
     catch_interrupts();
     let driven = match start_shown(ui, options, program.demo, None) {
         Ok(driven) => driven,
-        Err(e) => return (Ended::Failed(start_error(e, program.demo)), Flow::new()),
+        Err(ended) => return (ended, Flow::new()),
     };
     let mut run = Loop::new(ui, program, &driven, wait, None);
     let ended = run.run();

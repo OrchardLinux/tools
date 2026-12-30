@@ -251,7 +251,8 @@ pub fn leave(cx: &Cx) -> Act {
         (_, true) => format!("Nothing was changed. Your {} is restarting into {}", cx.word(), cx.os()),
         _ => "Nothing was changed".to_owned(),
     };
-    Act { send: vec![Event::Quit], end: Some(End::Left(line)), ..Act::default() }
+    // The loop tells the flow as it ends, once.
+    Act { end: Some(End::Left(line)), ..Act::default() }
 }
 
 #[cfg(test)]
