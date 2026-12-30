@@ -374,6 +374,26 @@ fn a_device_held_back_is_asked_to_be_replugged_and_waited_for() {
     assert!(matches!(view(&allowed, &program, &local).end, Some(End::Reached(_))));
 }
 
+/// The split screen names a partition after iOS as its system, with its
+/// boot partition counted into it: nothing after iOS is left out, and the
+/// GB add up. A label no system has stays as it is, a helper too where no
+/// system follows it.
+#[test]
+fn the_split_screen_names_systems_and_keeps_the_total() {
+    use orchard_flow::Partition;
+    let part = |name: &str, filesystem: &str, gb: u32| Partition { name: name.into(), filesystem: filesystem.into(), gb };
+    let outside = vec![part("BOOT", "FAT32", 1), part("omarchy-a", "ext4", 20), part("Data", "ext4", 9), part("BOOT", "FAT32", 1)];
+    let lay = Layout { outside: outside.clone(), outside_bytes: 31 * GB, ..held(false) };
+    let mut flow = splitting(lay, true);
+    flow.systems = vec![orchard_flow::System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: Vec::new(), formerly: Vec::new(), unavailable: Default::default() }];
+    let program = Program { app: App::Installer, answers: Answers::default(), ends: EndsAt::Room, demo: false, ready: 0 };
+    let shown = view(&flow, &program, &Local { account: AccountAt::Done, ..Local::default() });
+    let Ask::Storage { disk, .. } = &shown.ask else { panic!("{shown:?}") };
+    assert_eq!(disk.parts, [("Omarchy A".to_owned(), 21), ("Data".to_owned(), 9), ("BOOT".to_owned(), 1)]);
+    assert_eq!(disk.parts.iter().map(|(_, gb)| gb).sum::<u32>(), outside.iter().map(|p| p.gb).sum::<u32>());
+    assert_eq!(disk.erased(false), ["Omarchy A (21 GB)", "Data (9 GB)", "BOOT (1 GB)"]);
+}
+
 /// The one picked among several is off USB: the run says which device it
 /// waits for, with a key to choose another, and Esc leaves.
 #[test]
