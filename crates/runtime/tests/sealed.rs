@@ -63,9 +63,14 @@ fn a_demo_touches_no_usb_no_usbmuxd_and_no_network() {
     let mut options = orchard_runtime::driver::Options::new(orchard_flow::App::Installer);
     options.cache = cache.clone();
     options.system = Some("omarchy-a".into());
-    let (tx, _heard) = std::sync::mpsc::channel();
-    let executor = options.executor(tx).unwrap();
-    assert!(executor.index().is_empty(), "no system set yet: the list's first");
+    // (The demo's driver starts under the seal, its system taken by name.)
+    struct Quiet;
+    impl orchard_runtime::driver::Observer for Quiet {
+        fn changed(&mut self, _flow: &orchard_flow::Flow) {}
+    }
+    let handle = orchard_runtime::driver::start_demo(options, Quiet).unwrap();
+    let executor = &handle.executor;
+    assert!(executor.plays_demo());
     let release = executor.release().unwrap();
     assert_eq!((release.name.as_str(), release.version.as_str()), ("Omarchy A", orchard_runtime::demo::RELEASE_VERSION));
     assert_eq!((release.account_user.as_deref(), release.account_pin, release.ready.is_some()), (Some("tablet"), true, true));
@@ -80,13 +85,8 @@ fn a_demo_touches_no_usb_no_usbmuxd_and_no_network() {
     let other = listed.iter().find(|d| d.system.id != "omarchy-a").expect("the demo lists several");
     executor.set_system(&other.repository, other.tags.as_deref(), other.system.pick(None));
     assert_eq!(executor.release().unwrap().name, other.system.name);
-    // The whole demo driver starts under the seal, its system taken by name.
-    struct Quiet;
-    impl orchard_runtime::driver::Observer for Quiet {
-        fn changed(&mut self, _flow: &orchard_flow::Flow) {}
-    }
-    let handle = orchard_runtime::driver::start_demo(options, Quiet).unwrap();
-    assert_eq!(handle.executor.release().unwrap().name, "Omarchy A");
+    executor.set_system(&listed[0].repository, listed[0].tags.as_deref(), listed[0].system.pick(None));
+    assert_eq!(executor.release().unwrap().name, "Omarchy A");
     let written: Vec<_> = walk(&cache);
     assert!(written.is_empty(), "nothing is cached: {written:?}");
     let _ = std::fs::remove_dir_all(&cache);

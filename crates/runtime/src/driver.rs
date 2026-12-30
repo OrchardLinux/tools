@@ -274,6 +274,9 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     crate::demo::seal();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
+    // What a program reads from it (the release) is the demo's own.
+    #[cfg(debug_assertions)]
+    executor.play_demo();
     // The terminal's system, chosen from the demo's list: its release is
     // the one the terminal reads (as `start` takes it from orchard's list).
     let mut observer = observer;

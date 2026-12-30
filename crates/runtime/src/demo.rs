@@ -178,6 +178,21 @@ pub fn play(case: &str) -> bool {
 /// one the approved screens show), the space it needs and recommends, and
 /// that the installed system says when it is up.
 pub const RELEASE_VERSION: &str = "0.6.4";
+/// When the demo's device is on USB, in seconds from the start.
+const FOUND_AFTER: f32 = 1.5;
+/// How long the demo's executor takes to read a release for a program
+/// that asks it itself ([`release`]): until the device is on USB.
+pub const RELEASE_READ: Duration = Duration::from_millis(2000);
+/// How long the terminal's demo reads orchard's list and a release:
+/// longer than the half second after which a run says what it reads
+/// ("Reading the list of systems", "Reading the release").
+const READS: f32 = 0.8;
+/// The release is read ahead, while the system and its version are
+/// answered: it outlasts those answers by that half second.
+const READS_RELEASE: f32 = 1.6;
+/// A running Linux lists its storage from when it is found: until after
+/// the release, and half a second more.
+const READS_STORAGE: f32 = 3.2;
 const NEEDS_GB: u64 = 8;
 const RECOMMENDS_GB: u64 = 16;
 
@@ -576,7 +591,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         _ if recovery.is_some() => UsbMode::Recovery,
         _ => UsbMode::Normal,
     };
-    let wait = if std::env::var_os("ORCHARD_DEMO_UNPLUGGED").is_some() { 9. } else { 1.5 };
+    let wait = if std::env::var_os("ORCHARD_DEMO_UNPLUGGED").is_some() { 9. } else { FOUND_AFTER };
     // The stick: nothing on USB until it is in download mode (1.2's link,
     // then its steps).
     // ORCHARD_DEMO_LOCKED: it was locked when it was plugged in, and
@@ -771,7 +786,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 }
                 // The running Debian lists its storage: the disk
                 // ORCHARD_DEMO_ENV names (none: it can't be read).
-                Effect::ReadStorage(_) => due.push((at(1.), Event::StorageRead(storage()))),
+                // (Read while the list and the release are: it is there
+                // half a second and more after them, and said as read.)
+                Effect::ReadStorage(_) => due.push((at(READS_STORAGE), Event::StorageRead(storage()))),
                 // Cancelled: nothing more of the shrink comes, iPadOS is as
                 // it was, and the device restarts into it.
                 Effect::CancelSplit => {
@@ -915,19 +932,23 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 Effect::Fetch(asset @ orchard_flow::Asset::RootImage) => {
                     // (Said with the choice it is read for: one made in the
                     // meantime doesn't take it.)
+                    // A terminal's release takes as long as a published
+                    // one's manifest does (READS): its run says that it
+                    // is read, as the approved recordings have it.
+                    let reads = if terminal { READS_RELEASE } else { 0.3 };
                     if let Some(release) = release_of(&next, &systems, terminal) {
                         let space = if terminal { space() } else { next.space };
                         match next.system.clone() {
-                            Some(system) => due.push((at(0.3), Event::ReleaseOf { system, space, release })),
+                            Some(system) => due.push((at(reads), Event::ReleaseOf { system, space, release })),
                             None => {
                                 if terminal {
-                                    due.push((at(0.3), Event::Space(space)));
+                                    due.push((at(reads), Event::Space(space)));
                                 }
-                                due.push((at(0.3), Event::Release(release)));
+                                due.push((at(reads), Event::Release(release)));
                             }
                         }
                     }
-                    due.push((at(0.5), Event::AssetReady(asset)));
+                    due.push((at(reads + 0.2), Event::AssetReady(asset)));
                 }
                 Effect::Fetch(asset) => due.push((at(0.5), Event::AssetReady(asset))),
                 Effect::FetchSystems => {
@@ -936,7 +957,15 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                         orchard_flow::set_system_name(&d.system.name);
                         observer.system(d);
                     }
-                    due.push((at(if listed { 0. } else { 0.8 }), Event::Systems(systems.iter().map(|d| d.system.clone()).collect())));
+                    // A terminal that asks for the system has its list
+                    // only after the device was found, and READS later:
+                    // its run says that the list is read.
+                    let after = match (listed, terminal) {
+                        (true, _) => 0.,
+                        (false, true) => FOUND_AFTER + READS,
+                        (false, false) => 0.8,
+                    };
+                    due.push((at(after), Event::Systems(systems.iter().map(|d| d.system.clone()).collect())));
                 }
                 Effect::UseSystem(chosen) => {
                     if let Some(d) = crate::distributions::find(&systems, &chosen.id) {
@@ -1172,7 +1201,7 @@ mod terminal_tests {
         };
         // Found in iOS: the ramdisk is the helper, and its files are on
         // their way before anything is asked.
-        let found = until("found", 10, &mut effects, &|flow| matches!(flow.state, State::Found { .. }) && !flow.system_open());
+        let found = until("found", 10, &mut effects, &|flow| matches!(flow.state, State::Found { .. }) && !flow.system_open() && flow.release.is_some());
         assert_eq!(found.helper(), Some(Helper::Ramdisk));
         // What a published release says, for the terminal: the space it
         // needs and recommends, its version, that it reports when it is up.

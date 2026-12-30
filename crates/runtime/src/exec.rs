@@ -249,6 +249,9 @@ fn paused() -> bool {
 
 #[derive(Clone)]
 pub struct Executor {
+    /// The demo's executor ([`Executor::play_demo`]): what a program reads
+    /// from it is the demo's own.
+    demo: Arc<std::sync::atomic::AtomicBool>,
     /// A board data directory given for development (`--data`).
     explicit_data: Option<PathBuf>,
     /// The board data in use, once resolved.
@@ -341,7 +344,19 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), gate: Arc::default(), chosen: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { demo: Arc::default(), explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), #[cfg(test)] fetcher: None, root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), gate: Arc::default(), chosen: Arc::default(), wanted: Arc::default(), chain_start: Arc::default(), ramdisk: Arc::default(), ramdisk_device: Arc::default(), ramdisk_fetch: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+    }
+
+    /// This is the demo's executor from here on: the release it hands
+    /// out is the demo's (`demo::release`), with nothing read and nothing
+    /// cached. The demo's driver sets it.
+    pub fn play_demo(&self) {
+        self.demo.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this is the demo's executor.
+    pub fn plays_demo(&self) -> bool {
+        self.demo.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings. Other ones than
@@ -1306,7 +1321,11 @@ impl Executor {
         // chosen from its list: the facts its flow shows, with nothing
         // read from the network and nothing written to the cache.
         #[cfg(debug_assertions)]
-        if orchard_cache::guard::sealed() {
+        if self.plays_demo() {
+            // (Read once, in the time a manifest takes: a program that
+            // reads it before it looks for the device finds the demo's
+            // device on USB by then, as the approved recordings have it.)
+            std::thread::sleep(crate::demo::RELEASE_READ);
             let rel = crate::demo::release(&index_ref, arm);
             *slot = Some(rel.clone());
             return Ok(rel);
