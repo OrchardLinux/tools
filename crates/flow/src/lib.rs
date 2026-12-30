@@ -919,10 +919,14 @@ pub struct Account {
     pub password_again: String,
     pub pin: String,
     pub pin_again: String,
-    /// "Allow SSH from this computer": import this computer's keys.
+    /// "Allow SSH from this computer": import this computer's keys. For a
+    /// system whose way in is USB debugging (`access = "adb"`), that.
     pub ssh: bool,
     /// The release asks for a lock screen PIN (`pin` under `[install.account]`).
     pub pin_asked: bool,
+    /// The system has no account for the installer to set (`account = false`
+    /// under `[install]`): nothing is asked, and nothing above counts.
+    pub none: bool,
 }
 
 /// The password and the PIN as `(hidden)`: an account formatted for a log
@@ -938,18 +942,21 @@ impl std::fmt::Debug for Account {
             .field("pin_again", &format_args!("{}", hidden(&self.pin_again)))
             .field("ssh", &self.ssh)
             .field("pin_asked", &self.pin_asked)
+            .field("none", &self.none)
             .finish()
     }
 }
 
 impl Account {
-    /// Ready to install: the PIN counts only where the release asks for one.
+    /// Ready to install: the PIN counts only where the release asks for one,
+    /// and nothing where the system has no account here.
     pub fn valid(&self) -> bool {
-        !self.username.is_empty()
-            && self.username.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-            && self.password.chars().count() >= 8
-            && self.password == self.password_again
-            && (!self.pin_asked || (self.pin.len() == 6 && self.pin.chars().all(|c| c.is_ascii_digit()) && self.pin == self.pin_again))
+        self.none
+            || (!self.username.is_empty()
+                && self.username.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+                && self.password.chars().count() >= 8
+                && self.password == self.password_again
+                && (!self.pin_asked || (self.pin.len() == 6 && self.pin.chars().all(|c| c.is_ascii_digit()) && self.pin == self.pin_again)))
     }
 }
 

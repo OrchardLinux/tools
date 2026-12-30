@@ -116,7 +116,15 @@ fn account() -> Account {
         pin_again: "123456".into(),
         ssh: false,
         pin_asked: true,
+        none: false,
     }
+}
+
+#[test]
+fn a_system_without_an_account_here_needs_none_typed() {
+    assert!(!Account::default().valid());
+    assert!(Account { none: true, ..Account::default() }.valid());
+    assert!(Account { none: true, ssh: true, ..Account::default() }.valid());
 }
 
 #[test]
@@ -4326,7 +4334,7 @@ fn an_ipad_gone_after_m1n1_started_is_lost_until_it_is_back() {
 /// of their secrets.
 #[test]
 fn secrets_never_show_in_a_formatted_effect_state_or_event() {
-    let account = Account { username: "me".into(), password: "hunter2-pass".into(), password_again: "hunter2-pass".into(), pin: "246810".into(), pin_again: "246810".into(), ssh: false, pin_asked: true };
+    let account = Account { username: "me".into(), password: "hunter2-pass".into(), password_again: "hunter2-pass".into(), pin: "246810".into(), pin_again: "246810".into(), ssh: false, pin_asked: true, none: false };
     let said = [
         format!("{:?}", Effect::SignIn { apple_id: "me@example.com".into(), password: "hunter2-pass".into() }),
         format!("{:?}", Effect::SubmitCode("246810".into())),

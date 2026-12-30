@@ -1123,8 +1123,13 @@ impl Worker {
             orchard_cache::note!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
             plan["kernel_package"] = kernel_package_plan(pkg);
         }
-        if let Some(a) = plan.get_mut("account").filter(|a| a.is_object()) {
+        if let Some(a) = plan.get_mut("account").filter(|a| a.is_object() && release.access == crate::release::Access::Ssh) {
             self.ssh_access(a, account, &device)?;
+        }
+        // USB debugging, where that is the system's way in and it was
+        // chosen: this computer's adb key, for the system's finishing program.
+        if release.access == crate::release::Access::Adb && account.ssh {
+            plan["usb_debugging"] = json!({"key": crate::adb_key::here()?});
         }
         // The started system says when it is ready (orchard's install step adds that to it).
         if let Some(ready) = release.ready.as_ref().filter(|_| self.disk.is_none()) {
