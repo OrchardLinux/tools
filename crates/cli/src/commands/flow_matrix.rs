@@ -370,3 +370,90 @@ fn a_device_held_back_is_asked_to_be_replugged_and_waited_for() {
     let (allowed, _) = sent_as(app, flow, &[Event::HeldBack(false)]);
     assert!(matches!(view(&allowed, &program, &local).end, Some(End::Reached(_))));
 }
+
+/// Every state the flow can stand in, after everything USB can do to it:
+/// the terminal's step says something, and there is a way on or out. A
+/// question is one, an end is one, and so is Esc at a step that waits.
+/// The only steps that wait without a key are those behind which
+/// something runs that ends them, named here.
+#[test]
+fn every_state_after_every_usb_event_says_something_and_can_be_left() {
+    use UsbMode::*;
+    let mut wrong = Vec::new();
+    let mut rows = 0;
+    for app in [App::Installer, App::Launcher] {
+        for helper in [None, Some(Helper::Ramdisk)] {
+            if app == App::Launcher && helper.is_some() {
+                continue;
+            }
+            let program = Program { app, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 };
+            for (name, state, at) in states() {
+                let launcher_state = matches!(state, State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. });
+                let installer_state = matches!(
+                    state,
+                    State::HelperInstalling { .. }
+                        | State::HelperInstallFailed { .. }
+                        | State::HelperSteps { .. }
+                        | State::WaitingForIpados { .. }
+                        | State::ChooseSplit { .. }
+                        | State::Splitting { .. }
+                        | State::SplitDone { .. }
+                        | State::SplitInterrupted { .. }
+                        | State::CreateAccount { .. }
+                        | State::NotPrepared { .. }
+                        | State::Installing { .. }
+                        | State::InstallFailed { .. }
+                );
+                if (app == App::Installer && launcher_state) || (app == App::Launcher && installer_state) {
+                    continue;
+                }
+                let id = dev().id;
+                let mut events: Vec<(String, Vec<Event>)> = vec![
+                    ("(as is)".into(), vec![]),
+                    ("Detached".into(), vec![Event::Detached { id: id.clone() }]),
+                    ("Detached+Timeout+AwayLong".into(), vec![Event::Detached { id: id.clone() }, Event::Timeout, Event::AwayLong]),
+                    ("Timeout".into(), vec![Event::Timeout]),
+                    ("ChainFailed".into(), vec![Event::ChainFailed("no".into())]),
+                    ("HeldBack".into(), vec![Event::HeldBack(true)]),
+                    ("HeldBack+HeldLong".into(), vec![Event::HeldBack(true), Event::HeldLong]),
+                    ("CompanionLost".into(), vec![Event::CompanionLost]),
+                    ("RecoveryFailed".into(), vec![Event::RecoveryFailed("locked".into())]),
+                    ("LockRefused".into(), vec![Event::LockRefused(Some("held by orchard load\nWait".into()))]),
+                    ("Usbmuxd".into(), vec![Event::Usbmuxd(Some(orchard_flow::Usbmuxd { installed: true, command: None }))]),
+                    ("Others".into(), vec![Event::Others(vec![orchard_flow::Other { name: "iPhone X".into(), mode: "ios".into(), held_by: None }])]),
+                ];
+                for mode in [Normal, Recovery, Dfu, PwnedDfu, Install, Installed, Pongo, M1n1] {
+                    events.push((format!("Attached({mode:?})"), vec![Event::Attached { device: dev(), mode }]));
+                    events.push((format!("Detached,Attached({mode:?})"), vec![Event::Detached { id: id.clone() }, Event::Attached { device: dev(), mode }]));
+                }
+                let other = Device { id: orchard_flow::DeviceId("beef".into()), ..dev() };
+                events.push(("Attached(other,Normal)".into(), vec![Event::Attached { device: other, mode: Normal }]));
+                for (label, sent) in events {
+                    let mut flow = flow_of(state.clone(), at, helper);
+                    flow.options.quiet_fetches = true;
+                    flow.options.leaves_proxy = app == App::Launcher;
+                    let mut effects = Vec::new();
+                    for event in sent {
+                        let (next, out) = step_flow(app, flow, event);
+                        effects.extend(out);
+                        flow = next;
+                    }
+                    let (flow, shown) = settle_view(app, &program, flow, &mut effects);
+                    rows += 1;
+                    let local = Local { account: AccountAt::Done, ..Local::default() };
+                    let says = shown.end.is_some() || shown.ask != Ask::Nothing || matches!(&shown.live, Some(Live::Now(text) | Live::At(text, _) | Live::Percent(text, _) | Live::Fetching(text, _)) if !text.is_empty());
+                    // Behind these something runs that ends the step: the
+                    // install and the resize, which a guard holds (Ctrl-C
+                    // twice), and the cancel of a resize.
+                    let runs = shown.guard.is_some() && matches!(flow.state, State::Installing { .. } | State::Splitting { .. });
+                    let out = shown.end.is_some() || shown.ask != Ask::Nothing || runs || (shown.guard.is_none() && act(&flow, &program, &settle(&local, &flow), &shown, Answer::Left).end.is_some());
+                    if !says || !out {
+                        wrong.push(format!("{app:?} {helper:?} {name} + {label} => {} key={} {} says={says} out={out}", kind(&flow.state), shown.key, ask_kind(&shown.ask)));
+                    }
+                }
+            }
+        }
+    }
+    assert!(rows > 1500, "{rows}");
+    assert!(wrong.is_empty(), "{} of {rows}:\n{}", wrong.len(), wrong.join("\n"));
+}
