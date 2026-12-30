@@ -392,6 +392,17 @@ fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution], termi
     Some(orchard_flow::ReleaseInfo { name: system.name.clone(), version, account_user: Some("tablet".into()), account_pin: true, ready: terminal, ..Default::default() })
 }
 
+/// Whether the scripted person restarts a device found in `mode` at the
+/// start of a round: where nothing of the program's leads out of it (the
+/// install system, a loader). A running Linux only for a program that
+/// leaves it running; one that restarts it itself (`restart_linux`,
+/// `stop_in_dfu`) asks the person for Start, its password, or what to do
+/// when it doesn't answer, and nothing happens behind those questions.
+fn restarts_by_itself(mode: UsbMode, options: &orchard_flow::Options) -> bool {
+    let program_restarts = mode == UsbMode::Installed && (options.restart_linux || options.stop_in_dfu);
+    orchard_flow::rules::user_restarts(mode) && !program_restarts
+}
+
 /// Runs the flow against the script until the receiver closes.
 /// `given`: the run's options; wait_for_start (the command line's) asks for Enter before each
 /// restart into recovery mode, as its real runs do.
@@ -778,7 +789,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         // device, and iPadOS comes up.
         // (Not where the round is the buttons' run from there: its
         // countdown ends in DFU mode.)
-        let waits = matches!(next.state, orchard_flow::State::DfuAgain { seen: Some(mode), recovery: None, by_hand: false, .. } if orchard_flow::rules::user_restarts(mode));
+        // Nor a running Linux that the program restarts itself: it waits
+        // at Start, at its password or at "doesn't answer", for the person.
+        let waits = matches!(next.state, orchard_flow::State::DfuAgain { seen: Some(mode), recovery: None, by_hand: false, .. } if restarts_by_itself(mode, &next.options));
         if waits && !due.iter().any(|(_, e)| matches!(e, Event::Attached { .. })) {
             due.push((at(4.), Event::Detached { id: ipad().id }));
             due.push((at(8.), attached(UsbMode::Normal)));
@@ -833,6 +846,24 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
 #[cfg(test)]
 mod terminal_tests {
     use super::*;
+
+    /// A running Linux that the program restarts itself is left alone by
+    /// the script while its questions are up (the password, "doesn't
+    /// answer"); the install system and a loader are restarted by hand.
+    #[test]
+    fn nothing_restarts_a_running_linux_behind_its_questions() {
+        let restarts = orchard_flow::Options { restart_linux: true, ..Default::default() };
+        let enters = orchard_flow::Options { stop_in_dfu: true, ..Default::default() };
+        let leaves = orchard_flow::Options::default();
+        assert!(!restarts_by_itself(UsbMode::Installed, &restarts) && !restarts_by_itself(UsbMode::Installed, &enters));
+        assert!(restarts_by_itself(UsbMode::Installed, &leaves));
+        for mode in [UsbMode::Install, UsbMode::Pongo, UsbMode::M1n1] {
+            assert!(restarts_by_itself(mode, &restarts) && restarts_by_itself(mode, &leaves), "{mode:?}");
+        }
+        for mode in [UsbMode::Normal, UsbMode::Dfu, UsbMode::Recovery] {
+            assert!(!restarts_by_itself(mode, &leaves), "{mode:?}");
+        }
+    }
     use orchard_flow::recovery::Phase;
     use orchard_flow::{Options, State};
 
