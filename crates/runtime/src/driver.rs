@@ -731,7 +731,14 @@ impl<O: Observer> Driver<O> {
                             let say = |message: &str| orchard_cache::note!("{} ramdisk: {message}", crate::install::stamp());
                             let started = crate::ramdisk_access::start(&executor, &device, files.as_deref(), Duration::from_secs(300), &say);
                             match started {
-                                Ok(ramdisk) => drop(jobs.send(CompanionJob::Attach { udid: ramdisk.udid, device, token: ramdisk.token, port: orchard_boards::ramdisk::PROBE_PORT })),
+                                Ok(ramdisk) => {
+                                    // What the start has to say (another iOS
+                                    // than the installed one) is the flow's.
+                                    if let Some(note) = ramdisk.hint.clone() {
+                                        let _ = events.send(Event::StartNote(note));
+                                    }
+                                    drop(jobs.send(CompanionJob::Attach { udid: ramdisk.udid, device, token: ramdisk.token, port: orchard_boards::ramdisk::PROBE_PORT }))
+                                }
                                 Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),
                             }
                         });
@@ -959,6 +966,9 @@ impl<O: Observer> Driver<O> {
         let mut ios_since: Option<Instant> = None;
         let mut muxd_next = Instant::now();
         let mut muxd_said: Option<orchard_flow::Usbmuxd> = None;
+        // Since when the flow's device is off USB during its start
+        // (Flow::away_timer).
+        let mut away: Option<Instant> = None;
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
@@ -971,6 +981,15 @@ impl<O: Observer> Driver<O> {
                     flow = self.feed(flow, Event::Timeout);
                 }
             }
+            // How long the device has been off USB during its start.
+            match flow.away_timer() {
+                Some(after) if away.get_or_insert_with(Instant::now).elapsed() >= after => {
+                    away = None;
+                    flow = self.feed(flow, Event::AwayLong);
+                }
+                Some(_) => {}
+                None => away = None,
+            }
             if Instant::now() >= next_poll {
                 next_poll = Instant::now() + Duration::from_millis(500);
                 match orchard_usb::list() {
@@ -981,6 +1000,12 @@ impl<O: Observer> Driver<O> {
                         if now != held_back {
                             orchard_cache::note!("{} usb: {}", crate::install::stamp(), if now.is_empty() { "this Mac holds nothing back any more" } else { &now });
                             held_back = now;
+                        }
+                        // The flow hears it too: a start that waits for Allow
+                        // says so, in place of asking for the plug.
+                        let holds = cfg!(target_os = "macos") && !held_back.is_empty();
+                        if holds != flow.held_back {
+                            flow = self.feed(flow, Event::HeldBack(holds));
                         }
                         // Answers that came in since the last poll.
                         while let Ok((udid, answers)) = asked_rx.try_recv() {

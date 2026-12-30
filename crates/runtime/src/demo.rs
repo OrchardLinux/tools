@@ -600,9 +600,22 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
     // state or its name changes, fired once.
     let key = |flow: &Flow| (std::mem::discriminant(&flow.state), orchard_flow::timer(&flow.state).map(|(name, _)| name));
     let mut waiting = (key(&flow), Instant::now(), false);
+    // Off USB during a start, as the driver counts it; the demo's "long"
+    // is 3 s, so that its lost start (ORCHARD_DEMO_LOST) asks for the plug
+    // as soon as the start is slow.
+    let mut away: Option<Instant> = None;
     loop {
         if key(&flow) != waiting.0 {
             waiting = (key(&flow), Instant::now(), false);
+        }
+        match flow.away_timer() {
+            Some(after) if away.get_or_insert_with(Instant::now).elapsed() >= after.min(Duration::from_secs(3)) => {
+                away = None;
+                flow = feed(flow, Event::AwayLong, &mut due, &mut omarchy_gb);
+                continue;
+            }
+            Some(_) => {}
+            None => away = None,
         }
         if let Some((_, after)) = orchard_flow::timer(&flow.state) {
             if !waiting.2 && waiting.1.elapsed() >= after {

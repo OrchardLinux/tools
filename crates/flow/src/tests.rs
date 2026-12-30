@@ -4562,3 +4562,95 @@ fn an_account_typed_while_the_device_is_on_its_way_is_in_the_form_that_opens() {
     let (flow, _) = steps_in(app, Flow { state: round, answered: Some((ipad7(), account())), ..Flow::new() }, vec![dfu(ipad6())]);
     assert!(matches!(&flow.state, State::CreateAccount { account: a, .. } if *a == Account::default()));
 }
+
+// ---- A start that got stuck, as the flow says it ----
+
+/// The plug is asked for by the flow itself: the start should long be
+/// there, and the device has been off USB for a while (between two tries
+/// of the exploit it is gone for a moment, and must not be touched).
+/// As `a_start_that_never_came_back_is_lost`, with the runtime's events.
+#[test]
+fn a_start_that_never_came_back_is_stuck_once_it_was_away_long() {
+    let app = App::Installer;
+    let waits = |device: Device| State::CreateAccount { device, account: Account::default(), env: None, erase_approved: false, slow: false };
+    let flow = Flow { state: waits(ipad6()), at: Some((ipad6().id, UsbMode::Dfu)), ..Flow::new() };
+    // On USB: no clock runs.
+    assert_eq!(flow.away_timer(), None);
+    let (flow, _) = step(app, flow, Event::Detached { id: ipad6().id });
+    assert_eq!(flow.away_timer(), Some(AWAY_LONG));
+    assert_eq!(AWAY_LONG, std::time::Duration::from_secs(20));
+    // Away long, but the start isn't slow yet: nothing is asked.
+    let (flow, _) = step(app, flow, Event::AwayLong);
+    assert!(flow.away_long && flow.away_timer().is_none());
+    assert_eq!(flow.stuck(), None);
+    let (slow, _) = step(app, flow.clone(), Event::Timeout);
+    assert_eq!(slow.stuck(), Some(Stuck::Plug));
+    // Slow, but back for a moment: the clock starts anew.
+    let (back, _) = step(app, slow.clone(), seen(ipad6(), UsbMode::PwnedDfu));
+    assert!(!back.away_long && back.stuck().is_none());
+    let (gone, _) = step(app, back, Event::Detached { id: ipad6().id });
+    assert_eq!((gone.stuck(), gone.away_timer()), (None, Some(AWAY_LONG)));
+    let (gone, _) = step(app, gone, Event::AwayLong);
+    assert_eq!(gone.stuck(), Some(Stuck::Plug));
+    // Never where the cable is the device's power.
+    let stick = Flow { state: State::CreateAccount { device: Device { whole_device: true, ..ipad6() }, account: Account::default(), env: None, erase_approved: false, slow: true }, away_long: true, ..Flow::new() };
+    assert_eq!(stick.stuck(), None);
+    // The start over (it failed, the install system came): no longer away.
+    let (failed, _) = step(app, slow.clone(), Event::ChainFailed("gone".into()));
+    assert!(!failed.away_long && failed.away_timer().is_none());
+    let (up, _) = step(app, slow, seen(ipad6(), UsbMode::Install));
+    assert!(!up.away_long && up.stuck().is_none());
+    // A clock that fires late, with the device back, says nothing.
+    let (late, _) = step(app, up, Event::AwayLong);
+    assert!(!late.away_long);
+}
+
+/// As `an_ipad_gone_after_m1n1_started_is_lost_until_it_is_back`, with what
+/// macOS holds back coming as an event: it is there, and Allow is what it
+/// needs.
+#[test]
+fn a_device_macos_holds_back_needs_allow_not_the_plug() {
+    let app = App::Installer;
+    let gone = || Event::Detached { id: ipad6().id };
+    let mut flow = Flow { state: State::CreateAccount { device: ipad6(), account: Account::default(), env: None, erase_approved: false, slow: false }, at: Some((ipad6().id, UsbMode::Dfu)), ..Flow::new() };
+    for event in [gone(), seen(ipad6(), UsbMode::PwnedDfu), gone(), seen(ipad6(), UsbMode::Recovery), gone(), Event::AwayLong] {
+        flow = step(app, flow, event).0;
+        assert_eq!(flow.stuck(), None, "{:?}", flow.state);
+    }
+    flow = step(app, flow, Event::Timeout).0;
+    assert_eq!(flow.stuck(), Some(Stuck::Plug));
+    flow = step(app, flow, Event::HeldBack(true)).0;
+    assert!(flow.held_back);
+    assert_eq!(flow.stuck(), Some(Stuck::Allow));
+    // Allowed: the install system shows up.
+    flow = steps_in(app, flow, vec![Event::HeldBack(false), seen(ipad6(), UsbMode::Install)]).0;
+    assert!(!flow.held_back && flow.stuck().is_none() && matches!(flow.state, State::CreateAccount { .. }), "{:?}", flow.state);
+    // What the frontends asked so far still answers the same.
+    let lost = Flow { state: State::CreateAccount { device: ipad6(), account: Account::default(), env: None, erase_approved: false, slow: true }, held_back: true, ..Flow::new() };
+    assert!(lost.start_lost(false) && !lost.start_lost(true));
+}
+
+/// What a start says for the person to know is kept while its log is, and
+/// only a start under way has anything to say.
+#[test]
+fn a_note_of_the_start_goes_with_its_log() {
+    let app = App::Installer;
+    let note = "The ramdisk is iOS 15.8.8, installed is 15.3.1.";
+    let flow = Flow { state: State::WaitingForIpados { device: ipad6(), slow: false }, ..Flow::new() };
+    let (flow, effects) = steps_in(app, flow, vec![Event::StartLog("the ramdisk".into(), vec!["12:00:00  Sending the ramdisk".into()]), Event::StartNote(note.into())]);
+    assert!(effects.is_empty());
+    assert_eq!(flow.start_note.as_deref(), Some(note));
+    // Slow, off USB: the same start.
+    let (flow, _) = steps_in(app, flow, vec![Event::Timeout, Event::Detached { id: ipad6().id }]);
+    assert_eq!(flow.start_note.as_deref(), Some(note));
+    assert!(!flow.start_log.is_empty());
+    // The helper answers: the split's screen, without the start's log and note.
+    let (split, _) = step(app, flow.clone(), Event::IpadosReady { layout: fresh() });
+    assert!(matches!(split.state, State::ChooseSplit { .. }));
+    assert!(split.start_log.is_empty() && split.start_note.is_none());
+    let (failed, _) = step(app, flow, Event::ChainFailed("the ramdisk did not answer on USB".into()));
+    assert!(failed.start_log.is_empty() && failed.start_note.is_none());
+    // No start under way: nothing to note.
+    let (found, _) = steps(app, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::StartNote(note.into())]);
+    assert_eq!(found.start_note, None);
+}

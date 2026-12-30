@@ -1197,6 +1197,16 @@ pub enum Event {
     StartLog(String, Vec<String>),
     /// palera1n boots iPadOS (its "Booting..."): from here iPadOS starts.
     BootBooting,
+    /// Something the start under way says for the person to know (the
+    /// ramdisk route: its iOS differs from the installed one, and what to
+    /// try if it fails).
+    StartNote(String),
+    /// macOS holds a device back until Allow is clicked, or no longer does.
+    /// Such a device is on USB, though it can't say yet which one it is.
+    HeldBack(bool),
+    /// The device has been off USB for [`AWAY_LONG`] while its start is
+    /// under way ([`Flow::away_timer`]; the runtime's clock).
+    AwayLong,
     /// The companion's connection dropped while the device still runs
     /// iPadOS; the app reconnects by itself.
     CompanionLost,
@@ -1476,6 +1486,14 @@ pub struct Flow {
     /// The log of the start under way (Details), and the tool it is from.
     pub start_log: Vec<String>,
     pub start_tool: String,
+    /// What the start under way said for the person to know
+    /// ([`Event::StartNote`]); it goes with the start's log.
+    pub start_note: Option<String>,
+    /// macOS holds a device back until Allow is clicked ([`Event::HeldBack`]).
+    pub held_back: bool,
+    /// The device has been off USB for [`AWAY_LONG`] during its start; over
+    /// once it is back, or the start is.
+    pub away_long: bool,
     /// Every Apple device on USB while more than the one being installed on
     /// is (the installer refuses to go on); empty otherwise.
     pub others: Vec<Other>,
@@ -2045,7 +2063,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2123,6 +2141,20 @@ pub fn timeout(state: &State) -> Option<std::time::Duration> {
     timer(state).map(|(_, after)| after)
 }
 
+/// How long the device is off USB during a start before the plug is asked
+/// for: between two tries of the exploit it is gone for a moment, and must
+/// not be touched.
+pub const AWAY_LONG: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What a start that got stuck needs from the person ([`Flow::stuck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stuck {
+    /// The plug put in again at the device ([`START_LOST`]).
+    Plug,
+    /// Allow clicked on this Mac ([`ALLOW_ACCESSORY`]).
+    Allow,
+}
+
 /// What to do where [`Flow::start_lost`] holds.
 pub const START_LOST: &str = "Your iPad is taking longer than usual. Unplug the cable at the iPad, wait 5 seconds, plug it back in.";
 
@@ -2135,6 +2167,25 @@ impl Flow {
     /// where it couldn't say yet which one it is.
     pub fn start_lost(&self, held: bool) -> bool {
         !held && self.at.is_none() && matches!(&self.state, State::CreateAccount { device, env: None, slow: true, .. } if !device.whole_device && !replaces_data(device.model))
+    }
+
+    /// The start of the install system got stuck, and what it needs from
+    /// the person: it should long be there ([`Flow::start_lost`]) and the
+    /// device has been off USB for [`AWAY_LONG`]. Held back by macOS it is
+    /// there after all, and Allow is what it needs; else the plug.
+    pub fn stuck(&self) -> Option<Stuck> {
+        if !self.away_long || !self.start_lost(false) {
+            return None;
+        }
+        Some(if self.held_back { Stuck::Allow } else { Stuck::Plug })
+    }
+
+    /// How long the device may stay off USB from now before the runtime
+    /// says so ([`Event::AwayLong`]): while a start is under way and the
+    /// device is off USB. The flow keeps no clock; the runtime starts this
+    /// one whenever it begins to be there, and drops it when it is None.
+    pub fn away_timer(&self) -> Option<std::time::Duration> {
+        (self.start_under_way() && self.at.is_none() && !self.away_long).then_some(AWAY_LONG)
     }
 }
 
@@ -2402,6 +2453,10 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.options.skip_recovery = false;
     }
     keep_answered(&mut flow, on_form);
+    // Back on USB, or no start to wait for: it is no longer away.
+    if flow.at.is_some() || !flow.start_under_way() {
+        flow.away_long = false;
+    }
     (flow, effects)
 }
 
@@ -3056,6 +3111,20 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.booting = true;
             return (flow, out);
         }
+        Event::StartNote(note) => {
+            if flow.start_under_way() {
+                flow.start_note = Some(note);
+            }
+            return (flow, out);
+        }
+        Event::HeldBack(held) => {
+            flow.held_back = held;
+            return (flow, out);
+        }
+        Event::AwayLong => {
+            flow.away_long = flow.away_timer().is_some();
+            return (flow, out);
+        }
         Event::EntryStarted => {
             flow.entry_started = true;
             return (flow, out);
@@ -3248,6 +3317,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.start_attempt = 0;
         flow.start_log.clear();
         flow.start_tool.clear();
+        flow.start_note = None;
     }
     // Back in iPadOS, at the split, or elsewhere from the start: iPadOS
     // stayed, and the whole disk is no longer what the user chose.
