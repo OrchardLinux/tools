@@ -5771,7 +5771,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 // Still running iPadOS: re-attach, never restart the chain.
                 UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened, progress }, none()),
                 // It reset: the result is unknown until the installer looks.
-                _ => (dfu_round(device, Again::CheckSplit, Some(mode)), none()),
+                // (Nothing was pressed for this round: no restart goes out;
+                // where only the buttons lead out, it is their run.)
+                _ => to_dfu_held(ctx, device, Again::CheckSplit, Some(mode)),
             }
         }
         (S::Splitting { device, omarchy_gb, .. }, E::SplitFinished { ok: true }) => {
@@ -5850,7 +5852,18 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::DfuAgain { device, why, seen: Some(UsbMode::Normal), recovery: None, again, awaits_start: !by_hand, by_hand, started: false }, none())
         }
         (S::DfuAgain { device: d, why, again, by_hand, started, .. }, E::Attached { device, mode }) if d.id == device.id => {
-            (S::DfuAgain { device: carried(&d, device), why, seen: Some(mode), recovery: None, again, awaits_start: false, by_hand, started }, none())
+            // It shows up in a system the run can't restart (the install
+            // system, a loader), or in a Linux of ours: for a program
+            // that waits for Start, the round goes on as one that begins
+            // there does. The buttons' steps with their countdown, or
+            // Start for the restart of Linux; never a screen without a key.
+            let waits = ctx.options.wait_for_start && rules::user_restarts(mode);
+            let (awaits_start, by_hand) = match (waits, mode) {
+                (true, UsbMode::Installed) => (!by_hand, by_hand),
+                (true, _) => (false, true),
+                (false, _) => (false, by_hand),
+            };
+            (S::DfuAgain { device: carried(&d, device), why, seen: Some(mode), recovery: None, again, awaits_start, by_hand, started: started && !waits }, none())
         }
         // Off USB: on its way between modes, or unplugged.
         (S::DfuAgain { device, why, again, by_hand, started, .. }, E::Detached { id }) if device.id == id => {
