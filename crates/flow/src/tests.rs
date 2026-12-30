@@ -7156,3 +7156,288 @@ fn a_layout_refreshed_on_the_split_screen_keeps_what_was_chosen_where_it_still_f
     let (flow, e) = step(app, found.clone(), refreshed(more));
     assert!(e.is_empty() && flow == found);
 }
+
+/// The resize side, over random sequences: sizes in bytes and in whole
+/// GB, the snapshot marked or removed by hand, partitions that go, the
+/// cancel, storages that change under the helper, connections that drop
+/// and come back, two devices, and the companion's worker as a model with
+/// its own state (the device it is connected to, the layout it holds, the
+/// confirmation it was last handed, what it said that is still on its
+/// way). Whatever that worker would do to a storage was confirmed by a
+/// person on the layout it holds, for that device, at a size that fits;
+/// and a confirm on the layout it holds isn't refused.
+#[test]
+fn nothing_is_resized_or_erased_by_a_split_that_was_not_confirmed() {
+    use agreed::SplitApproval;
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn of<T: Clone>(&mut self, from: &[T]) -> T {
+            from[(self.next() % from.len() as u64) as usize].clone()
+        }
+    }
+    // The worker's rule, as runtime/companion.rs has it (`confirmed`).
+    fn confirmed(handed: Option<&SplitApproval>, connected: Option<&DeviceId>, held: Option<&Layout>) -> bool {
+        match (handed, connected) {
+            (Some(handed), Some(device)) => handed.device == *device && held.is_none_or(|held| handed.layout.as_ref() == Some(held)),
+            _ => false,
+        }
+    }
+    let devices = [on(ipad6(), "16.5"), on(ipad7(), "16.5")];
+    let storages = [
+        fresh(),
+        Layout { ipados_used_gb: 43, ..fresh() },
+        Layout { ipados_used_gb: 90, ..fresh() },
+        split_before(),
+        Layout { ipados_used_gb: 44, ..split_before() },
+        Layout { outside: vec![part("BOOT", 1), part("Fedora", 63)], ..split_before() },
+        held_layout(),
+        Layout { exact: Some(Exact { total: 128 * GB, ipados: 128 * GB, used: 41_300_000_000, floor: 41_300_000_000 }), ..fresh() },
+    ];
+    let sizes = [20 * GB, 30 * GB, 45 * GB, 60 * GB, 63_500_000_000, 64 * GB, 100 * GB, 120 * GB, 127 * GB];
+    let (mut resized, mut with_parts, mut after_snapshot, mut refused, mut cancelled, mut in_gb, mut kept) = (0, 0, 0, 0, 0, 0, 0);
+    for seed in 1..=500u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let options = Options { settles_storage: seed % 2 == 0, only_room: seed % 7 == 0, recommend_named: seed % 3 == 0, ..Options::default() };
+        let only_room = options.only_room;
+        let (mut flow, _) = steps_in(App::Installer, Flow { options, ..Flow::new() }, vec![Event::Started]);
+        // The storages as they really are.
+        let mut truth: std::collections::BTreeMap<String, Layout> = devices.iter().map(|d| (d.id.0.clone(), rng.of(&storages))).collect();
+        // The companion's worker.
+        let mut connected: Option<DeviceId> = None;
+        let mut held: Option<Layout> = None;
+        let mut handed: Option<SplitApproval> = None;
+        let mut on_their_way: Vec<Event> = Vec::new();
+        // What the person did on the split screen: the layout it showed
+        // when they approved, that they confirmed the partitions that go,
+        // and that they asked for the snapshot to go.
+        let mut approved_on: Option<Layout> = None;
+        let mut parts_confirmed = false;
+        let mut snapshot_asked = false;
+        let mut trail = Vec::new();
+        // Most runs begin on the way to the split screen.
+        // Some with a snapshot that holds the space, marked to go.
+        let mut first: std::collections::VecDeque<u64> = match seed % 6 {
+            5 => vec![],
+            1 => {
+                truth.insert(devices[0].id.0.clone(), held_layout());
+                vec![100, 4, 101, 22, 200, 201, 15, 4, 22]
+            }
+            _ => vec![100, 4, 101, 22],
+        }
+        .into();
+        for _ in 0..300 {
+            for asset in assets::ALL {
+                flow.assets.set(asset, AssetState::Ready);
+            }
+            let scripted = !first.is_empty();
+            let device = if scripted { devices[0].clone() } else { rng.of(&devices) };
+            let said = |connected: &Option<DeviceId>, event: Event| match connected {
+                Some(id) => Event::Of(id.clone(), Box::new(event)),
+                None => event,
+            };
+            let event = match first.pop_front().unwrap_or_else(|| rng.next() % 40) {
+                100 => dfu(device.clone()),
+                200 => Event::MarkSnapshot(true),
+                201 => Event::SetIpadosBytes(30 * GB),
+                // The helper of a device answers: the worker connects to it
+                // if it is the run's (the driver's rule) and reads.
+                101 | 0..=1 => {
+                    if flow.state.device().is_none_or(|d| d.id == device.id) && matches!(flow.state, State::WaitingForIpados { .. } | State::HelperSteps { .. } | State::ChooseSplit { .. } | State::Found { .. }) {
+                        connected = Some(device.id.clone());
+                        held = Some(truth[&device.id.0].clone());
+                        on_their_way.push(said(&connected, Event::IpadosRead { device: device.id.clone(), layout: truth[&device.id.0].clone() }));
+                    }
+                    continue;
+                }
+                // Its connection drops and comes back: it reads again.
+                2 | 37 => {
+                    if let Some(id) = connected.clone() {
+                        held = Some(truth[&id.0].clone());
+                        on_their_way.push(said(&connected, Event::CompanionLost));
+                        on_their_way.push(said(&connected, Event::CompanionBack));
+                        on_their_way.push(said(&connected, Event::LayoutRefreshed { device: id.clone(), layout: truth[&id.0].clone() }));
+                    }
+                    continue;
+                }
+                // The storage is another one now (apps installed, a
+                // partition written from elsewhere).
+                3 | 38 => {
+                    match rng.next() % 3 {
+                        0 => drop(truth.insert(device.id.0.clone(), rng.of(&storages))),
+                        // (Or iPadOS only uses a little more.)
+                        _ => {
+                            let now = truth.get_mut(&device.id.0).expect("a storage");
+                            if now.exact.is_none() && now.ipados_used_gb + 12 < now.ipados_gb {
+                                now.ipados_used_gb += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                4..=9 => Event::Continue,
+                10..=13 => Event::SetIpadosBytes(rng.of(&sizes)),
+                14 => Event::SetOmarchySize((rng.next() % 110) as u32),
+                15..=17 => Event::Approve(true),
+                18 => Event::Approve(false),
+                19 => Event::MarkSnapshot(rng.next() % 3 != 0),
+                20 => Event::RemoveSnapshot,
+                21 => Event::CancelSplit,
+                // What the worker said arrives: the oldest, any, or once more.
+                22..=27 if !on_their_way.is_empty() => {
+                    let at = if scripted || rng.next() % 3 != 0 { 0 } else { (rng.next() % on_their_way.len() as u64) as usize };
+                    if rng.next() % 8 == 0 { on_their_way[at].clone() } else { on_their_way.remove(at) }
+                }
+                28 => Event::Cancel,
+                29 => Event::Retry,
+                30 => seen(device.clone(), rng.of(&[UsbMode::Normal, UsbMode::Dfu, UsbMode::Recovery])),
+                31 => Event::Detached { id: device.id.clone() },
+                32 => Event::AskRemoveSnapshot(true),
+                33 => Event::RestartSnapshot,
+                34 => Event::ChainFailed("no".into()),
+                // Another unit's helper says something.
+                35 => Event::Of(DeviceId("0xFFFF".into()), Box::new(rng.of(&[Event::SplitFinished { ok: true }, Event::CompanionBack, Event::IpadosReady { layout: fresh() }, Event::SplitRefused("no".into())]))),
+                36 => Event::SetOptions(Options { helper: rng.of(&[None, Some(Helper::Palera1n), Some(Helper::Dopamine)]), ..Options::default() }),
+                _ => Event::Skip,
+            };
+            trail.push(format!("{event:?}"));
+            let told = |what: &str| format!("seed {seed}: {what}\n  after {}", trail[trail.len().saturating_sub(14)..].join("\n        "));
+            // The person's part, on the screen as it is before the step.
+            let shown_before = match &flow.state {
+                State::ChooseSplit { layout, .. } => Some(layout.clone()),
+                _ => None,
+            };
+            match (&event, &flow.state) {
+                (Event::Approve(true), State::ChooseSplit { layout, .. }) => approved_on = Some(layout.clone()),
+                (Event::Continue, State::ChooseSplit { approved: true, .. }) if flow.confirming_split => parts_confirmed = true,
+                (Event::Continue, State::ChooseSplit { approved: true, .. }) if flow.snapshot_marked => snapshot_asked = true,
+                (Event::RemoveSnapshot | Event::RestartSnapshot, State::ChooseSplit { .. }) => snapshot_asked = true,
+                _ => {}
+            }
+            let fresh_layout = match &event {
+                Event::Of(_, inner) => match &**inner {
+                    Event::IpadosRead { layout, .. } => Some(layout.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let was_refreshed = matches!(&event, Event::Of(_, inner) if matches!(**inner, Event::LayoutRefreshed { .. }));
+            let before = flow.clone();
+            let (next, effects) = step(App::Installer, flow, event.clone());
+            flow = next;
+            // What another unit's helper says changes nothing.
+            if let Event::Of(id, _) = &event {
+                assert!(flow == before || before.state.device().is_none_or(|d| d.id == *id), "{}", told("another unit's helper was heard"));
+            }
+            // A refreshed layout keeps an approval only for the same
+            // partitions and the same sizes.
+            if let (true, Some(was), State::ChooseSplit { layout, approved: true, .. }) = (was_refreshed, &shown_before, &flow.state) {
+                kept += usize::from(was != layout);
+                assert!(was.outside == layout.outside && was.total_gb == layout.total_gb && was.ipados_gb == layout.ipados_gb && was.snapshot == layout.snapshot, "{}", told("an approval kept for another storage"));
+            }
+            // The person's approval is of the screen it was given on: a
+            // layout chosen anew takes it back.
+            if !matches!(flow.state, State::ChooseSplit { approved: true, .. } | State::Splitting { .. }) && !flow.snapshot_busy() && flow.split_after_snapshot.is_none() {
+                (approved_on, parts_confirmed) = (None, false);
+            }
+            if !matches!(flow.state, State::ChooseSplit { .. } | State::Splitting { .. } | State::DfuAgain { .. } | State::WaitingForIpados { .. }) {
+                snapshot_asked = false;
+            }
+            // The driver: the confirmation reaches the worker before the effects.
+            handed = flow.split_approval.as_deref().cloned();
+            let run_s = flow.state.device().map(|d| d.id.clone());
+            for effect in &effects {
+                let changes = matches!(effect, Effect::StartSplit { .. } | Effect::Resize { .. } | Effect::RemoveSnapshot { .. } | Effect::RenameSnapshot { .. });
+                if !changes {
+                    if matches!(effect, Effect::CancelSplit) {
+                        cancelled += 1;
+                        on_their_way.push(said(&connected, Event::SplitCancelled));
+                    }
+                    if matches!(effect, Effect::RefreshLayout) {
+                        if let Some(id) = connected.clone() {
+                            held = Some(truth[&id.0].clone());
+                            on_their_way.push(said(&connected, Event::IpadosRead { device: id.clone(), layout: truth[&id.0].clone() }));
+                        }
+                    }
+                    continue;
+                }
+                let screen = fresh_layout.clone().or(shown_before.clone());
+                if !confirmed(handed.as_ref(), connected.as_ref(), held.as_ref()) {
+                    // Refused: right where the screen showed another layout
+                    // than the worker holds (it read again meanwhile), or it
+                    // isn't connected to the run's device. Never on the
+                    // layout it holds.
+                    refused += 1;
+                    assert!(connected != run_s || held != screen, "{}", told(&format!("the worker refuses {effect:?} on the layout it holds: handed {handed:?}")));
+                    on_their_way.push(said(&connected, Event::SplitRefused("not the one confirmed".into())));
+                    if let Some(id) = connected.clone() {
+                        held = Some(truth[&id.0].clone());
+                        on_their_way.push(said(&connected, Event::IpadosRead { device: id.clone(), layout: truth[&id.0].clone() }));
+                    }
+                    continue;
+                }
+                // It goes: on the device it is connected to, with the layout it holds.
+                let (id, layout) = (connected.clone().expect("connected"), held.clone().expect("a layout"));
+                assert_eq!(Some(&id), run_s.as_ref(), "{}", told("a job for another device than the run's"));
+                assert_eq!(Some(&layout), screen.as_ref(), "{}", told("a job on another layout than the screen showed"));
+                let total = layout.bytes().total;
+                match effect {
+                    Effect::RemoveSnapshot { name } | Effect::RenameSnapshot { name } => {
+                        assert_eq!(layout.snapshot.as_ref().map(|s| &s.name), Some(name), "{}", told("another snapshot than the layout has"));
+                        assert!(snapshot_asked || flow.snapshot_approved, "{}", told("a snapshot goes, and nobody asked for that"));
+                        // It is gone: the storage without it, read again.
+                        let without = Layout { ipados_floor_gb: 0, ipados_used_gb: 1, snapshot: None, ..layout.clone() };
+                        truth.insert(id.0.clone(), without.clone());
+                        held = Some(without.clone());
+                        on_their_way.push(said(&connected, Event::IpadosRead { device: id.clone(), layout: without }));
+                    }
+                    split => {
+                        let ipados = match split {
+                            Effect::Resize { ipados_bytes } => *ipados_bytes,
+                            Effect::StartSplit { omarchy_gb } => {
+                                in_gb += 1;
+                                assert!(*omarchy_gb <= layout.max_omarchy_gb(), "{}", told("more than iPadOS can spare"));
+                                total.saturating_sub(u64::from(*omarchy_gb) * GB)
+                            }
+                            _ => unreachable!(),
+                        };
+                        resized += 1;
+                        // A size the storage can take.
+                        if matches!(split, Effect::Resize { .. }) {
+                            assert!(ipados >= layout.least_ipados(false) && ipados <= total, "{}", told(&format!("iPadOS can't be {ipados} bytes on {layout:?}")));
+                            assert!(only_room || ipados + u64::from(flow.space.minimum_gb()) * GB <= total, "{}", told("no room left for the system"));
+                        }
+                        // Confirmed by a person on this storage: approved on
+                        // a screen with these partitions and these sizes
+                        // (what iPadOS uses may have moved since), and what
+                        // goes after iPadOS confirmed.
+                        let approved = approved_on.as_ref().unwrap_or_else(|| panic!("{}", told("a split nobody approved")));
+                        assert!(approved.outside == layout.outside && approved.total_gb == layout.total_gb && approved.ipados_gb == layout.ipados_gb, "{}", told(&format!("approved on {approved:?}, done on {layout:?}")));
+                        with_parts += usize::from(!layout.outside.is_empty());
+                        assert!(layout.outside.is_empty() || parts_confirmed, "{}", told(&format!("{:?} goes, and nobody confirmed that", layout.outside)));
+                        after_snapshot += usize::from(fresh_layout.is_some());
+                        // Done: the storage as resized, and the worker says so.
+                        let after = Layout { ipados_gb: (ipados / GB) as u32, exact: None, outside: vec![], ..layout.clone() };
+                        truth.insert(id.0.clone(), after.clone());
+                        held = Some(after);
+                        on_their_way.push(said(&connected, Event::SplitFinished { ok: true }));
+                    }
+                }
+            }
+            // The worker's device left: it holds nothing.
+            if matches!(flow.state, State::Connect | State::Several { .. }) {
+                (connected, held) = (None, None);
+                on_their_way.clear();
+            }
+        }
+    }
+    assert!(
+        resized > 300 && in_gb > 20 && with_parts > 30 && after_snapshot > 10 && refused > 20 && cancelled > 30 && kept > 20,
+        "{resized} resized ({in_gb} in whole GB, {with_parts} with partitions going, {after_snapshot} after their snapshot), {refused} refused, {cancelled} cancelled, {kept} approvals kept through a refresh"
+    );
+}
