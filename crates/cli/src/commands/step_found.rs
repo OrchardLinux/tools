@@ -202,9 +202,36 @@ fn words(cx: &Cx, row: Storage) -> (String, String) {
     match row {
         Storage::Split => ("Split the storage".to_owned(), format!("{os} gives up space for {name}")),
         Storage::Erase => (format!("Erase {os}"), "everything on it goes".to_owned()),
-        Storage::DiskFile => ("A disk file on this computer".to_owned(), cx.says("iPadOS stays as it is")),
+        Storage::DiskFile => (super::prompts::DISK_FILE.to_owned(), cx.says("iPadOS stays as it is")),
         Storage::Skip => (SKIP.to_owned(), cx.says("only if this iPad has been set up before")),
     }
+}
+
+/// Whether the flow offers the disk file where it stands.
+pub fn offers_disk(cx: &Cx) -> bool {
+    cx.flow.storage_choices(cx.program.app).is_some_and(|rows| rows.iter().any(|row| row.value == Storage::DiskFile && row.available))
+}
+
+/// The Storage question for a device the install takes whole, where it is
+/// asked away from Found (its steps into download mode, its install
+/// system): the same rows. The flags answer it with the device itself.
+pub fn whole(cx: &Cx) -> Option<Step> {
+    let flow = cx.flow;
+    let device = cx.device().filter(|device| orchard_flow::takes_own_system(device) && !matches!(flow.state, State::Found { .. }))?;
+    let rows = flow.storage_choices(cx.program.app)?;
+    let _ = device;
+    let answers = &cx.program.answers;
+    if answers.disk {
+        return None;
+    }
+    if cx.yes() || answers.script || answers.no_split || answers.split.is_some() {
+        return Some(Step::new(StepId::Wait, "storage whole").sends([Event::TakeDevice]));
+    }
+    // The disk file's row is the release's to grey.
+    if flow.release.is_none() {
+        return Some(Step::reading("release", "Reading the release"));
+    }
+    Some(storage(cx, &rows, format!("storage whole {}", cx.system()), false))
 }
 
 /// The row taken, where it can be.
@@ -219,7 +246,7 @@ fn place(cx: &Cx, device: &Device, view: &FoundView) -> Option<Place> {
     let layout = flow.storage.as_ref()?;
     let place = Place::of(layout, cx.os(), &cx.system()).filter(|_| layout.goes_in(&flow.space))?;
     let _ = view;
-    Some(Place { resizable: !routes(cx, device, false).is_empty(), erasable: flow.erase_offered(cx.program.app), ..place })
+    Some(Place { resizable: !routes(cx, device, false).is_empty(), erasable: flow.erase_offered(cx.program.app), disk: offers_disk(cx), ..place })
 }
 
 /// What to know before the device's own system is erased.
@@ -370,6 +397,8 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
     let State::Found { device, mode, restart, .. } = &flow.state else {
         return match (step.id, answer) {
             (StepId::Wish, Answer::Row(i)) if taken(cx, i) == Some(Storage::DiskFile) => Act::send([Event::UseDiskFile]),
+            // A device the install takes whole: the answer, no approval.
+            (StepId::Wish, Answer::Row(i)) if taken(cx, i) == Some(Storage::Erase) => Act::send([Event::TakeDevice]),
             (StepId::Wish, Answer::Left) => super::step_device::leave(cx),
             _ => Act::default(),
         };
@@ -380,13 +409,14 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
     match (step.id, answer) {
         // The storage a running Linux lists.
         (StepId::Wish, Answer::Install) => Act::send(skip(&view)).with(Local { placed: true, ..cx.local.clone() }),
+        (StepId::Wish, Answer::Disk) if offers_disk(cx) => Act::send([Event::UseDiskFile]),
         (StepId::Wish, Answer::Resize) => Act::local(local(FoundAsk::Route)),
         (StepId::Wish, Answer::EraseAll) => Act::local(local(FoundAsk::Erase)),
         (StepId::Wish, Answer::Row(i)) => match taken(cx, i) {
             Some(Storage::Split) => Act::local(local(FoundAsk::Route)),
             Some(Storage::Erase) if flow.erase_offered(cx.program.app) => Act::local(local(FoundAsk::Erase)),
             // A device the install takes whole: the flow asks before it erases.
-            Some(Storage::Erase) => Act::send(skip(&view)),
+            Some(Storage::Erase) => Act::send([Event::TakeDevice]),
             Some(Storage::DiskFile) => Act::send([Event::UseDiskFile]),
             // Asked once more where the flow does; else on, as it is.
             Some(Storage::Skip) => Act::send([if view.can_skip { Event::Skip } else { Event::Continue }]),

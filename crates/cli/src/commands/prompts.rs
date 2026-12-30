@@ -979,9 +979,10 @@ impl Widget for PlaceAsk<'_> {
                         false => Sure::Erase(Erase::new(&above, &going, &[])),
                     });
                 }
-                Key::Char('r' | 'R') if place.resizable && place.now > 0 => return Some(Placed::Resize),
+                Key::Char('r' | 'R') if place.can_resize() => return Some(Placed::Resize),
                 // Its question is the caller's, over this screen.
-                Key::Char('e' | 'E') if place.erasable && place.now > 0 => return Some(Placed::Erase),
+                Key::Char('e' | 'E') if place.can_erase() => return Some(Placed::Erase),
+                Key::Char('d' | 'D') if place.disk => return Some(Placed::Disk),
                 Key::Leave => self.stage = Stage::Leaving(Pick::new(&[], "Leave without installing?", &[], &["Go back", "Leave"])),
                 _ => {}
             },
@@ -1015,6 +1016,11 @@ impl Widget for PlaceAsk<'_> {
                 answer_rows("Storage", &term::cut_end(&answer, room.saturating_sub(3)))
             }
             (Some(Placed::Erase), _) => vec![],
+            // In the words of the question's row.
+            (Some(Placed::Disk), _) => {
+                shown(&format!("Storage: {DISK_FILE}"));
+                answer_rows("Storage", &term::cut_end(DISK_FILE, room.saturating_sub(3)))
+            }
             _ => {
                 shown("Storage: left");
                 left_rows("Storage")
@@ -1224,6 +1230,9 @@ fn shown(text: &str) {
     orchard_cache::runlog::line("shown", text);
 }
 
+/// The Storage question's row for a disk file, and its answer.
+pub const DISK_FILE: &str = "A disk file on this computer";
+
 /// How the question where a system goes was answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placed {
@@ -1232,6 +1241,8 @@ pub enum Placed {
     Resize,
     /// The device's own system goes too: asked with [`Ui::erases_all`].
     Erase,
+    /// Into a disk file on this computer instead.
+    Disk,
     Leave,
 }
 
@@ -1902,7 +1913,7 @@ pub(crate) mod tests {
     #[test]
     fn a_place_asks_before_it_installs() {
         let (ui, written, input) = asked();
-        let place = Place { total: 64, os: "iOS".into(), now: 32, name: "Fedora Remix".into(), bytes: 21 * split_bar::GB, boot_new: false, others: vec![("omarchy-a".into(), 21, true)], free: 0, resizable: true, erasable: true };
+        let place = Place { total: 64, os: "iOS".into(), now: 32, name: "Fedora Remix".into(), bytes: 21 * split_bar::GB, boot_new: false, others: vec![("omarchy-a".into(), 21, true)], free: 0, resizable: true, erasable: true, disk: false };
         let ask = |keys: &[&str]| types(&ui, &input, &mut PlaceAsk::new(&place, false), keys);
         assert_eq!(ask(&["\r", "erase", "\r"]), Some(Placed::Install));
         assert_eq!(written.shows(), ["◇  Storage", "│  Fedora Remix 21 GB, iOS stays 32 GB", "│", "◇  This erases omarchy-a (21 GB)", "│  erase", "│", ""]);

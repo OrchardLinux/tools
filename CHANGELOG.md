@@ -42,6 +42,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   asked, is asked too. An iPad whose iPadOS the resize app doesn't cover can
   choose Erase iPadOS from its iPadOS as well, where the run used to wait
   for a restart.
+  A Fire TV Stick is asked before its case is opened. Where the storage is
+  shown as bars, the disk file is a key under it (`d`), beside install,
+  resize and erase, which always stand in the same order, greyed where they
+  can't be taken.
 - Where the install system can't read the device's storage (an iPhone 4s),
   the run no longer ends with "Something went wrong while writing it": the
   storage question comes back with only the disk file to take, and the

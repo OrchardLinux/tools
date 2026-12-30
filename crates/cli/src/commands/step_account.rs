@@ -106,6 +106,11 @@ pub fn step(cx: &Cx) -> Step {
     if let Some(step) = unreadable(cx) {
         return step;
     }
+    // A device the install takes whole that was started before it could
+    // be asked (found in download mode): asked here.
+    if let Some(step) = super::step_found::whole(cx) {
+        return step;
+    }
     let mut step = match &flow.state {
         // Erased from the install system, which reads the storage again.
         State::CreateAccount { env: None, .. } if flow.whole_ipad && cx.at() == Some(orchard_flow::UsbMode::Install) => Step::waiting("storage erased", "Reading the storage"),
@@ -141,6 +146,10 @@ pub fn step(cx: &Cx) -> Step {
 /// was written.
 fn unreadable(cx: &Cx) -> Option<Step> {
     let flow = cx.flow;
+    let device = cx.device()?;
+    if flow.storage_unreadable.as_ref() != Some(&device.id) {
+        return None;
+    }
     let rows = flow.storage_choices(cx.program.app).filter(|_| !matches!(flow.state, State::Found { .. }))?;
     let why = flow.install_problem.clone().unwrap_or_default();
     if cx.yes() || cx.program.answers.script || cx.program.answers.no_split || cx.program.answers.split.is_some() {
@@ -181,7 +190,8 @@ fn storage(cx: &Cx, device: &Device, layout: &Layout) -> Step {
     if flow.whole_ipad && layout.ipados_gb > 0 {
         return Step::waiting("storage erased", "Reading the storage");
     }
-    let place = Place::of(layout, os, &name).filter(|_| layout.goes_in(&flow.space)).map(|place| Place { resizable, erasable, ..place });
+    let disk = super::step_found::offers_disk(cx);
+    let place = Place::of(layout, os, &name).filter(|_| layout.goes_in(&flow.space)).map(|place| Place { resizable, erasable, disk, ..place });
     match place {
         Some(place) if !prepared => Step::waiting("storage waits", starting).answered("storage", "Storage", place.answer()),
         Some(place) if answers.yes || flow.agreed_holds || flow.whole_ipad => match cx.local.placed {
@@ -257,6 +267,7 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
         (StepId::ConfirmErase, Answer::Left) if cx.device().is_some_and(|d| !d.whole_device && !orchard_flow::replaces_data(d.model)) => Act::send([Event::Cancel]),
         (StepId::Place, Answer::Resize) => Act::send([resize()]),
         (StepId::Place, Answer::EraseAll) => Act::local(place(PlaceAt::EraseAll)),
+        (StepId::Place, Answer::Disk) if super::step_found::offers_disk(cx) => Act::send([Event::UseDiskFile]),
         (StepId::EraseAll, Answer::Word) => Act::send([Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::UseWholeIpad]).with(place(PlaceAt::Screen)),
         (StepId::EraseAll, Answer::Left) => Act::local(place(PlaceAt::Screen)),
         (StepId::NoRoom, Answer::Row(i)) => {

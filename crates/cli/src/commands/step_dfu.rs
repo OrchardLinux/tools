@@ -60,6 +60,10 @@ pub fn step(cx: &Cx) -> Step {
             }
         }
         State::DownloadSteps { device } => {
+            // Where the system goes is known before the case is opened.
+            if let Some(step) = super::step_found::whole(cx) {
+                return step;
+            }
             let steps = recovery::download_rows(device.model).into_iter().map(|(parts, _)| Row { text: words(&parts, true), secs: 0 }).collect();
             let mut step = Step::new(StepId::Download, "download").now(cx.says("Starting your iPad")).for_device();
             if let Some((title, body)) = orchard_flow::download_notice(device.model) {

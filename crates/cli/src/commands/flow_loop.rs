@@ -326,6 +326,7 @@ impl Widget for Open<'_> {
                 Placed::Install => Answer::Install,
                 Placed::Resize => Answer::Resize,
                 Placed::Erase => Answer::EraseAll,
+                Placed::Disk => Answer::Disk,
                 Placed::Leave => Answer::Left,
             }),
             Kind::Storage(storage) => storage.press(key).map(|marked| marked.map_or(Answer::Left, Answer::Marked)),
@@ -374,6 +375,7 @@ impl Widget for Open<'_> {
             (Kind::Place(place), Some(Answer::Install)) => place.closed(Some(&Placed::Install), room),
             (Kind::Place(place), Some(Answer::Resize)) => place.closed(Some(&Placed::Resize), room),
             (Kind::Place(place), Some(Answer::EraseAll)) => place.closed(Some(&Placed::Erase), room),
+            (Kind::Place(place), Some(Answer::Disk)) => place.closed(Some(&Placed::Disk), room),
             (Kind::Place(place), _) => place.closed(None, room),
             (Kind::Storage(storage), Some(Answer::Marked(at))) => storage.closed(Some(&Some(at.clone())), room),
             (Kind::Storage(storage), _) => storage.closed(None, room),
@@ -1435,6 +1437,54 @@ mod tests {
                 "│  ○ Skip this step                 only if this iPhone ha…",
             ]
         );
+    }
+
+    /// The stick's program: the board named, as `--demo=firetv` has it.
+    fn stick() -> (Program, driver::Options) {
+        let (mut program, options) = terminal();
+        program.answers.board = Some("tank".into());
+        (program, options)
+    }
+
+    /// `--demo=firetv`: the Fire TV Stick is asked about the storage like
+    /// every device, before its case is opened; erasing is approved with
+    /// the word only once the storage is read.
+    #[test]
+    fn the_stick_is_asked_about_the_storage_before_its_steps() {
+        let script = [("ORCHARD_DEMO_DEVICE", "firetv")];
+        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● Erase Fire OS", "\r"), ("Put your Fire TV Stick in download mode", "")].into_iter().chain(ACCOUNT).chain([("Type erase to continue", "")]).collect();
+        let played = plays_as(stick(), &script, &steps);
+        eprintln!("{}", played.shown.join("\n"));
+        let from = played.shown.iter().position(|row| row == "◇  Storage").expect("the question, answered");
+        assert_eq!(played.shown[from + 1], "│  Erase Fire OS");
+        // Nothing was approved by the row: the word is still asked, and
+        // nothing is written before it.
+        assert!(!played.effects.iter().any(|e| matches!(e, Effect::StartInstall(_) | Effect::UseDiskFile)), "{:#?}", played.effects);
+    }
+
+    /// The question as the stick has it, and the disk file taken there.
+    #[test]
+    fn the_stick_takes_a_disk_file_chosen_before_its_steps() {
+        let script = [("ORCHARD_DEMO_DEVICE", "firetv")];
+        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● Erase Fire OS", DOWN), ("● A disk file on this computer", "\r"), ("Put your Fire TV Stick in download mode", "")].into_iter().chain(ACCOUNT).chain([("end:Installed Omarchy A", "")]).collect();
+        let played = plays_as(stick(), &script, &steps);
+        eprintln!("{}", played.shown.join("\n"));
+        let disk = at(&played.effects, |e| *e == Effect::UseDiskFile);
+        assert!(at(&played.effects, |e| matches!(e, Effect::BootInstallEnv(_))) > disk, "{:#?}", played.effects);
+        assert!(!played.shown.iter().any(|row| row.contains("Type erase") || row.contains("This erases")), "{:#?}", played.shown);
+        assert!(played.done);
+    }
+
+    /// `--demo=existing`: the bars of a running Linux have the disk file
+    /// as a key, and it is the flow's event.
+    #[test]
+    fn the_bars_of_a_running_linux_take_the_disk_file_with_d() {
+        let script = [("ORCHARD_DEMO_MODE", "linux"), ("ORCHARD_DEMO_ENV", "existing")];
+        let played = plays_as(terminal(), &script, &[("◆  System", "\r"), ("◆  Version", "\r"), ("d disk file", "")]);
+        eprintln!("{}", played.shown.join("\n"));
+        let played = plays_as(terminal(), &script, &[("◆  System", "\r"), ("◆  Version", "\r"), ("d disk file", "d"), ("effect:UseDiskFile", "")]);
+        eprintln!("{}", played.shown.join("\n"));
+        assert!(played.shown.windows(2).any(|rows| rows[0] == "◇  Storage" && rows[1] == "│  A disk file on this computer"), "{:#?}", played.shown);
     }
 
     /// `--demo=unreadable`: the iPhone 4s whose install system can't read

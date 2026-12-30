@@ -14,6 +14,8 @@ use super::split_bar::{self, bar_width, handle_at, handle_row, in_gb, Chosen, En
 const OTHER: Rgb = (84, 158, 152);
 const HELD: Rgb = (190, 142, 84);
 const RED: Rgb = (247, 118, 142);
+/// A key that can't be taken: the lists' colour for a row that is off.
+const OFF: Rgb = (59, 66, 97);
 const APPLE: Rgb = (92, 99, 150);
 /// What an install adds.
 const NEW: Rgb = (158, 206, 106);
@@ -210,6 +212,8 @@ pub struct Place {
     pub resizable: bool,
     /// Its own system can be erased for the new one.
     pub erasable: bool,
+    /// The system can go into a disk file on this computer instead.
+    pub disk: bool,
 }
 
 /// What erasing the device's own system takes, as its question names it:
@@ -228,7 +232,7 @@ impl Place {
             layout.outside.iter().enumerate().filter(|(i, _)| goes.boot != Some(*i)).map(|(i, p)| (p.name.clone(), p.gb, goes.replaces == Some(i))).collect();
         let stay: u64 = others.iter().filter(|(.., erased)| !erased).map(|(_, gb, _)| u64::from(*gb) * GB).sum();
         let free = layout.outside_bytes.saturating_sub(goes.bytes + orchard_flow::BOOT_BYTES + stay);
-        Some(Place { total: layout.total_gb, os: os.to_owned(), now: layout.ipados_gb, name: name.to_owned(), bytes: goes.bytes, boot_new: goes.boot.is_none(), others, free, resizable: true, erasable: false })
+        Some(Place { total: layout.total_gb, os: os.to_owned(), now: layout.ipados_gb, name: name.to_owned(), bytes: goes.bytes, boot_new: goes.boot.is_none(), others, free, resizable: true, erasable: false, disk: false })
     }
 
     /// What the install erases, as its question names it.
@@ -279,16 +283,49 @@ impl Place {
         }
         lines.push(Pen::default().done());
         let left = room.saturating_sub(INDENT.len());
-        // Named in full where there is room for it.
+        // The same keys in the same order wherever the screen is shown; one
+        // that can't be taken here is off. Named in full where there is
+        // room for it.
         let keys = |os: &str| {
-            let resize = if self.now > 0 && self.resizable { format!(" · r resize{os}") } else { String::new() };
-            let erase = if self.now > 0 && self.erasable { format!(" · e erase{os}") } else { String::new() };
-            format!("Enter install{resize}{erase} · Esc cancel")
+            vec![
+                ("Enter install".to_owned(), true),
+                (format!("r resize{os}"), self.can_resize()),
+                (format!("e erase{os}"), self.can_erase()),
+                ("d disk file".to_owned(), self.disk),
+                ("Esc cancel".to_owned(), true),
+            ]
         };
+        let wide = |keys: &[(String, bool)]| keys.iter().map(|(key, _)| super::term::text_width(key)).sum::<usize>() + 3 * (keys.len() - 1);
         let full = keys(&format!(" {}", self.os));
-        let keys = if super::term::text_width(&full) <= left { full } else { keys("") };
-        lines.push(Pen::default().text(INDENT, FG).text(&super::term::cut_end(&keys, left), MUTED).done());
+        let keys = if wide(&full) <= left { full } else { keys("") };
+        let mut line = Pen::default().text(INDENT, FG);
+        let mut room = left;
+        for (at, (key, on)) in keys.iter().enumerate() {
+            if room == 0 {
+                break;
+            }
+            let text = if at == 0 { key.clone() } else { format!(" · {key}") };
+            let text = super::term::cut_end(&text, room);
+            room = room.saturating_sub(super::term::text_width(&text));
+            // The separator before a key is the line's own.
+            match (text.strip_prefix(" · "), on) {
+                (Some(rest), false) => line = line.text(" · ", MUTED).text(rest, OFF),
+                (_, false) => line = line.text(&text, OFF),
+                (_, true) => line = line.text(&text, MUTED),
+            }
+        }
+        lines.push(line.done());
         lines
+    }
+
+    /// Its own system is there to resize, and can be from here.
+    pub fn can_resize(&self) -> bool {
+        self.now > 0 && self.resizable
+    }
+
+    /// Its own system is there to erase, and can be from here.
+    pub fn can_erase(&self) -> bool {
+        self.now > 0 && self.erasable
     }
 }
 
@@ -539,14 +576,25 @@ mod tests {
         assert!(beside.erased().is_empty() && beside.free < GB);
         // Erasing its own system is a key where it is possible.
         let keys = |place: &Place, room| place.screen(room).pop().unwrap().plain;
-        assert_eq!(keys(&two, 79), "  Enter install · r resize iOS · Esc cancel");
-        let erasable = Place { erasable: true, ..two.clone() };
-        assert_eq!(keys(&erasable, 79), "  Enter install · r resize iOS · e erase iOS · Esc cancel");
-        assert_eq!(keys(&erasable, 50), "  Enter install · r resize · e erase · Esc cancel");
+        // The same keys in the same order, whatever can be taken: one that
+        // can't is off (in the lists' colour for it), and stays where it is.
+        let all = "  Enter install · r resize iOS · e erase iOS · d disk file · Esc cancel";
+        assert_eq!(keys(&two, 79), all);
+        let erasable = Place { erasable: true, disk: true, ..two.clone() };
+        assert_eq!(keys(&erasable, 79), all);
+        assert_eq!(keys(&erasable, 66), "  Enter install · r resize · e erase · d disk file · Esc cancel");
+        let off = |place: &Place| {
+            let painted = place.screen(79).pop().unwrap().painted;
+            ["r resize iOS", "e erase iOS", "d disk file"].map(|key| painted.contains(&format!("38;2;59;66;97m{key}")))
+        };
+        assert_eq!(off(&two), [false, true, true]);
+        assert_eq!(off(&erasable), [false, false, false]);
         // Erased: nothing of it is left to show, or to resize.
         let gone = place(&[], orchard_flow::Goes { bytes: 63 * GB, replaces: None, boot: None }, 0);
-        assert_eq!((gone.answer().as_str(), keys(&gone, 79).as_str()), ("Fedora Remix 63 GB", "  Enter install · Esc cancel"));
-        assert!(!gone.screen(79).iter().any(|l| l.plain.contains("iOS")));
+        assert_eq!((gone.answer().as_str(), keys(&gone, 79).as_str()), ("Fedora Remix 63 GB", all));
+        assert_eq!(off(&gone), [true, true, true]);
+        let rows = gone.screen(79);
+        assert!(!rows[..rows.len() - 1].iter().any(|l| l.plain.contains("iOS")), "only its keys, which are off, still name it");
         for room in [24usize, 40, 60, 79, 200] {
             assert!(two.screen(room).iter().all(|l| super::super::term::text_width(&l.plain) <= room));
         }

@@ -48,6 +48,15 @@ device goes into DFU mode once more for the one that takes the file. With
 `--yes`, `--split`, `--no-split` or without a terminal the run ends there
 instead, and says that nothing was written.
 
+A Fire TV Stick is asked before its case is opened, so that a disk file is
+known before its install system starts; one found in download mode starts at
+once and is asked on its install system.
+
+Where the disk is shown as bars (a running Orchard system, or the storage as
+the install system read it), the same ways are keys under it, always in the
+same order: Enter install, r resize, e erase, d disk file, Esc cancel. One
+that can't be taken there is greyed.
+
 A device that runs an Orchard system lists its partitions over SSH, and the
 step shows the whole disk at once: iPadOS, the boot partition, the new system
 and every other system, each with whether it stays, is new or will be erased.

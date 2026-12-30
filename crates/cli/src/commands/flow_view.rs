@@ -294,6 +294,8 @@ pub enum Answer {
     Install,
     Resize,
     EraseAll,
+    /// The bars screen's disk file.
+    Disk,
     Marked(Marked),
     Enter,
     Char(char),
