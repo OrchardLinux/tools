@@ -34,7 +34,7 @@ pub struct Form {
     known: Known,
     questions: Vec<Question>,
     at: usize,
-    /// On the second row, where the answer is repeated.
+    /// The answer is typed, and repeated on a second row.
     repeating: bool,
     password: [String; 2],
     pin: [String; 2],
@@ -83,9 +83,9 @@ impl Form {
     fn wrong(&self) -> Option<&'static str> {
         match (self.here()?, self.repeating) {
             (Question::Password, false) if self.password[0].chars().count() < 8 => Some("The password needs 8 or more characters"),
-            (Question::Password, true) if self.password[0] != self.password[1] => Some("The passwords don't match, repeat it"),
+            (Question::Password, true) if self.password[0] != self.password[1] => Some("The passwords don't match, type it again"),
             (Question::Pin, false) if self.pin[0].len() != 6 => Some("The PIN needs 6 digits"),
-            (Question::Pin, true) if self.pin[0] != self.pin[1] => Some("The PINs don't match, repeat it"),
+            (Question::Pin, true) if self.pin[0] != self.pin[1] => Some("The PINs don't match, type it again"),
             _ => None,
         }
     }
@@ -110,8 +110,9 @@ impl Form {
             Key::Enter | Key::Down => {
                 self.note = self.wrong();
                 if self.note.is_some() {
-                    if let Some(typed) = self.typed().filter(|_| row == 1) {
-                        typed[1].clear();
+                    // Which of the two was mistyped nobody sees: both anew.
+                    if row == 1 {
+                        self.clear();
                     }
                 } else if !ssh && row == 0 {
                     self.repeating = true;
@@ -123,13 +124,15 @@ impl Form {
                     (self.at, self.repeating) = (self.at + 1, false);
                 }
             }
-            Key::Up => self.repeating = false,
+            Key::Up => {
+                self.repeating = false;
+                if let Some(typed) = self.typed() {
+                    typed[1].clear();
+                }
+            }
             Key::Back => {
                 if let Some(typed) = self.typed() {
                     typed[row].pop();
-                    if row == 0 {
-                        typed[1].clear();
-                    }
                 }
             }
             Key::Char(c) => {
@@ -138,10 +141,6 @@ impl Form {
                     self.note = Some("The PIN takes digits only");
                 } else if let Some(typed) = self.typed().filter(|typed| !pin || typed[row].len() < 6) {
                     typed[row].push(c);
-                    // A changed one is repeated anew.
-                    if row == 0 {
-                        typed[1].clear();
-                    }
                 }
             }
             _ => {}
@@ -190,11 +189,17 @@ impl Form {
             // A long one shows its end: the dots never leave the row.
             let dots = "•".repeat(text.chars().count().min(left));
             let on = usize::from(self.repeating) == i;
-            format!("  {}  {}{}", ink(SUB, &format!("{name:<NAMES$}")), ink(BLUE, &dots), if on { ink(TITLE, "▏") } else { String::new() })
+            format!("  {}  {}{}", ink(SUB, &format!("{name:<NAMES$}")), ink(BLUE, &dots), if on { caret() } else { String::new() })
+        };
+        // The second row comes once the first is typed.
+        let typed = |name: &str, typed: &[String; 2]| {
+            let mut rows = vec![row(name, 0, &typed[0])];
+            rows.extend(self.repeating.then(|| row("Repeat", 1, &typed[1])));
+            rows
         };
         let rows = match question {
-            Question::Password => vec![row("Password", 0, &self.password[0]), row("Repeat", 1, &self.password[1])],
-            Question::Pin => vec![row("6 digits", 0, &self.pin[0]), row("Repeat", 1, &self.pin[1])],
+            Question::Password => typed("Password", &self.password),
+            Question::Pin => typed("6 digits", &self.pin),
             Question::Ssh => vec![choice_row(self.ssh, HERE, KEY, room), choice_row(!self.ssh, &format!("{:<width$}", "Off", width = HERE.len()), "", room)],
         };
         let end = self.note.or(needs).map(|text| term::cut_end(text, room.saturating_sub(3)));
@@ -218,6 +223,11 @@ impl Form {
         }
         Account { username: self.known.user.clone(), password_again: password.clone(), password, pin_again: pin.clone(), pin, ssh: self.ssh, pin_asked: self.known.wants_pin }
     }
+}
+
+/// Where the next key goes, as cliclack's own prompts show it.
+fn caret() -> String {
+    console::Style::new().reverse().force_styling(true).apply_to(" ").to_string()
 }
 
 /// What SSH from here means.
@@ -247,9 +257,11 @@ mod tests {
     #[test]
     fn one_question_after_the_other() {
         let mut f = form(true);
-        assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password  ▏", "│  Repeat", "└"]);
-        write(&mut f, "correct horse\ncorrect horse\n");
-        assert_eq!(plain(&f, 60), ["◇  Password for the tablet user", "│  Set", "│", "◆  Lock screen PIN", "│  6 digits  ▏", "│  Repeat", "└"]);
+        assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password", "└"]);
+        write(&mut f, "correct horse\n");
+        assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password  •••••••••••••", "│  Repeat", "└"]);
+        write(&mut f, "correct horse\n");
+        assert_eq!(plain(&f, 60), ["◇  Password for the tablet user", "│  Set", "│", "◆  Lock screen PIN", "│  6 digits", "└"]);
         assert_eq!(write(&mut f, "123456\n123456\n"), None);
         let ssh = plain(&f, 60);
         assert!(ssh[6] == "◆  SSH" && ssh[7].starts_with("│  ● From this ") && ssh[8] == "│  ○ Off", "{ssh:#?}");
@@ -269,15 +281,15 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_answer_is_said_and_only_it_is_asked_again() {
+    fn a_wrong_answer_is_said_and_two_that_differ_are_typed_anew() {
         let mut f = form(false);
         write(&mut f, "short\n");
         assert_eq!(plain(&f, 60).last().unwrap(), "└  The password needs 8 or more characters");
         write(&mut f, "er one\nshorter two\n");
-        assert_eq!((f.repeating, f.password[0].as_str(), f.password[1].as_str()), (true, "shorter one", ""));
-        assert_eq!(f.note, Some("The passwords don't match, repeat it"));
-        // Changed afterwards: repeated again.
-        write(&mut f, "shorter");
+        assert_eq!((f.repeating, f.password[0].as_str(), f.password[1].as_str()), (false, "", ""));
+        assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password", "└  The passwords don't match, type it again"]);
+        // Back to the first row: repeated again.
+        write(&mut f, "shorter one\nshorter");
         f.press(Key::Up);
         f.press(Key::Back);
         assert!(f.password[1].is_empty() && f.password[0] == "shorter on");
@@ -303,8 +315,8 @@ mod tests {
     #[test]
     fn nothing_typed_is_shown_and_nothing_moves() {
         let mut f = form(true);
-        let rows = plain(&f, 60).len();
         write(&mut f, "a very long password that is wider than the row it is typed in\n");
+        let rows = plain(&f, 60).len();
         for room in [30, 47, 60, 89] {
             let shown = plain(&f, room);
             assert_eq!(shown.len(), rows);
@@ -319,5 +331,10 @@ mod tests {
         let mut f = form(true);
         write(&mut f, "12345678\n12345678\n12a34567");
         assert_eq!(f.pin[0], "123456");
+        // Repeated wrong: both are typed again.
+        write(&mut f, "\n123457\n");
+        assert_eq!(plain(&f, 60)[3..], ["◆  Lock screen PIN", "│  6 digits", "└  The PINs don't match, type it again"]);
+        assert_eq!(write(&mut f, "654321\n654321\n"), None);
+        assert_eq!((f.here(), f.account().pin.as_str()), (Some(Question::Ssh), "654321"));
     }
 }
