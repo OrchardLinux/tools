@@ -72,6 +72,14 @@ pub fn fetch_url_heard(store: &Store, board: &Board, url: &str, heard: &mut dyn 
     fetch_from(store, board, url, || Firmware::open(url), heard)
 }
 
+/// As [`fetch_url_heard`], for as long as `go` says it is still needed: a
+/// fetch ahead that another choice replaced ends within a moment
+/// (`orchard_cache::http::stopped` knows its error). The components that
+/// were whole by then stay in the store; the one under way is read again.
+pub fn fetch_url_while(store: &Store, board: &Board, url: &str, heard: &mut dyn FnMut(u64, u64), go: &orchard_cache::http::Go) -> Result<Vec<Vec<u8>>> {
+    orchard_cache::http::while_needed(go.clone(), || fetch_url_heard(store, board, url, heard))
+}
+
 /// The lines of a download: its size, then each quarter that is in.
 pub fn download_lines<'a>(what: String, say: &'a dyn Fn(&str)) -> impl FnMut(u64, u64) + 'a {
     let mut quarter = None;

@@ -172,6 +172,12 @@ fn needed() -> bool {
     !STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale()))
 }
 
+/// On a fetch's thread: its predicate for the reads that are handed one
+/// (as [`needed`], for another thread to ask too).
+fn still_needed() -> orchard_cache::http::Go {
+    STALE_ANYWHERE.with(|s| s.borrow().clone()).unwrap_or_else(|| Arc::new(|| true))
+}
+
 /// What the flow's screens say of a release ([`Event::Release`]).
 fn release_info(rel: &Release) -> orchard_flow::ReleaseInfo {
     orchard_flow::ReleaseInfo {
@@ -189,6 +195,8 @@ fn release_info(rel: &Release) -> orchard_flow::ReleaseInfo {
 thread_local! {
     /// On a fetch's thread: whether a newer choice no longer needs it.
     static STALE: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+    /// The same, as other threads may ask it (a read's forks).
+    static STALE_ANYWHERE: std::cell::RefCell<Option<orchard_cache::http::Go>> = const { std::cell::RefCell::new(None) };
     /// On the root's fetch thread: the gate its downloads wait at.
     static WAITS_AT: std::cell::RefCell<Option<Arc<Gate>>> = const { std::cell::RefCell::new(None) };
 }
@@ -447,6 +455,11 @@ impl Executor {
             // keeping what it got (it resumes if that choice comes back), and
             // nothing is reported for it.
             STALE.with(|s| *s.borrow_mut() = Some(Box::new(stale.clone())));
+            let stale_now = {
+                let stale = stale.clone();
+                move || !stale()
+            };
+            STALE_ANYWHERE.with(|s| *s.borrow_mut() = Some(Arc::new(stale_now.clone())));
             FETCHING.with(|f| f.set(Some(asset)));
             // Urgent before bulk: what a start waits for holds the root's
             // download back for as long as it is fetched.
@@ -476,7 +489,10 @@ impl Executor {
                 if other_arch() {
                     for_device(&mut board);
                 }
-                match me.fetch(asset, board.as_deref()) {
+                // Every remote read of the fetch ends when it is replaced: also
+                // those that take no predicate of their own (ranges of a
+                // firmware, members of Apple's archives).
+                match orchard_cache::http::while_needed(Arc::new(stale_now.clone()), || me.fetch(asset, board.as_deref())) {
                     _ if replaced() => {
                         orchard_cache::note!("fetch {asset:?}: stopped, no longer needed");
                         return;
@@ -745,7 +761,7 @@ impl Executor {
             let entry = catalog.board(need_board()?)?;
             let store = orchard_cache::store::Store::open(Some(&self.cache))?;
             let fetched = orchard_boards::boot_firmware::Plan::new(&catalog, &entry, Some("iboot")).and_then(|plan| {
-                plan.fetch(&entry, &store, None)?;
+                plan.fetch(&entry, &store, None, &still_needed())?;
                 also.map_or(Ok(()), |name| plan.input(&entry, &store, name).map(drop))
             });
             match fetched {
@@ -777,9 +793,7 @@ impl Executor {
                 let restore = crate::ramdisk_access::firmware(&catalog, &device)?;
                 let store = orchard_cache::store::Store::open(Some(&self.cache))?;
                 orchard_cache::note!("fetch ahead: Apple's restore system of iOS {} ({})", restore.version, restore.build);
-                // (No stop inside: a choice made meanwhile only keeps its
-                // result from being reported.)
-                orchard_boards::ramdisk::fetch_url_heard(&store, &entry, &restore.url, &mut fetched).map(drop)
+                orchard_boards::ramdisk::fetch_url_while(&store, &entry, &restore.url, &mut fetched, &still_needed()).map(drop)
             }
             Need::KernelPatcher => {
                 let files = self.ramdisk.lock().expect("ramdisk lock").1.clone();
@@ -1787,6 +1801,41 @@ mod tests {
                 "dir.join(\"kpf.bin\")".into(),
             ],
         );
+    }
+
+    /// The reads a fetch hands a predicate (Apple's restore system, the
+    /// boot files) are told when it is replaced, on whichever thread asks:
+    /// palera1n chosen as the start ends what was under way for iBSS.
+    #[test]
+    fn a_replaced_fetch_tells_the_reads_it_handed_a_predicate() {
+        use orchard_flow::Start;
+        let dir = std::env::temp_dir().join(format!("stop-predicate-test-{}", std::process::id()));
+        let (tell, told) = std::sync::mpsc::channel::<orchard_cache::http::Go>();
+        let tell = Mutex::new(tell);
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (me, heard) = faked(&dir, move |_, _| {
+            tell.lock().unwrap().send(still_needed()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("the choice changes");
+            Ok(())
+        });
+        me.want_chain(Some(Start::Ibss));
+        me.want_ramdisk(true, None);
+        me.run(&Effect::Fetch(Asset::Chain), None);
+        me.run(&Effect::Fetch(Asset::Ramdisk), None);
+        let (first, second) = (told.recv_timeout(Duration::from_secs(10)).unwrap(), told.recv_timeout(Duration::from_secs(10)).unwrap());
+        // Asked from this thread, as a read's fork on another one would.
+        assert!(first() && second());
+        me.want_chain(Some(Start::Palera1n));
+        assert!(first() != second(), "the boot files' fetch alone is for nothing now");
+        me.want_ramdisk(false, None);
+        assert!(!first() && !second());
+        go_on.send(()).unwrap();
+        go_on.send(()).unwrap();
+        assert!(heard.recv_timeout(Duration::from_millis(500)).is_err(), "neither reports anything");
+        // Outside a fetch nothing is ever stopped.
+        assert!(still_needed()());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fetch for another start, or for a helper the ramdisk no longer

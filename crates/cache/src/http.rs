@@ -59,9 +59,54 @@ pub fn count(bytes: usize) {
     DOWNLOADED.fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
+/// Whether what is read is still needed: asked about every [`TICK`] while a
+/// read is under way, on whichever thread reads.
+pub type Go = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a read says that ended because nobody needs it any more.
+pub const STOPPED: &str = "stopped: no longer needed";
+
+thread_local! {
+    /// The predicate the remote files this thread opens take ([`while_needed`]).
+    static NEEDED: std::cell::RefCell<Option<Go>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with every remote file this thread opens in it stoppable:
+/// its reads end within a moment of `go` saying no (also the reads of its
+/// forks on other threads), with an error [`stopped`] knows. What a caller
+/// stored of earlier reads stays. Downloads into a file have their own
+/// predicate (`download`, `orchard_cache::pinned`); this one is for the
+/// reads that had none: members of a remote archive, ranges of a firmware.
+pub fn while_needed<T>(go: Go, work: impl FnOnce() -> T) -> T {
+    struct Back(Option<Go>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NEEDED.with(|needed| *needed.borrow_mut() = self.0.take());
+        }
+    }
+    let _back = Back(NEEDED.with(|needed| needed.borrow_mut().replace(go)));
+    work()
+}
+
+/// Whether `error` is a read that ended because nobody needed it any more.
+pub fn stopped(error: &Error) -> bool {
+    error.code == Code::Io && error.to_string().contains(STOPPED)
+}
+
+fn no_longer_needed() -> Error {
+    Error::new(Code::Io, STOPPED)
+}
+
+/// This thread's predicate, for a file it opens now.
+fn needed_here() -> Option<Go> {
+    NEEDED.with(|needed| needed.borrow().clone())
+}
+
 /// A remote file. The caller knows its size from the catalog, so the
 /// server's idea of the size is checked, not trusted.
 pub struct Http {
+    /// Whether its reads are still needed ([`while_needed`]); None: always.
+    go: Option<Go>,
     agent: ureq::Agent,
     /// The address as given.
     url: String,
@@ -96,6 +141,7 @@ impl Http {
     /// `timeout` bounds connecting, the response headers and each body read.
     pub fn new(url: &str, size: u64, timeout: Duration) -> Result<Http> {
         Ok(Http {
+            go: needed_here(),
             agent: agent(url, timeout)?,
             url: url.into(),
             target: Mutex::new(url.into()),
@@ -110,9 +156,15 @@ impl Http {
     /// Opens a remote file whose size is not known in advance, asking the
     /// server for it. Its redirect is resolved on the way.
     pub fn probe(url: &str, timeout: Duration) -> Result<Http> {
+        // Nothing is asked of a server for a file nobody needs.
+        let go = needed_here();
+        if go.as_ref().is_some_and(|go| !go()) {
+            return Err(no_longer_needed());
+        }
         let agent = agent(url, timeout)?;
         let (target, size) = first_byte(&agent, url)?;
         Ok(Http {
+            go,
             agent,
             url: url.into(),
             target: Mutex::new(target),
@@ -728,13 +780,17 @@ impl Source for Http {
             base: offset,
             bytes: Mutex::new(vec![0; len]),
         };
-        self.ranges(offset, offset + len as u64, false, &memory, &mut |_, _| Ok(()), &mut |_| {}, &|| true)?;
+        let go = || self.go.as_ref().is_none_or(|go| go());
+        if !go() || !self.ranges(offset, offset + len as u64, false, &memory, &mut |_, _| Ok(()), &mut |_| {}, &go)? {
+            return Err(no_longer_needed());
+        }
         Ok(memory.bytes.into_inner().expect("memory lock"))
     }
 
     /// The same file over the same pool of connections.
     fn fork(&self) -> Option<Box<dyn Source + Send>> {
         Some(Box::new(Http {
+            go: self.go.clone(),
             agent: self.agent.clone(),
             url: self.url.clone(),
             target: Mutex::new(self.target.lock().expect("target lock").clone()),
@@ -760,6 +816,9 @@ impl Source for Http {
         }
         let mut out = Vec::with_capacity(ranges.len());
         for batch in ranges.chunks(MAX_RANGES) {
+            if self.go.as_ref().is_some_and(|go| !go()) {
+                return Err(no_longer_needed());
+            }
             if batch.len() == 1 || self.multipart == Some(false) {
                 for &(offset, len) in batch {
                     out.push(self.fetch(offset, len)?);
@@ -992,11 +1051,13 @@ mod tests {
         /// Closes the connection after this much of the body.
         cut: Option<usize>,
         delay: Duration,
+        /// A slow line: the body in pieces of 64 KiB, this long apart.
+        trickle: Duration,
     }
 
     impl Answer {
         fn status(status: u16) -> Answer {
-            Answer { status, headers: vec![], body: vec![], cut: None, delay: Duration::ZERO }
+            Answer { status, headers: vec![], body: vec![], cut: None, delay: Duration::ZERO, trickle: Duration::ZERO }
         }
 
         /// A range of `data`, as a server that supports ranges sends it.
@@ -1010,6 +1071,7 @@ mod tests {
                 body: data[first as usize..=last as usize].to_vec(),
                 cut: None,
                 delay: Duration::ZERO,
+                trickle: Duration::ZERO,
             }
         }
     }
@@ -1049,7 +1111,17 @@ mod tests {
                     }
                     head += "\r\n";
                     let body = &a.body[..a.cut.unwrap_or(a.body.len())];
-                    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body));
+                    if a.trickle.is_zero() {
+                        let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body));
+                        return;
+                    }
+                    let _ = stream.write_all(head.as_bytes());
+                    for piece in body.chunks(64 << 10) {
+                        if stream.write_all(piece).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(a.trickle);
+                    }
                 });
             }
         });
@@ -1181,6 +1253,63 @@ mod tests {
         // Larger than allowed: refused before downloading.
         let e = store.fetch(&format!("{base}/root"), &sha(&file), 1 << 20).unwrap_err();
         assert_eq!(e.code, Code::TooLarge);
+    }
+
+    /// A read of a remote file that nobody needs any more ends within a
+    /// moment, on a line that would take many seconds; so does its fork's
+    /// on another thread; a file opened outside is read to its end. (A
+    /// server that sends nothing at all holds a request for its timeout,
+    /// as it does for a download.)
+    #[test]
+    fn a_read_nobody_needs_any_more_ends_within_a_moment() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let file = Arc::new(data(12 << 20));
+        let served = file.clone();
+        let slow = serve(move |_, range| {
+            // A slow line: each range would take about 13 s.
+            let mut a = Answer::range(&served, range);
+            a.trickle = Duration::from_millis(200);
+            a
+        });
+        let url = format!("{slow}/ipsw");
+        let needed = Arc::new(AtomicBool::new(true));
+        let go: Go = {
+            let needed = needed.clone();
+            Arc::new(move || needed.load(SeqCst))
+        };
+        let (mut inside, mut fork) = while_needed(go.clone(), || {
+            let http = Http::new(&url, file.len() as u64, QUICK).unwrap();
+            let fork = http.fork().unwrap();
+            (http, fork)
+        });
+        // Opened after the scope: no predicate.
+        let mut outside = Http::new(&url, file.len() as u64, QUICK).unwrap();
+        let stopper = {
+            let needed = needed.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                needed.store(false, SeqCst);
+            })
+        };
+        let started = std::time::Instant::now();
+        let forked = std::thread::spawn(move || fork.fetch(0, 9 << 20).map(drop));
+        // A long stretch in ranges, and a short one in one request.
+        let long = inside.fetch(0, 9 << 20).map(drop);
+        let short = inside.fetch(0, 4096).map(drop);
+        let took = started.elapsed();
+        stopper.join().unwrap();
+        for ended in [long, short, forked.join().unwrap()] {
+            assert!(stopped(&ended.unwrap_err()));
+        }
+        assert!(took < Duration::from_millis(1300), "ended after {took:?}");
+        // Several ranges asked at once: not asked at all any more.
+        assert!(stopped(&inside.read_ranges(&[(0, 16), (64, 16)]).unwrap_err()));
+        // Nor is a server asked for a file's size.
+        let asked = while_needed(go, || Http::probe(&url, QUICK).map(drop));
+        assert!(stopped(&asked.unwrap_err()));
+        // The scope is over: this thread opens files as ever.
+        assert!(needed_here().is_none());
+        assert_eq!(outside.fetch(0, 4096).unwrap(), file[..4096]);
     }
 
     #[test]

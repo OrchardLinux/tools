@@ -505,7 +505,14 @@ impl Plan {
     /// They are kept in the store, where a `prepare` after it finds them.
     /// Nothing is decoded, patched, built or asked of a device here: a
     /// start is fetched ahead with it and does what it did.
-    pub fn fetch(&self, board: &Board, store: &Store, im4m: Option<&std::path::Path>) -> Result<()> {
+    /// `go`: whether it is still needed; a fetch another choice replaced
+    /// ends within a moment (`orchard_cache::http::stopped` knows its
+    /// error), and the files that were whole by then stay in the store.
+    pub fn fetch(&self, board: &Board, store: &Store, im4m: Option<&std::path::Path>, go: &orchard_cache::http::Go) -> Result<()> {
+        orchard_cache::http::while_needed(go.clone(), || self.fetch_all(board, store, im4m))
+    }
+
+    fn fetch_all(&self, board: &Board, store: &Store, im4m: Option<&std::path::Path>) -> Result<()> {
         let manifest = match self.flow {
             Flow::Img4 => Some(self.manifest(board, im4m, store)?),
             Flow::Img3 => None,
@@ -1162,12 +1169,22 @@ mod tests {
         let manifest = im4m(dir.path(), b"test");
         assert_eq!(plan.input_names(), ["iBSS", "iBEC", "DeviceTree"]);
         // Everything is in the store: nothing is asked of the network.
-        plan.fetch(&board, &store, Some(&manifest)).unwrap();
+        let always: orchard_cache::http::Go = std::sync::Arc::new(|| true);
+        let never: orchard_cache::http::Go = std::sync::Arc::new(|| false);
+        plan.fetch(&board, &store, Some(&manifest), &always).unwrap();
+        plan.fetch(&board, &store, Some(&manifest), &never).unwrap();
         let pending = plan.prepare(&board, &store, &Boot { im4m: Some(&manifest), ..Boot::default() }).unwrap();
         let read: Vec<&str> = pending.inputs.keys().map(String::as_str).collect();
         let mut named = plan.input_names();
         named.sort_unstable();
         assert_eq!(read, named);
+        // Not in the store, and nobody needs them: no server is asked, and
+        // the fetch says it was stopped, not that the network failed.
+        let empty = Store::open(Some(&dir.path().join("empty"))).unwrap();
+        let ended = plan.fetch(&board, &empty, Some(&manifest), &never).unwrap_err();
+        assert!(orchard_cache::http::stopped(&ended), "{ended}");
+        let ended = crate::ramdisk::fetch_url_while(&empty, &board, "https://example.invalid/restore.ipsw", &mut |_, _| {}, &never).unwrap_err();
+        assert!(orchard_cache::http::stopped(&ended), "{ended}");
     }
 
     #[test]
