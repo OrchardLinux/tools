@@ -725,6 +725,11 @@ impl<'a> Loop<'a> {
                 self.ui.end(&line);
                 Ended::Done
             }
+            // Outside the flow nothing is pretended: a demo never goes there.
+            End::Route(_) if self.program.demo => {
+                self.leave_flow();
+                Ended::Failed(left_demo())
+            }
             End::Route(helper) => Ended::Route(helper),
             End::Failed(error) => {
                 self.leave_flow();
@@ -933,6 +938,12 @@ pub struct Given {
     /// The platform and boards a kernel built here is for.
     pub kernel: Option<(String, Vec<String>)>,
     pub tools: Option<(bool, orchard_runtime::release::Receipt)>,
+}
+
+/// A demo that would go on outside the flow, where nothing is pretended:
+/// the device, USB and the downloads there are real.
+pub fn left_demo() -> Error {
+    Error::new(Code::Unsupported, "the demo doesn't play this way: it would go on with a real device")
 }
 
 /// A run that ends before its first step.

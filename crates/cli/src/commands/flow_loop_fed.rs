@@ -212,3 +212,23 @@ fn a_script_with_no_device_is_told_so() {
     let Ended::Failed(e) = ended else { panic!("ended otherwise") };
     assert_eq!((e.code, e.message.as_str(), e.hint.as_deref()), (Code::Ambiguous, "2 iPhones or iPads are connected", Some(orchard_device::select::NAME_ONE)));
 }
+
+/// A demo never ends for a way outside the flow: there the device, USB
+/// and the downloads are real. Whatever the step says, the loop refuses.
+#[test]
+fn a_demo_never_leaves_the_flow() {
+    let mut demo = program(flow_view::EndsAt::Room);
+    demo.demo = true;
+    let (ended, told) = {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let (ui, _written, _input) = asked();
+        let (events, sent) = std::sync::mpsc::channel();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut the = Loop { ui: &ui, program: &demo, events, flows: &rx, quit: Arc::new(AtomicBool::new(true)), flow: Flow::new(), local: Local::default(), said: HashSet::new(), noticed: HashSet::new(), sent: None, clock: (None, Instant::now()), began: HashMap::new(), waits: None, wait: None, warned: false, ending: None, clash: None, since: (String::new(), Instant::now()), answered: None };
+        let ended = the.end(End::Route(Helper::Palera1n));
+        (ended, sent.try_iter().collect::<Vec<_>>())
+    };
+    let Ended::Failed(e) = ended else { panic!("it left the flow") };
+    assert_eq!(e.code, Code::Unsupported);
+    assert_eq!(told, vec![Event::Quit]);
+}

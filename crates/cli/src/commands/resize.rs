@@ -114,12 +114,24 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // The ramdisk's way, and the choice of a way, are the flow's: one run
     // of the installer that only makes room. A way with an app, named or
     // chosen there, goes on below with the command's own lines.
+    // The demo is the flow's and nothing else: it ends there, whatever
+    // is chosen, and before this command reads its data, lists USB or
+    // downloads anything.
+    if args.demo.is_some() {
+        if named.is_some_and(|route| route != "ramdisk") {
+            return Err(super::flow_loop::left_demo());
+        }
+        return match by_flow(global, args, named.is_some(), started)? {
+            Flowed::Done(output) => Ok(output),
+            Flowed::Route(..) => Err(super::flow_loop::left_demo()),
+        };
+    }
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
     // A device whose system takes all of its storage has nothing to give
     // up: refused before anything is touched. USB is only listed (a boot
     // ROM in download mode isn't asked who it is).
-    let listed = if args.demo.is_some() { Vec::new() } else { orchard_usb::list().unwrap_or_default() };
+    let listed = orchard_usb::list().unwrap_or_default();
     if listed.iter().any(|d| matches!(d.mode, Mode::Brom | Mode::Preloader)) {
         if let Some(said) = whole_device_refusal(&orchard_runtime::download_boards(&catalog), system()) {
             return Err(Error::new(Code::Unsupported, said));

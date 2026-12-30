@@ -371,22 +371,17 @@ fn a_device_held_back_is_asked_to_be_replugged_and_waited_for() {
     assert!(matches!(view(&allowed, &program, &local).end, Some(End::Reached(_))));
 }
 
-/// Every state the flow can stand in, after everything USB can do to it:
-/// the terminal's step says something, and there is a way on or out. A
-/// question is one, an end is one, and so is Esc at a step that waits.
-/// The only steps that wait without a key are those behind which
-/// something runs that ends them, named here.
-#[test]
-fn every_state_after_every_usb_event_says_something_and_can_be_left() {
+/// Every state of the flow after each thing USB can do to it, as a run
+/// that `ends` so draws it: `each` gets what led there, the flow and its
+/// step.
+fn walked(ends: EndsAt, demo: bool, each: &mut dyn FnMut(String, &Program, &Flow, &Step)) {
     use UsbMode::*;
-    let mut wrong = Vec::new();
-    let mut rows = 0;
     for app in [App::Installer, App::Launcher] {
         for helper in [None, Some(Helper::Ramdisk)] {
             if app == App::Launcher && helper.is_some() {
                 continue;
             }
-            let program = Program { app, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 };
+            let program = Program { app, answers: Answers::default(), ends, demo, ready: 0 };
             for (name, state, at) in states() {
                 let launcher_state = matches!(state, State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. });
                 let installer_state = matches!(
@@ -432,6 +427,7 @@ fn every_state_after_every_usb_event_says_something_and_can_be_left() {
                     let mut flow = flow_of(state.clone(), at, helper);
                     flow.options.quiet_fetches = true;
                     flow.options.leaves_proxy = app == App::Launcher;
+                    flow.options.only_room = ends == EndsAt::Room;
                     let mut effects = Vec::new();
                     for event in sent {
                         let (next, out) = step_flow(app, flow, event);
@@ -439,21 +435,79 @@ fn every_state_after_every_usb_event_says_something_and_can_be_left() {
                         flow = next;
                     }
                     let (flow, shown) = settle_view(app, &program, flow, &mut effects);
-                    rows += 1;
-                    let local = Local { account: AccountAt::Done, ..Local::default() };
-                    let says = shown.end.is_some() || shown.ask != Ask::Nothing || matches!(&shown.live, Some(Live::Now(text) | Live::At(text, _) | Live::Percent(text, _) | Live::Fetching(text, _)) if !text.is_empty());
-                    // Behind these something runs that ends the step: the
-                    // install and the resize, which a guard holds (Ctrl-C
-                    // twice), and the cancel of a resize.
-                    let runs = shown.guard.is_some() && matches!(flow.state, State::Installing { .. } | State::Splitting { .. });
-                    let out = shown.end.is_some() || shown.ask != Ask::Nothing || runs || (shown.guard.is_none() && act(&flow, &program, &settle(&local, &flow), &shown, Answer::Left).end.is_some());
-                    if !says || !out {
-                        wrong.push(format!("{app:?} {helper:?} {name} + {label} => {} key={} {} says={says} out={out}", kind(&flow.state), shown.key, ask_kind(&shown.ask)));
-                    }
+                    each(format!("{app:?} {helper:?} {name} + {label} => {}", kind(&flow.state)), &program, &flow, &shown);
                 }
             }
         }
     }
+}
+
+/// Every state the flow can stand in, after everything USB can do to it:
+/// the terminal's step says something, and there is a way on or out. A
+/// question is one, an end is one, and so is Esc at a step that waits.
+/// The only steps that wait without a key are those behind which
+/// something runs that ends them, named here.
+#[test]
+fn every_state_after_every_usb_event_says_something_and_can_be_left() {
+    let mut wrong = Vec::new();
+    let mut rows = 0;
+    walked(EndsAt::Started, false, &mut |what, program, flow, shown| {
+        rows += 1;
+        let local = Local { account: AccountAt::Done, ..Local::default() };
+        let says = shown.end.is_some() || shown.ask != Ask::Nothing || matches!(&shown.live, Some(Live::Now(text) | Live::At(text, _) | Live::Percent(text, _) | Live::Fetching(text, _)) if !text.is_empty());
+        // Behind these something runs that ends the step: the
+        // install and the resize, which a guard holds (Ctrl-C
+        // twice), and the cancel of a resize.
+        let runs = shown.guard.is_some() && matches!(flow.state, State::Installing { .. } | State::Splitting { .. });
+        let out = shown.end.is_some() || shown.ask != Ask::Nothing || runs || (shown.guard.is_none() && act(flow, program, &settle(&local, flow), &shown, Answer::Left).end.is_some());
+        if !says || !out {
+            wrong.push(format!("{what} key={} {} says={says} out={out}", shown.key, ask_kind(&shown.ask)));
+        }
+    });
     assert!(rows > 1500, "{rows}");
     assert!(wrong.is_empty(), "{} of {rows}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A demo stays in the flow, whatever is chosen: outside it nothing is
+/// pretended, and the run would go on with a real device, real USB and
+/// real downloads. Every state, every USB event and every answer to every
+/// question: no step and no answer ends a demo for a way outside the flow.
+#[test]
+fn no_choice_in_a_demo_leaves_the_flow() {
+    for ends in [EndsAt::Started, EndsAt::Room, EndsAt::Dfu] {
+        let mut rows = 0;
+        walked(ends, true, &mut |what, program, flow, shown| {
+            rows += 1;
+            assert!(!matches!(shown.end, Some(End::Route(_))), "{what}: {shown:?}");
+            let choices = match &shown.ask {
+                Ask::List { rows, .. } => rows.len(),
+                Ask::Select { rows, .. } => rows.len(),
+                Ask::Pick { names, .. } => names.len(),
+                _ => 0,
+            };
+            let mut answers: Vec<Answer> = (0..choices).map(Answer::Row).collect();
+            answers.extend([Answer::Word, Answer::Left]);
+            for answer in answers {
+                // A way chosen ends the run where the next step says so.
+                let local = settle(&Local { account: AccountAt::Done, ..Local::default() }, flow);
+                let act = act(flow, program, &local, shown, answer.clone());
+                assert!(!matches!(act.end, Some(End::Route(_))), "{what}, {answer:?}");
+                let after = view(flow, program, &act.local.unwrap_or(local));
+                assert!(!matches!(after.end, Some(End::Route(_))), "{what}, {answer:?}: {after:?}");
+            }
+        });
+        assert!(rows > 1500, "{rows}");
+    }
+    // The walk does reach such a choice: outside a demo a resize ends
+    // there for the way with an app.
+    let mut reached = false;
+    walked(EndsAt::Room, false, &mut |_, program, flow, shown| {
+        let local = settle(&Local { account: AccountAt::Done, ..Local::default() }, flow);
+        let rows = if let Ask::Select { rows, .. } = &shown.ask { rows.len() } else { 0 };
+        for row in 0..rows {
+            let chosen = act(flow, program, &local, shown, Answer::Row(row)).local.unwrap_or_else(|| local.clone());
+            reached |= matches!(view(flow, program, &chosen).end, Some(End::Route(_)));
+        }
+    });
+    assert!(reached);
 }

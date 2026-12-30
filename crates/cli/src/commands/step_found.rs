@@ -169,8 +169,14 @@ fn room(view: &FoundView) -> Vec<Event> {
 }
 
 /// The ways to make room that fit the device as it is.
-fn routes(_: &Cx, device: &Device, runs: bool) -> Vec<Helper> {
-    rules::helper_choices(device, runs)
+fn routes(cx: &Cx, device: &Device, runs: bool) -> Vec<Helper> {
+    let mut ways = rules::helper_choices(device, runs);
+    // A way the run would leave the flow for is none the demo plays: it
+    // would go on outside it, for real.
+    if cx.program.demo {
+        ways.retain(|helper| other_way(cx, *helper).is_none());
+    }
+    ways
 }
 
 /// The ways to a place for the system where the storage can't be read yet.
