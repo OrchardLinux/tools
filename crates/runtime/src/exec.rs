@@ -471,9 +471,6 @@ impl Executor {
             };
             STALE_ANYWHERE.with(|s| *s.borrow_mut() = Some(Arc::new(stale_now.clone())));
             FETCHING.with(|f| f.set(Some(asset)));
-            // Urgent before bulk: what a start waits for holds the root's
-            // download back for as long as it is fetched.
-            let _urgent = asset.urgent().then(|| me.gate.enter());
             if asset == Asset::RootImage {
                 WAITS_AT.with(|gate| *gate.borrow_mut() = Some(me.gate.clone()));
             }
@@ -502,7 +499,14 @@ impl Executor {
                 // Every remote read of the fetch ends when it is replaced: also
                 // those that take no predicate of their own (ranges of a
                 // firmware, members of Apple's archives).
-                match orchard_cache::http::while_needed(Arc::new(stale_now.clone()), || me.fetch(asset, board.as_deref())) {
+                // Urgent before bulk: what a start waits for holds the root's
+                // download back while it is fetched, and only then. Between
+                // two tries (up to a minute each, with no network) nothing
+                // of it uses the line, and the root goes on.
+                let urgent = asset.urgent().then(|| me.gate.enter());
+                let fetched = orchard_cache::http::while_needed(Arc::new(stale_now.clone()), || me.fetch(asset, board.as_deref()));
+                drop(urgent);
+                match fetched {
                     _ if replaced() => {
                         orchard_cache::note!("fetch {asset:?}: stopped, no longer needed");
                         return;
@@ -512,7 +516,11 @@ impl Executor {
                     Err(e) if matches!(e.code, Code::Network | Code::Io | Code::Timeout) => match waits.next() {
                         Some(&secs) => {
                             orchard_cache::note!("fetch {asset:?}: {e}; again in {secs} s");
-                            std::thread::sleep(std::time::Duration::from_secs(secs));
+                            // Replaced meanwhile: over at once, not after the wait.
+                            let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                            while std::time::Instant::now() < until && !replaced() {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
                         }
                         None => break Event::AssetFailed(asset, Cause::Network, format!("{e} (still failing after several minutes)")),
                     },
@@ -2124,6 +2132,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let empty = gz(&[Entry { path: "README.md", mode: 0o644, data: b"" }]);
         assert!(unpack_board_data(&empty, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What the whole review found in the downloads, turned round.
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    fn faked(dir: &Path, fetcher: impl Fn(&Executor, Asset) -> Result<()> + Send + Sync + 'static) -> (Executor, std::sync::mpsc::Receiver<Event>) {
+        let (events, heard) = std::sync::mpsc::channel();
+        let mut me = Executor::new(Some(dir), &dir.join("cache"), events);
+        me.fetcher = Some(Arc::new(fetcher));
+        (me, heard)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("review-fetch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 10. The ramdisk route's files stay wanted across the steps of a
+    /// drop-off (the driver goes by the flow's asset, `wants_ramdisk`):
+    /// their fetch goes on, and what came of it is said.
+    #[test]
+    fn a_ramdisk_fetch_that_stays_wanted_says_what_came_of_it() {
+        let dir = scratch("ramdisk");
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (me, heard) = faked(&dir, move |_, _| {
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("let go");
+            Ok(())
+        });
+        let device = crate::demo::device();
+        me.want_ramdisk(true, None);
+        me.run(&Effect::Fetch(Asset::Ramdisk), Some(&device));
+        // Detached on Found, attached again: wanted on both steps.
+        me.want_ramdisk(true, None);
+        me.want_ramdisk(true, None);
+        go_on.send(()).unwrap();
+        let said = heard.recv_timeout(Duration::from_secs(5)).expect("the fetch says how it ended");
+        assert!(matches!(said, Event::AssetReady(Asset::Ramdisk)), "{said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 11. What a start needs fails on the network: between two tries the
+    /// gate is open and the root downloads; a fetch replaced meanwhile is
+    /// over at once, not after its wait.
+    #[test]
+    fn the_gate_is_open_while_an_urgent_fetch_waits_to_try_again() {
+        let dir = scratch("gate");
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tried = tries.clone();
+        let (me, heard) = faked(&dir, move |_, asset| match asset {
+            Asset::Chain => {
+                tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(Error::new(Code::Network, "no route to host"))
+            }
+            _ => Ok(()),
+        });
+        me.want_chain(Some(orchard_flow::Start::Ibss));
+        me.run(&Effect::Fetch(Asset::Chain), None);
+        std::thread::sleep(Duration::from_millis(700));
+        // The fetch is asleep before its second try.
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!me.gate.busy(), "open during the wait between two tries");
+        let waited = std::time::Instant::now();
+        me.gate.wait(&|| true);
+        assert!(waited.elapsed() < Duration::from_millis(300), "the root goes on at once");
+        assert!(heard.try_recv().is_err(), "nothing is said yet");
+        // It is tried again after 2 s, and held for the try alone.
+        std::thread::sleep(Duration::from_millis(1800));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!me.gate.busy());
+        // Another start: the fetch for the one before ends within its
+        // look, though its next wait is 3 s.
+        me.want_chain(Some(orchard_flow::Start::Palera1n));
+        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2, "no third try for a start nobody takes");
+        assert!(heard.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 11. While the fetch itself runs, the gate is shut as before.
+    #[test]
+    fn the_gate_is_shut_while_an_urgent_fetch_runs() {
+        let dir = scratch("shut");
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (me, heard) = faked(&dir, move |_, _| {
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("let go");
+            Ok(())
+        });
+        me.run(&Effect::Fetch(Asset::PlatformLayer), None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(me.gate.busy());
+        go_on.send(()).unwrap();
+        assert!(matches!(heard.recv_timeout(Duration::from_secs(5)).unwrap(), Event::AssetReady(Asset::PlatformLayer)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!me.gate.busy());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
