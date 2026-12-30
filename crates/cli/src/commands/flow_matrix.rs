@@ -272,3 +272,67 @@ fn replacing_a_disk_file_takes_the_word() {
     let left = act(&flow, &program, &local, &word, Answer::Left);
     assert_eq!((left.clash, left.end.is_none()), (Some(Clash::Another), true));
 }
+
+/// A start that fails with the device left in pwned DFU mode (the way in
+/// worked, a later stage didn't): "Try again" starts it again from there.
+#[test]
+fn a_failed_start_left_in_pwned_dfu_is_tried_again() {
+    for app in [App::Installer, App::Launcher] {
+        let program = Program { app, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 };
+        let acct = Account { username: "tablet".into(), password: "pw".into(), pin: "123456".into(), ssh: true, ..Account::default() };
+        let state = match app {
+            App::Installer => State::CreateAccount { device: dev(), account: acct, env: None, erase_approved: false, slow: false },
+            App::Launcher => State::Launching { device: dev() },
+        };
+        let mut flow = flow_of(state, Some(UsbMode::Dfu), None);
+        flow = step(app, flow, Event::Attached { device: dev(), mode: UsbMode::PwnedDfu }).0;
+        flow = step(app, flow, Event::ChainFailed("the second stage didn't start".into())).0;
+        assert!(matches!(flow.state, State::DfuAgain { why: Again::Retry, seen: Some(UsbMode::PwnedDfu), .. }), "{:?}", flow.state);
+        let local = Local { account: AccountAt::Done, ..Local::default() };
+        let asked = view(&flow, &program, &local);
+        assert_eq!(asked.id, StepId::StartFailed, "{asked:?}");
+        let local = act(&flow, &program, &local, &asked, Answer::Row(0)).local.unwrap();
+        let tried = view(&flow, &program, &local);
+        assert_eq!((tried.key.as_str(), tried.send.clone()), ("dfu there", vec![Event::Continue]));
+        let mut effects = Vec::new();
+        for event in tried.send {
+            let (next, out) = step(app, flow, event);
+            effects.extend(out.into_iter().filter(|e| !matches!(e, Effect::Fetch(_))));
+            flow = next;
+        }
+        // Something was started, and the step moved on.
+        assert!(!effects.is_empty(), "{app:?}");
+        assert!(!matches!(flow.state, State::DfuAgain { why: Again::Retry, .. }), "{app:?}: {:?}", flow.state);
+    }
+}
+
+/// The same where the flow takes no start from pwned DFU mode (the start
+/// of the way in that makes room): nothing is sent that nothing would
+/// take. The buttons lead out of this mode, so their steps are drawn, and
+/// DFU mode reached with them goes on.
+#[test]
+fn where_nothing_would_start_the_buttons_steps_are_drawn() {
+    let app = App::Installer;
+    let program = Program { app, answers: Answers::default(), ends: EndsAt::Started, demo: false, ready: 0 };
+    for helper in [None, Some(Helper::Palera1n), Some(Helper::Ramdisk)] {
+        let mut flow = flow_of(State::WaitingForIpados { device: dev(), slow: false }, Some(UsbMode::Dfu), helper);
+        for event in [Event::Attached { device: dev(), mode: UsbMode::PwnedDfu }, Event::ChainFailed("the second stage didn't start".into())] {
+            flow = step(app, flow, event).0;
+        }
+        assert!(matches!(flow.state, State::DfuAgain { why: Again::RetryPrepare, seen: Some(UsbMode::PwnedDfu), .. }) && !flow.tries_again(app), "{}", kind(&flow.state));
+        let local = Local { account: AccountAt::Done, ..Local::default() };
+        let asked = view(&flow, &program, &local);
+        assert_eq!(asked.id, StepId::StartFailed, "{asked:?}");
+        let local = act(&flow, &program, &local, &asked, Answer::Row(0)).local.unwrap();
+        let tried = view(&flow, &program, &local);
+        assert!(!tried.send.contains(&Event::Continue), "{:?}", tried.send);
+        let Ask::Steps { rows, .. } = &tried.ask else { panic!("{tried:?}") };
+        assert!(rows.len() > 1 && tried.waits, "{tried:?}");
+        // Esc leaves it.
+        assert!(act(&flow, &program, &local, &tried, Answer::Left).end.is_some());
+        // The buttons: off USB, and back in DFU mode.
+        let (flow, _) = sent(flow, &tried.send);
+        let (flow, _) = sent(flow, &[Event::Detached { id: dev().id }, Event::Attached { device: dev(), mode: UsbMode::Dfu }]);
+        assert!(!matches!(flow.state, State::DfuAgain { why: Again::RetryPrepare, seen: Some(UsbMode::PwnedDfu), .. }), "{}", kind(&flow.state));
+    }
+}
