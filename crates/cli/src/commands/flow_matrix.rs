@@ -331,6 +331,8 @@ fn where_nothing_would_start_the_buttons_steps_are_drawn() {
         assert!(matches!(flow.state, State::DfuAgain { by_hand: true, .. }) && flow.hand_waits(), "{}", kind(&flow.state));
         let tried = view(&flow, &program, &local);
         assert_eq!(tried.id, StepId::DfuList, "{tried:?}");
+        // First that the start failed, and why.
+        assert!(tried.notices.iter().any(|said| said.what == What::Warn("Starting iPadOS didn't work: the second stage didn't start".into())), "{:?}", tried.notices);
         let Ask::Steps { rows, .. } = &tried.ask else { panic!("{tried:?}") };
         assert!(rows.len() > 1 && tried.waits, "{tried:?}");
         // Esc leaves it.
