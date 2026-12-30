@@ -79,7 +79,18 @@ pub struct Options {
     /// The ramdisk access route's programs from a folder, in place of the
     /// companion's (`--ramdisk-files`, crate::ramdisk_access).
     pub ramdisk_files: Option<PathBuf>,
+    /// How long the ramdisk route's ramdisk may take to answer on USB
+    /// after it was sent (`orchard resize --timeout`); [`RAMDISK_START`]
+    /// where none is given.
+    pub ramdisk_start: Duration,
+    /// A file that gets the token of the ramdisk this run starts, readable
+    /// by this user only: `orchard ramdisk-shell` finds the boot's token
+    /// there (`orchard resize --ramdisk`). None: kept per device alone.
+    pub ramdisk_token: Option<PathBuf>,
 }
+
+/// How long the ramdisk route's ramdisk may take to answer on USB.
+pub const RAMDISK_START: Duration = Duration::from_secs(300);
 
 impl Options {
     pub fn new(app: App) -> Options {
@@ -98,6 +109,8 @@ impl Options {
             pongo: std::env::var_os("ORCHARD_PONGO").map(PathBuf::from),
             // `install --ramdisk-files`.
             ramdisk_files: std::env::var_os("ORCHARD_RAMDISK_FILES").map(PathBuf::from),
+            ramdisk_start: RAMDISK_START,
+            ramdisk_token: None,
             boot: None,
             m1n1: None,
             platform: None,
@@ -370,6 +383,8 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         told: Default::default(),
         ramdisks: Default::default(),
         ramdisk_files: options.ramdisk_files.clone(),
+        ramdisk_start: options.ramdisk_start,
+        ramdisk_token: options.ramdisk_token.clone(),
         linux_at: Default::default(),
         cache: options.cache.clone(),
         app_options: flow_options,
@@ -549,6 +564,8 @@ struct Driver<O: Observer> {
     /// is not the one iOS has).
     ramdisks: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
     ramdisk_files: Option<PathBuf>,
+    ramdisk_start: Duration,
+    ramdisk_token: Option<PathBuf>,
     /// The USB location of each device seen running Orchard Linux, to reach
     /// it there.
     linux_at: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
@@ -637,7 +654,7 @@ impl<O: Observer> Driver<O> {
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         // Failures carry their reason only in the event: keep it.
-        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallRefusedUntouched(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
+        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::AssetFailedAt(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallRefusedUntouched(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
             self.observer.problem(&format!("failed: {event:?}"));
         }
         // A link's system: its name and wordmark as soon as the list is in.
@@ -649,7 +666,7 @@ impl<O: Observer> Driver<O> {
             }
         }
         let starting = flow.start_under_way();
-        let (mut next, effects) = step(self.app, flow, event);
+        let (mut next, mut effects) = step(self.app, flow, event);
         // What the install may do to the storage reaches its worker as the
         // flow has it, before this step's effects: the approval itself
         // (the device, what goes, the layout written on), never a switch.
@@ -678,7 +695,11 @@ impl<O: Observer> Driver<O> {
         let said = self.hold(&next);
         let refused = said.is_some() && next.state.working().is_some();
         if said != next.lock_refused {
-            next = step(self.app, next, Event::LockRefused(said)).0;
+            // (What that step asks to be fetched is fetched: the flow
+            // counts every asking, and holds the asset as under way.)
+            let (after, more) = step(self.app, next, Event::LockRefused(said));
+            next = after;
+            effects.extend(more.into_iter().filter(|e| matches!(e, Effect::Fetch(_))));
         }
         // A start the flow no longer waits for (given up, gone on, Back,
         // Quit): the tool still running for it (gaster's entry) is ended
@@ -935,6 +956,7 @@ impl<O: Observer> Driver<O> {
                     // for the device, with our program answering in it.
                     if matches!(effect, Effect::BootIpadosWithOverlay(_)) && next.helper() == Some(orchard_flow::Helper::Ramdisk) {
                         let (executor, events, jobs, files) = (self.executor.clone(), self.events.clone(), self.companion_jobs.clone(), self.ramdisk_files.clone());
+                        let (most, token_file) = (self.ramdisk_start, self.ramdisk_token.clone());
                         let device = next.state.device().cloned();
                         std::thread::spawn(move || {
                             let Some(device) = device else { return };
@@ -942,9 +964,15 @@ impl<O: Observer> Driver<O> {
                             // Its files may still be on their way, fetched
                             // ahead: waited for, not downloaded twice.
                             executor.ramdisk_settled();
-                            let started = crate::ramdisk_access::start(&executor, &device, files.as_deref(), Duration::from_secs(300), &say);
+                            let started = crate::ramdisk_access::start(&executor, &device, files.as_deref(), most, &say);
                             match started {
                                 Ok(ramdisk) => {
+                                    // `orchard ramdisk-shell` finds this boot's token there.
+                                    if let Some(file) = &token_file {
+                                        if let Err(e) = crate::ramdisk_access::write_token(file, &ramdisk.token) {
+                                            orchard_cache::note!("{} ramdisk: its token was not written to {}: {e}", crate::install::stamp(), file.display());
+                                        }
+                                    }
                                     // What the start has to say (another iOS
                                     // than the installed one) is the flow's.
                                     if let Some(note) = ramdisk.hint.clone() {
@@ -1102,7 +1130,12 @@ impl<O: Observer> Driver<O> {
                     if effect == Effect::Fetch(orchard_flow::Asset::Chain) {
                         self.executor.want_chain(next.chain());
                     }
-                    self.executor.run(&effect, next.state.device())
+                    // What comes of a fetch is for this asking of it.
+                    let asked = match &effect {
+                        Effect::Fetch(asset) => Some(next.assets.asked(*asset)),
+                        _ => None,
+                    };
+                    self.executor.run_asked(&effect, next.state.device(), asked)
                 }
                 _ => {}
             }
@@ -1146,6 +1179,8 @@ impl<O: Observer> Driver<O> {
         let mut beside_told: Vec<orchard_flow::Other> = Vec::new();
         // The device picked among several that the run was narrowed to.
         let mut chosen: Option<orchard_flow::DeviceId> = None;
+        // The device the run was started for, before one was picked.
+        let only_given = self.only.clone();
         // Sightings in normal or recovery mode wait a moment: a device passes
         // through them on its way to DFU, and screens shouldn't flicker.
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
@@ -1269,6 +1304,13 @@ impl<O: Observer> Driver<O> {
                         // its ECID, or (one that tells none) by its port.
                         if flow.chosen != chosen {
                             chosen = flow.chosen.clone();
+                            // It left before anything was begun with it: the
+                            // run is for the devices it was started for again.
+                            if chosen.is_none() {
+                                orchard_cache::note!("{} chosen: the device picked is gone; the run is for every device it was started for", crate::install::stamp());
+                                self.only = only_given.clone();
+                                named_at = None;
+                            }
                             if let Some(id) = &chosen {
                                 let mut only = self.only.clone().unwrap_or_default();
                                 match id.0.contains('-') {

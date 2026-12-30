@@ -95,6 +95,7 @@ fn rules_here() -> Result<String> {
 }
 
 /// The rule file for this group, with or without the fast-charge line.
+#[cfg(test)]
 fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
     rules_for(Some(group), group, fastcharge_off)
 }

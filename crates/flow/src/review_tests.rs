@@ -504,3 +504,357 @@ fn the_install_says_a_failed_file_it_waits_for() {
     assert_eq!(flow.waited_failure().map(|(a, ..)| a), Some(Asset::RootImage));
     assert_eq!(flow.failed_asset().map(|(a, ..)| a), Some(Asset::RootImage));
 }
+
+/// 13. What a fetch reports counts for the asking it answers: the root of
+/// the system chosen before, finished a moment after another was chosen,
+/// doesn't mark the new one's as here.
+#[test]
+fn a_late_answer_of_a_fetch_counts_for_no_later_asking() {
+    let app = App::Installer;
+    let flow = Flow { options: installs(), asks_system: true, ..Flow::new() };
+    let (flow, _) = run(app, flow, vec![Event::Started, Event::Systems(systems(Orchard::Dev)), seen(ipad6(), UsbMode::Normal)]);
+    assert_eq!(flow.assets.root_image, AssetState::Fetching);
+    let first = flow.assets.asked(Asset::RootImage);
+    assert!(first > 0);
+    let (flow, e) = step(app, flow, Event::SelectSystem(1));
+    assert!(fetches(&e).contains(&Asset::RootImage), "{e:?}");
+    let second = flow.assets.asked(Asset::RootImage);
+    assert_eq!(second, first + 1);
+    // The first system's root, ready or failed: for nothing.
+    let (flow, _) = step(app, flow, Event::AssetReadyAt(Asset::RootImage, first));
+    assert_eq!(flow.assets.root_image, AssetState::Fetching);
+    let (flow, _) = step(app, flow, Event::AssetFailedAt(Asset::RootImage, first, Cause::Network, "down".into()));
+    assert_eq!(flow.assets.root_image, AssetState::Fetching);
+    // The one asked for now.
+    let (failed, _) = step(app, flow.clone(), Event::AssetFailedAt(Asset::RootImage, second, Cause::Network, "down".into()));
+    assert!(matches!(failed.assets.root_image, AssetState::Failed(Cause::Network, _)));
+    let (flow, _) = step(app, flow, Event::AssetReadyAt(Asset::RootImage, second));
+    assert_eq!(flow.assets.root_image, AssetState::Ready);
+    // Every fetch that goes out is counted, and no other asset's.
+    let (again, e) = step(app, flow.clone(), Event::SelectSystem(0));
+    assert_eq!(again.assets.asked(Asset::RootImage), second + u32::from(fetches(&e).contains(&Asset::RootImage)));
+    assert_eq!(again.assets.asked(Asset::Firmware), flow.assets.asked(Asset::Firmware));
+}
+
+/// 13. The ramdisk route's tools go by the chip: gaster where the patched
+/// iBSS starts the ramdisk, palera1n where Pongo does, and both only
+/// while the runtime hasn't said which boards go which way.
+#[test]
+fn the_ramdisk_route_fetches_the_tools_its_start_runs() {
+    use assets::Tool;
+    let app = App::Installer;
+    let tools = |through_pongo: Option<Vec<String>>, start| {
+        let flow = Flow { options: Options { start, ..installs() }, ramdisk_through_pongo: through_pongo, ..Flow::new() };
+        let (flow, _) = run(app, flow, vec![Event::Started, seen(ipad6(), UsbMode::Normal)]);
+        assert_eq!(flow.helper(), Some(Helper::Ramdisk));
+        flow.tools(app)
+    };
+    // By iBSS, and the install's start by iBSS too: gaster alone.
+    assert_eq!(tools(Some(Vec::new()), None), [Tool::Gaster]);
+    // Through Pongo: palera1n, and gaster for the install's start by iBSS.
+    assert_eq!(tools(Some(vec!["j71b".into()]), None), [Tool::Palera1n { two: false }, Tool::Gaster]);
+    assert_eq!(tools(Some(vec!["j71b".into()]), Some(Start::Palera1n)), [Tool::Palera1n { two: false }]);
+    // By iBSS with palera1n as the install's start: both, each for its own.
+    assert_eq!(tools(Some(Vec::new()), Some(Start::Palera1n)), [Tool::Gaster, Tool::Palera1n { two: false }]);
+    // Not told: both.
+    assert_eq!(tools(None, None), [Tool::Palera1n { two: false }, Tool::Gaster]);
+}
+
+/// The Fire TV Stick as the flow's tests have it.
+fn tank() -> Device {
+    Device { id: DeviceId("me-1f2e".into()), board: "tank".into(), name: "Fire TV Stick (2nd generation)".into(), model: Model::FireTvStick, sequence: Sequence::Cable, routes: Routes::default(), arm: true, whole_device: true, os: OsVersion::Unknown, ..ipad6() }
+}
+
+/// 13. A device no start of ours takes (the Fire TV Stick) fetches no
+/// boot files and no tools; nothing waits for them either.
+#[test]
+fn a_device_without_a_start_fetches_no_boot_files_and_no_tools() {
+    for app in [App::Installer, App::Launcher] {
+        let (flow, e) = run(app, Flow { options: installs(), ..Flow::new() }, vec![Event::Started, seen(tank(), UsbMode::Dfu)]);
+        assert_eq!(flow.chain(), None, "{app:?} {:?}", flow.state);
+        assert!(flow.tools(app).is_empty());
+        let fetched = fetches(&e);
+        // The launcher fetches for no start in particular before a device
+        // is there (once); with the stick known, nothing more.
+        let before_device = fetches(&step(app, Flow { options: installs(), ..Flow::new() }, Event::Started).1);
+        let with_device: Vec<Asset> = fetched[before_device.len()..].to_vec();
+        assert!(!with_device.contains(&Asset::Chain) && !with_device.contains(&Asset::Palera1n), "{app:?}: {with_device:?}");
+        if app == App::Installer {
+            assert_eq!((&flow.assets.chain, &flow.assets.palera1n), (&AssetState::Ready, &AssetState::Ready), "nothing to wait for");
+            assert!(with_device.contains(&Asset::PlatformLayer), "its board's files are fetched: {with_device:?}");
+        }
+    }
+}
+
+/// 13. `orchard dfu enter` starts nothing in DFU mode: it fetches neither
+/// the boot files nor the tools of a start.
+#[test]
+fn dfu_enter_fetches_nothing_a_start_sends() {
+    let options = Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, ..Options::default() };
+    let (flow, e) = run(App::Launcher, Flow { options, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Normal)]);
+    assert_eq!(fetches(&e), []);
+    assert_eq!((&flow.assets.chain, &flow.assets.palera1n), (&AssetState::Ready, &AssetState::Ready));
+    // A launch does, as before.
+    let (_, e) = run(App::Launcher, Flow { options: Options { wait_for_start: true, ..Options::default() }, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Normal)]);
+    assert!(fetches(&e).contains(&Asset::Chain) && fetches(&e).contains(&Asset::Palera1n), "{e:?}");
+}
+
+/// 13. The device picked among several is the run's until it leaves
+/// before anything was begun with it: then the run is for whichever comes
+/// next, and the others are no longer "beside" it.
+#[test]
+fn a_picked_device_that_leaves_on_found_is_no_longer_the_runs() {
+    let app = App::Installer;
+    let other = Device { id: DeviceId("0x9999".into()), ..ipad6() };
+    let several = vec![Seen { device: ipad6(), mode: UsbMode::Normal }, Seen { device: other.clone(), mode: UsbMode::Normal }];
+    let mut flow = Flow { options: installs(), state: State::Several { devices: several }, ..Flow::new() };
+    flow.others = vec![Other { name: "iPad".into(), mode: "ios".into(), held_by: None }];
+    let (flow, _) = step(app, flow, Event::ChooseDevice(ipad6().id));
+    assert_eq!(flow.chosen, Some(ipad6().id));
+    assert!(matches!(flow.state, State::Found { .. }) && !flow.beside.is_empty());
+    // Still the run's while it is worked on, off USB or not.
+    let round = Flow { state: State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: true }, ..flow.clone() };
+    let (round, _) = step(app, round, Event::Detached { id: ipad6().id });
+    assert_eq!(round.chosen, Some(ipad6().id));
+    // Unplugged on Found: back to Connect, and nobody's.
+    let (flow, _) = step(app, flow, Event::Detached { id: ipad6().id });
+    assert!(matches!(flow.state, State::Connect), "{:?}", flow.state);
+    assert_eq!(flow.chosen, None);
+    assert!(flow.beside.is_empty());
+    // The other one is found as any device is.
+    let (flow, _) = step(app, flow, seen(other.clone(), UsbMode::Normal));
+    assert!(matches!(&flow.state, State::Found { device, .. } if device.id == other.id), "{:?}", flow.state);
+}
+
+// ---- 19. Every state x every USB event ----
+
+fn layout() -> Layout {
+    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }
+}
+
+/// The states a run can be in with a device, each with the mode the
+/// device is in there (None: off USB).
+fn states() -> Vec<(&'static str, State, Option<UsbMode>)> {
+    use UsbMode::*;
+    let d = ipad6;
+    let record = SplitRecord { running: true, interrupted: false, approved_apfs_bytes: 96_000_000_000, splittable_bytes: 128_000_000_000, apfs_bytes: 120_000_000_000, step: None, restarts: 0, route: None };
+    let round = |why, seen, awaits_start, by_hand, started| State::DfuAgain { device: d(), why, seen, recovery: None, again: false, awaits_start, by_hand, started };
+    let guided = |phase, started| State::DfuAgain { device: d(), why: Again::Install, seen: Some(Recovery), recovery: Some(recovery::Run { device: d(), phase }), again: false, awaits_start: false, by_hand: false, started };
+    vec![
+        ("Found/Normal", State::Found { device: d(), mode: Normal, confirm_skip: false, restart: false }, Some(Normal)),
+        ("Found/Dfu", State::Found { device: d(), mode: Dfu, confirm_skip: false, restart: false }, Some(Dfu)),
+        ("Found/Recovery", State::Found { device: d(), mode: Recovery, confirm_skip: false, restart: false }, Some(Recovery)),
+        ("Found/Normal/restart", State::Found { device: d(), mode: Normal, confirm_skip: false, restart: true }, Some(Normal)),
+        ("Restarting", State::Restarting { device: d(), slow: false }, None),
+        ("HelperInstalling", State::HelperInstalling { device: d() }, Some(Normal)),
+        ("HelperInstallFailed", State::HelperInstallFailed { device: d(), reason: "no".into() }, Some(Normal)),
+        ("HelperSteps", State::HelperSteps { device: d() }, Some(Normal)),
+        ("WaitingForIpados", State::WaitingForIpados { device: d(), slow: false }, Some(Dfu)),
+        ("ChooseSplit", State::ChooseSplit { device: d(), layout: layout(), omarchy_gb: 32, approved: false }, Some(Normal)),
+        ("Splitting", State::Splitting { device: d(), omarchy_gb: 32, link: Link::Up, reopened: false, progress: None }, Some(Normal)),
+        ("SplitDone", State::SplitDone { device: d(), omarchy_gb: 32 }, Some(Normal)),
+        ("SplitInterrupted", State::SplitInterrupted { device: d(), record }, Some(Normal)),
+        ("Round/Install/awaits", round(Again::Install, Some(Normal), true, false, false), Some(Normal)),
+        ("Round/Install/started", round(Again::Install, Some(Normal), false, false, true), Some(Normal)),
+        ("Round/Install/guided-hold", guided(recovery::Phase::Hold, true), Some(Recovery)),
+        ("Round/Install/guided-ready", guided(recovery::Phase::ready(), false), Some(Recovery)),
+        ("Round/Install/by-hand", round(Again::Install, Some(Normal), false, true, false), Some(Normal)),
+        ("Round/Prepare/awaits", round(Again::Prepare, Some(Normal), true, false, false), Some(Normal)),
+        ("Round/Retry/off-usb", round(Again::Retry, None, false, false, false), None),
+        ("Round/Install/linux/awaits", round(Again::Install, Some(Installed), true, false, false), Some(Installed)),
+        ("Round/Install/linux/started", round(Again::Install, Some(Installed), false, false, true), Some(Installed)),
+        ("CreateAccount/starting", State::CreateAccount { device: d(), account: account(), env: None, erase_approved: false, slow: false }, Some(Dfu)),
+        ("CreateAccount/env", State::CreateAccount { device: d(), account: account(), env: Some(layout()), erase_approved: false, slow: false }, Some(Install)),
+        ("NotPrepared", State::NotPrepared { device: d(), env: Some(Layout { ipados_gb: 128, ..layout() }) }, Some(Install)),
+        ("Installing", State::Installing { device: d(), percent: 3, link: Link::Up, streamed: false, step: None }, Some(Install)),
+        ("Installing/streamed", State::Installing { device: d(), percent: 100, link: Link::Up, streamed: true, step: None }, Some(Install)),
+        ("InstallFailed", State::InstallFailed { device: d() }, Some(Install)),
+        ("Starting", State::Starting { device: d(), title: "Omarchy A".into() }, Some(Install)),
+        ("Launching", State::Launching { device: d() }, Some(Dfu)),
+        ("ChooseEntry", State::ChooseEntry { device: d(), entries: entries(), selected: 0 }, Some(M1n1)),
+        ("NothingInstalled", State::NothingInstalled { device: d() }, Some(M1n1)),
+    ]
+}
+
+/// What USB and the runtime's clocks can say in any state.
+fn usb_events() -> Vec<(String, Vec<Event>)> {
+    use UsbMode::*;
+    let id = ipad6().id;
+    let mut events: Vec<(String, Vec<Event>)> = vec![
+        ("as it is".into(), vec![]),
+        ("Detached".into(), vec![Event::Detached { id: id.clone() }]),
+        ("Detached, Timeout, AwayLong".into(), vec![Event::Detached { id: id.clone() }, Event::Timeout, Event::AwayLong]),
+        ("Timeout".into(), vec![Event::Timeout]),
+        ("ChainFailed".into(), vec![Event::ChainFailed("no".into())]),
+        ("HeldBack".into(), vec![Event::HeldBack(true)]),
+        ("HeldBack, HeldLong, HeldLong".into(), vec![Event::HeldBack(true), Event::HeldLong, Event::HeldLong]),
+        ("CompanionLost".into(), vec![Event::CompanionLost]),
+        ("RecoveryFailed".into(), vec![Event::RecoveryFailed("locked".into())]),
+        ("Usbmuxd".into(), vec![Event::Usbmuxd(Some(Usbmuxd { installed: true, command: None }))]),
+    ];
+    for mode in [Normal, Recovery, Dfu, PwnedDfu, Install, Installed, Pongo, M1n1] {
+        events.push((format!("Attached({mode:?})"), vec![seen(ipad6(), mode)]));
+        events.push((format!("Detached, Attached({mode:?})"), vec![Event::Detached { id: id.clone() }, seen(ipad6(), mode)]));
+        // A start that fails with the device left there.
+        events.push((format!("Attached({mode:?}), ChainFailed"), vec![seen(ipad6(), mode), Event::ChainFailed("no".into())]));
+    }
+    events.push(("another device".into(), vec![seen(Device { id: DeviceId("beef".into()), ..ipad6() }, Normal)]));
+    events
+}
+
+/// How a state leads on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Way {
+    /// A key of the person's changes it, or begins work.
+    Key,
+    /// One of the flow's timers runs.
+    Timer,
+    /// The runtime is at work for it and reports the end, a failure included.
+    Work,
+    /// Only a hand on the device leads on, and the screen says which.
+    Hand,
+    /// The run is over there: the screen says what it found, and leaving
+    /// is all that is left.
+    Over,
+}
+
+/// What a key can move: the screen's state, the buttons' countdown, and
+/// the questions over a screen.
+fn asked(flow: &Flow) -> (State, Option<recovery::Hand>, [bool; 5], bool) {
+    let questions = [flow.confirming_split, flow.confirming_whole, flow.confirming_a11, flow.confirming_snapshot, flow.confirming_restart];
+    (flow.state.clone(), flow.hand, questions, flow.linux_password.is_some())
+}
+
+/// A key of the program's leads on: it changes the screen, opens a
+/// question, begins the countdown, or sends the device something.
+fn key_leads_on(app: App, flow: &Flow) -> bool {
+    let keys = [Event::Continue, Event::Retry, Event::Skip, Event::MakeRoom, Event::StartSystem, Event::Approve(true), Event::UseWholeIpad];
+    keys.into_iter().any(|key| {
+        let (after, effects) = step(app, flow.clone(), key);
+        asked(&after) != asked(flow) || !acts(&effects).is_empty()
+    })
+}
+
+/// The runtime's work that ends by itself with an event, by the state it
+/// runs in; `started`: what this step sent out.
+fn at_work(flow: &Flow, started: &[Effect]) -> bool {
+    match &flow.state {
+        // The helper app is signed and put on the device: HelperInstalled,
+        // HelperNeedsSignIn or HelperFailed.
+        State::HelperInstalling { .. } => true,
+        // The split runs with the helper answering: its progress and end.
+        State::Splitting { link: Link::Up, .. } => true,
+        // The install writes: its progress and end; the worker's own
+        // time limits end a stream that stopped.
+        State::Installing { .. } => true,
+        // m1n1 is sent and the entries read (30 s at most, then
+        // ChainFailed), or an entry was told to start (EntryStarted).
+        State::Launching { .. } | State::Starting { .. } => true,
+        // The restart into recovery mode went out to iOS: it leaves USB
+        // within seconds, or lockdown's refusal comes back (RecoveryFailed).
+        // (A running Linux has its timer, LINUX_RESTART.)
+        State::DfuAgain { seen: Some(UsbMode::Normal), started: true, recovery: None, .. } => true,
+        // A restart, a start or a question that this step sent to the
+        // device: each reports (RecoveryFailed, ChainFailed, the Linux
+        // events) or shows as a change on USB.
+        _ => started.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::RestartFromRecovery(_) | Effect::RestartIpad | Effect::BootInstallEnv(_) | Effect::BootIpadosWithOverlay(_) | Effect::ListEntries(_))),
+    }
+}
+
+/// The waits that only a hand on the device ends. Each is a screen that
+/// says what to do, and takes every mode the device then shows up in.
+fn by_hand(flow: &Flow) -> Option<&'static str> {
+    match &flow.state {
+        State::Connect => Some("plug a device in"),
+        State::Several { .. } => Some("unplug the others (or pick one, where the program asks)"),
+        State::Unsupported { .. } => Some("another device"),
+        State::Found { restart: true, .. } => Some("restart it normally, as the screen says"),
+        State::Found { device, mode, .. } if !rules::found(App::Installer, &flow.options, device, *mode, false).can_continue => Some("what Found says for this mode: restart it, or its version isn't taken"),
+        State::Found { device, mode, .. } if !rules::found(App::Launcher, &flow.options, device, *mode, false).can_continue => Some("what Found says for this mode"),
+        // On its way between two modes, or unplugged: USB says where it is.
+        State::DfuAgain { seen: None, .. } => Some("off USB during a round: it shows up again, or is plugged in"),
+        // The helper never starts from pwned DFU mode: restarted with the
+        // buttons, the round takes it up in whatever mode it comes back.
+        State::DfuAgain { seen: Some(UsbMode::PwnedDfu), why, .. } if !why.installs() => Some("out of pwned DFU mode with the buttons: the helper doesn't start from it"),
+        // The helper app goes onto a running iOS alone: Try again acts
+        // once the device is back in it.
+        State::HelperInstallFailed { .. } if flow.at.as_ref().is_none_or(|(_, mode)| *mode != UsbMode::Normal) => Some("back into iOS, where Try again puts the helper app on it"),
+        State::WaitPwned { .. } => Some("the person's board brings it into pwned DFU mode"),
+        State::Splitting { link: Link::Lost, .. } => Some("plug it in again: the split goes on by itself on the device"),
+        State::HelperSteps { .. } => Some("open the helper app on the device"),
+        State::SplitInterrupted { .. } => Some("open the helper app again"),
+        State::DownloadSteps { .. } => Some("the steps into download mode"),
+        _ => None,
+    }
+}
+
+/// A state without its device, for a line of the test's report.
+fn shape(state: &State) -> String {
+    match state {
+        State::DfuAgain { why, seen, recovery, awaits_start, by_hand, started, .. } => {
+            format!("DfuAgain({why:?}, seen {seen:?}, run {:?}, awaits {awaits_start}, by hand {by_hand}, started {started})", recovery.as_ref().map(|run| &run.phase))
+        }
+        State::Found { mode, restart, .. } => format!("Found({mode:?}, restart {restart})"),
+        other => format!("{other:?}").chars().take_while(|c| c.is_alphanumeric()).collect(),
+    }
+}
+
+fn way(app: App, flow: &Flow, started: &[Effect]) -> Option<Way> {
+    if key_leads_on(app, flow) {
+        return Some(Way::Key);
+    }
+    if flow.timer().is_some() || flow.away_timer().is_some() {
+        return Some(Way::Timer);
+    }
+    if at_work(flow, started) {
+        return Some(Way::Work);
+    }
+    if matches!(flow.state, State::NothingInstalled { .. }) {
+        return Some(Way::Over);
+    }
+    by_hand(flow).map(|_| Way::Hand)
+}
+
+/// 19. Every state, after everything USB and the clocks can say in it,
+/// leads on: by a key, by one of the flow's timers, by work of the
+/// runtime that reports its end (`at_work`), or by a hand on the device
+/// where the screen says so (the waits named in `by_hand`); or the run is
+/// over there. Nothing waits for good without one of them.
+#[test]
+fn every_state_leads_on_after_every_usb_event() {
+    let mut stuck = Vec::new();
+    let mut counted = std::collections::BTreeMap::new();
+    for app in [App::Installer, App::Launcher] {
+        for helper in [None, Some(Helper::Ramdisk), Some(Helper::Dopamine)] {
+            if app == App::Launcher && helper.is_some() {
+                continue;
+            }
+            for (name, state, mode) in states() {
+                let launchers = matches!(state, State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. } | State::Starting { .. });
+                let installers = matches!(
+                    state,
+                    State::HelperInstalling { .. } | State::HelperInstallFailed { .. } | State::HelperSteps { .. } | State::WaitingForIpados { .. } | State::ChooseSplit { .. } | State::Splitting { .. } | State::SplitDone { .. } | State::SplitInterrupted { .. } | State::CreateAccount { .. } | State::NotPrepared { .. } | State::Installing { .. } | State::InstallFailed { .. }
+                );
+                if (app == App::Installer && launchers) || (app == App::Launcher && installers) {
+                    continue;
+                }
+                for (said, events) in usb_events() {
+                    let mut flow = at(state.clone(), mode);
+                    flow.options.helper = helper;
+                    flow.companion = true;
+                    let (flow, effects) = run(app, flow, events);
+                    if effects.contains(&Effect::Quit) {
+                        continue;
+                    }
+                    match way(app, &flow, &acts(&effects)) {
+                        Some(way) => *counted.entry(way).or_insert(0u32) += 1,
+                        None => stuck.push(format!("{app:?} {helper:?} | {name} | {said} => {} at {:?}", shape(&flow.state), flow.at.as_ref().map(|(_, mode)| *mode))),
+                    }
+                }
+            }
+        }
+    }
+    assert!(stuck.is_empty(), "{} wait for good:\n{}", stuck.len(), stuck.join("\n"));
+    // Every kind of way occurs: the test looks at what it says it does.
+    assert_eq!(counted.len(), 5, "{counted:?}");
+}

@@ -402,6 +402,13 @@ impl Executor {
     /// Starts the work an effect names. Effects that are not assets are left
     /// to other executors.
     pub fn run(&self, effect: &Effect, device: Option<&Device>) {
+        self.run_asked(effect, device, None)
+    }
+
+    /// [`Executor::run`]; `asked`: which asking of the asset a fetch
+    /// answers (`Assets::asked`), handed back with what comes of it, so
+    /// the flow drops the answer to an asking it has replaced.
+    pub fn run_asked(&self, effect: &Effect, device: Option<&Device>, asked: Option<u32>) {
         let chain: Option<fn(&Executor, &Device) -> Result<()>> = match effect {
             Effect::BootInstallEnv(_) => Some(crate::chain::boot_install_env),
             Effect::BootIpadosWithOverlay(_) => Some(crate::chain::boot_ipados),
@@ -529,6 +536,11 @@ impl Executor {
                     Err(e) if matches!(e.code, Code::Format | Code::Unsupported) => break Event::AssetFailed(asset, Cause::Data, e.to_string()),
                     Err(e) => break Event::AssetFailed(asset, Cause::Other, e.to_string()),
                 }
+            };
+            let event = match (event, asked) {
+                (Event::AssetReady(asset), Some(asked)) => Event::AssetReadyAt(asset, asked),
+                (Event::AssetFailed(asset, cause, why), Some(asked)) => Event::AssetFailedAt(asset, asked, cause, why),
+                (event, _) => event,
             };
             let _ = me.events.send(event);
         });
@@ -2215,6 +2227,25 @@ mod review_tests {
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2, "no third try for a start nobody takes");
         assert!(heard.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 13. A fetch told which asking it answers hands that back with what
+    /// came of it; one that wasn't told reports as it always did.
+    #[test]
+    fn a_fetch_hands_back_which_asking_it_answers() {
+        let dir = scratch("asked");
+        let (me, heard) = faked(&dir, |_, asset| match asset {
+            Asset::Firmware => Err(Error::new(Code::NotFound, "the release does not cover it")),
+            _ => Ok(()),
+        });
+        me.run_asked(&Effect::Fetch(Asset::PlatformLayer), None, Some(7));
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(Event::AssetReadyAt(Asset::PlatformLayer, 7)));
+        me.run_asked(&Effect::Fetch(Asset::Firmware), None, Some(3));
+        let said = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(said, Event::AssetFailedAt(Asset::Firmware, 3, Cause::Other, _)), "{said:?}");
+        me.run(&Effect::Fetch(Asset::PlatformLayer), None);
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(Event::AssetReady(Asset::PlatformLayer)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

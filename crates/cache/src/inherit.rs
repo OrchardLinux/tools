@@ -4,9 +4,9 @@
 //! number travels in an environment variable. What the file gives its
 //! holders (a lock, or content no other user can reach) is then shared by
 //! the whole session and gone with its last process.
+use crate::Result;
 #[cfg(not(unix))]
-use crate::Code;
-use crate::{Error, Result};
+use crate::{Code, Error};
 use std::fs::{File, Metadata};
 use std::process::Command;
 

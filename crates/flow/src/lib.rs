@@ -1382,6 +1382,13 @@ pub enum Event {
     Started,
     AssetReady(Asset),
     AssetFailed(Asset, assets::Cause, String),
+    /// [`Event::AssetReady`] and [`Event::AssetFailed`] from a fetch that
+    /// knows which asking it answers ([`Assets::asked`], the runtime's):
+    /// taken only where that is still the latest one. A fetch that ends
+    /// just as its asset is asked for again, for another choice, says
+    /// nothing of the new one.
+    AssetReadyAt(Asset, u32),
+    AssetFailedAt(Asset, u32, assets::Cause, String),
     RetryAssets,
     /// The current wait took longer than usual.
     Timeout,
@@ -2539,10 +2546,17 @@ impl Flow {
                 Some(Helper::Dopamine | Helper::Amethyst) if self.at.as_ref().is_some_and(|(_, mode)| *mode != UsbMode::Normal) => {}
                 Some(Helper::Dopamine) => add(Tool::Dopamine),
                 Some(Helper::Amethyst) => add(Tool::Amethyst),
-                // Its start goes by the chip: through Pongo, or by the patched iBSS.
+                // Its start goes by the chip: through Pongo (palera1n brings
+                // the device there), or by the patched iBSS (gaster). Both
+                // while the runtime hasn't said which boards go which way.
                 Some(Helper::Ramdisk) => {
-                    add(Tool::Palera1n { two });
-                    add(Tool::Gaster);
+                    let through_pongo = self.ramdisk_through_pongo.as_ref().zip(self.state.device()).map(|(boards, device)| boards.contains(&device.board));
+                    if through_pongo != Some(false) {
+                        add(Tool::Palera1n { two });
+                    }
+                    if through_pongo != Some(true) {
+                        add(Tool::Gaster);
+                    }
                 }
                 None => {}
             }
@@ -3095,6 +3109,9 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             Some(known) if known.id != device => return (flow, Vec::new()),
             _ => *said,
         },
+        Event::AssetReadyAt(asset, asked) | Event::AssetFailedAt(asset, asked, ..) if asked != flow.assets.asked(asset) => return (flow, Vec::new()),
+        Event::AssetReadyAt(asset, _) => Event::AssetReady(asset),
+        Event::AssetFailedAt(asset, _, cause, reason) => Event::AssetFailed(asset, cause, reason),
         event => event,
     };
     let screen = flow.screen(app);
@@ -3118,6 +3135,7 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.options.skip_recovery = false;
     }
     settle_quiet(&mut flow, &mut effects);
+    asked_for(app, &mut flow, &mut effects);
     keep_answered(&mut flow, on_form);
     // What a running Linux asks or refuses belongs to the round that
     // found it running; its name, to the device while it runs it.
@@ -3136,11 +3154,49 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     if flow.at.as_ref().is_some_and(|(_, mode)| *mode != UsbMode::Installed) {
         flow.linux_stayed = false;
     }
+    // The device picked among several left before anything was begun
+    // with it: the run is for whichever device comes next, as before the
+    // choice, and the runtime tells of them all again.
+    if flow.chosen.is_some() && matches!(flow.state, State::Connect) {
+        flow.chosen = None;
+        flow.beside.clear();
+    }
     // Back on USB, or no start to wait for: it is no longer away.
     if flow.at.is_some() || !flow.start_under_way() {
         flow.away_long = false;
     }
     (flow, effects)
+}
+
+/// The step's fetches, as they go out. One that would bring nothing the
+/// run uses is no fetch: the asset is here as it is. That is the start's
+/// boot files for a device that no start of ours takes (the Fire TV Stick,
+/// whose own route brings what it sends), the tools where the route in
+/// effect runs none, and both for a run that ends in DFU mode and starts
+/// nothing there (`orchard dfu enter`). Before a device is known they are
+/// fetched as ever, for no start in particular. Each one that does go out
+/// is counted ([`Assets::asked`]).
+fn asked_for(app: App, flow: &mut Flow, effects: &mut Vec<Effect>) {
+    if !effects.iter().any(|e| matches!(e, Effect::Fetch(_))) {
+        return;
+    }
+    let known = flow.state.device().is_some();
+    let nothing_starts = flow.options.stop_in_dfu;
+    let no_chain = nothing_starts || (known && flow.chain().is_none());
+    let no_tools = nothing_starts || (known && flow.tools(flow.app_for(app)).is_empty());
+    effects.retain(|effect| {
+        let Effect::Fetch(asset) = effect else { return true };
+        let unused = match asset {
+            Asset::Chain => no_chain,
+            Asset::Palera1n => no_tools,
+            _ => false,
+        };
+        match unused {
+            true => flow.assets.set(*asset, AssetState::Ready),
+            false => flow.assets.ask(*asset),
+        }
+        !unused
+    });
 }
 
 /// The files that failed with nothing waiting for them
@@ -5715,7 +5771,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 // Still running iPadOS: re-attach, never restart the chain.
                 UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened, progress }, none()),
                 // It reset: the result is unknown until the installer looks.
-                _ => (dfu_round(device, Again::CheckSplit, Some(mode)), none()),
+                // (Nothing was pressed for this round: no restart goes out;
+                // where only the buttons lead out, it is their run.)
+                _ => to_dfu_held(ctx, device, Again::CheckSplit, Some(mode)),
             }
         }
         (S::Splitting { device, omarchy_gb, .. }, E::SplitFinished { ok: true }) => {
@@ -5794,7 +5852,18 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::DfuAgain { device, why, seen: Some(UsbMode::Normal), recovery: None, again, awaits_start: !by_hand, by_hand, started: false }, none())
         }
         (S::DfuAgain { device: d, why, again, by_hand, started, .. }, E::Attached { device, mode }) if d.id == device.id => {
-            (S::DfuAgain { device: carried(&d, device), why, seen: Some(mode), recovery: None, again, awaits_start: false, by_hand, started }, none())
+            // It shows up in a system the run can't restart (the install
+            // system, a loader), or in a Linux of ours: for a program
+            // that waits for Start, the round goes on as one that begins
+            // there does. The buttons' steps with their countdown, or
+            // Start for the restart of Linux; never a screen without a key.
+            let waits = ctx.options.wait_for_start && rules::user_restarts(mode);
+            let (awaits_start, by_hand) = match (waits, mode) {
+                (true, UsbMode::Installed) => (!by_hand, by_hand),
+                (true, _) => (false, true),
+                (false, _) => (false, by_hand),
+            };
+            (S::DfuAgain { device: carried(&d, device), why, seen: Some(mode), recovery: None, again, awaits_start, by_hand, started: started && !waits }, none())
         }
         // Off USB: on its way between modes, or unplugged.
         (S::DfuAgain { device, why, again, by_hand, started, .. }, E::Detached { id }) if device.id == id => {
