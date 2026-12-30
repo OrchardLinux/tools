@@ -112,9 +112,66 @@ thread_local! {
     static RAMDISK_ROUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The iPad as it is seen in a mode: it tells its version only in iPadOS.
+/// The cases of the terminal's `install --demo`, by name: each is a set of
+/// the script's switches (the `ORCHARD_DEMO_*` variables it reads), set
+/// here before the driver starts, so that a frontend names the case and
+/// nothing else. False for a name that is none.
+/// - `fresh`: an iPad running iPadOS, room for the system on its storage;
+/// - `existing`: it runs a Debian of ours, which lists its storage, wants
+///   its user's password for the restart, and is replaced;
+/// - `several`: two systems after iPadOS, of which one stays;
+/// - `shrink`, `erase`: iPadOS has all of the storage;
+/// - `retry`: the first start of the install system doesn't work;
+/// - `lost`: the start comes back only once the plug was put in again;
+/// - `phone32`: an iPhone 5 on its own iOS, taken into kDFU from there;
+/// - `firetv`: a Fire TV Stick in download mode.
+pub fn play(case: &str) -> bool {
+    let set = |name: &str, value: &str| std::env::set_var(name, value);
+    match case {
+        "fresh" | "several" | "shrink" | "erase" => {}
+        "existing" => set("ORCHARD_DEMO_MODE", "linux"),
+        "retry" => set("ORCHARD_DEMO_START", "fails"),
+        "lost" => set("ORCHARD_DEMO_LOST", "1"),
+        "phone32" => {
+            set("ORCHARD_DEMO_DEVICE", "n42");
+            // =password stays: iOS wants its root password first.
+            if std::env::var_os("ORCHARD_DEMO_KDFU").is_none() {
+                set("ORCHARD_DEMO_KDFU", "1");
+            }
+        }
+        "firetv" => set("ORCHARD_DEMO_DEVICE", "firetv"),
+        _ => return false,
+    }
+    set(
+        "ORCHARD_DEMO_ENV",
+        match case {
+            "existing" => "existing",
+            "several" => "several",
+            "shrink" | "erase" => "full",
+            _ => "fresh",
+        },
+    );
+    true
+}
+
+/// What the demo's release says of itself to a terminal: its version (the
+/// one the approved screens show), the space it needs and recommends, and
+/// that the installed system says when it is up.
+pub const RELEASE_VERSION: &str = "0.6.4";
+const NEEDS_GB: u64 = 8;
+const RECOMMENDS_GB: u64 = 16;
+
+/// The space the demo's system needs: 8 GB with its boot partition, 16 GB
+/// recommended.
+fn space() -> orchard_flow::Space {
+    orchard_flow::Space::of(Some(NEEDS_GB * 1_000_000_000 - orchard_flow::BOOT_BYTES), Some(RECOMMENDS_GB * 1_000_000_000))
+}
+
+/// The device as it is seen in a mode: it tells its version only in its
+/// own system (the iPad iPadOS 16.5, the iPhone 5 its iOS 10.3.4).
 fn seen(mode: UsbMode) -> Device {
-    let os = if mode == UsbMode::Normal { OsVersion::Exact(Version(16, 5, 0)) } else { OsVersion::Unknown };
+    let own = if arm() { Version(10, 3, 4) } else { Version(16, 5, 0) };
+    let os = if mode == UsbMode::Normal { OsVersion::Exact(own) } else { OsVersion::Unknown };
     let mut device = Device { os, ..ipad() };
     if RAMDISK_ROUTE.with(|route| route.get()) && !device.routes.access.is_empty() {
         device.routes.access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(12, 0, 0), None)] });
@@ -323,14 +380,16 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
 
 /// The release of the system in effect, as the demo has it: the system's
 /// name from its list, the account the terminal's demo has asked for so far
-/// (the user `tablet`, a lock screen PIN), and no version, which only a
-/// published release has. Nothing in the demo says "ready".
-fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution]) -> Option<orchard_flow::ReleaseInfo> {
+/// (the user `tablet`, a lock screen PIN). For the window no version, which
+/// only a published release has, and nothing says "ready"; a terminal
+/// (`terminal`) gets both, as its demo had them from the published release.
+fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution], terminal: bool) -> Option<orchard_flow::ReleaseInfo> {
     let system = match &flow.system {
         Some(chosen) => systems.iter().map(|d| &d.system).find(|s| s.id == chosen.id),
         None => flow.systems.first(),
     }?;
-    Some(orchard_flow::ReleaseInfo { name: system.name.clone(), account_user: Some("tablet".into()), account_pin: true, ..Default::default() })
+    let version = if terminal { RELEASE_VERSION.to_owned() } else { String::new() };
+    Some(orchard_flow::ReleaseInfo { name: system.name.clone(), version, account_user: Some("tablet".into()), account_pin: true, ready: terminal, ..Default::default() })
 }
 
 /// Runs the flow against the script until the receiver closes.
@@ -349,10 +408,16 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     // (The iPad 6 and the Apple TV 4K start their ramdisk through Pongo.)
     let through_pongo = Some(vec!["j71b".to_owned(), "j105a".to_owned()]);
     let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ramdisk_through_pongo: through_pongo, ..Flow::new() };
-    // What is the program's in the Options, as the driver hands it on.
-    flow.options.keep_program(&given);
+    // The Options as the run was started with, as the driver hands them on.
+    flow.options = given.clone();
     RAMDISK_ROUTE.with(|route| route.set(given.recommend_named));
-    flow.options.stop_in_dfu = given.stop_in_dfu;
+    // A program that asks for each step (the command line): its demo says
+    // what a published release says (the space it needs, its version, that
+    // it reports when it is up), which the window's demo never did.
+    let terminal = given.wait_for_start;
+    // ORCHARD_DEMO_START=fails: the first start of the install system
+    // doesn't work (the device comes back in its own system instead).
+    let mut start_fails = std::env::var("ORCHARD_DEMO_START").as_deref() == Ok("fails");
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -604,6 +669,10 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                         due.push((at(2.5), Event::BootResumed));
                     }
                     due.push((at(1.), Event::Detached { id: ipad().id }));
+                    if std::mem::take(&mut start_fails) {
+                        due.push((at(3.), attached(UsbMode::Normal)));
+                        continue;
+                    }
                     // ORCHARD_DEMO_LOST=1: it comes back only once its plug
                     // was put in again.
                     let lost = if std::env::var_os("ORCHARD_DEMO_LOST").is_some() { 22. } else { 0. };
@@ -646,6 +715,12 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     due.push((at(22.), Event::InstallFinished { ok: true }));
                     due.push((at(23.), Event::Detached { id: ipad().id }));
                     due.push((at(26.), attached(UsbMode::Installed)));
+                    // The installed system: its name for ssh as it starts,
+                    // and three seconds later its word that it is up.
+                    if terminal {
+                        due.push((at(22.1), Event::SshName("ipad".into())));
+                        due.push((at(25.), Event::SystemReady));
+                    }
                 }
                 // The launcher: m1n1 lists what's installed (ORCHARD_DEMO_ENTRIES:
                 // how many, default 3; 0 shows "nothing to start").
@@ -665,7 +740,10 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 Effect::Quit => observer.quit(),
                 // The root's fetch reads the release first, as the executor does.
                 Effect::Fetch(asset @ orchard_flow::Asset::RootImage) => {
-                    if let Some(release) = release_of(&next, &systems) {
+                    if let Some(release) = release_of(&next, &systems, terminal) {
+                        if terminal {
+                            due.push((at(0.3), Event::Space(space())));
+                        }
                         due.push((at(0.3), Event::Release(release)));
                     }
                     due.push((at(0.5), Event::AssetReady(asset)));
@@ -801,6 +879,14 @@ mod terminal_tests {
         // their way before anything is asked.
         let found = until("found", 10, &mut effects, &|flow| matches!(flow.state, State::Found { .. }) && !flow.system_open());
         assert_eq!(found.helper(), Some(Helper::Ramdisk));
+        // What a published release says, for the terminal: the space it
+        // needs and recommends, its version, that it reports when it is up.
+        assert_eq!((found.space.minimum_gb(), found.space.recommended_gb()), (8, 16));
+        assert_eq!(found.release.as_ref().map(|r| (r.name.as_str(), r.version.as_str(), r.ready, r.account_user.as_deref())), Some(("Omarchy A", RELEASE_VERSION, true, Some("tablet"))));
+        // The window's demo says none of it, as before.
+        let window = release_of(&found, &demo_systems(), false).unwrap();
+        assert!(window.version.is_empty() && !window.ready);
+        assert!(!play("no such case"));
         assert!(found.erase_offered(App::Installer));
         assert!(effects.contains(&Effect::Fetch(orchard_flow::Asset::Ramdisk)) && effects.contains(&Effect::Fetch(orchard_flow::Asset::Chain)), "{effects:?}");
         // Make room: the round waits for Start, then recovery mode, the
