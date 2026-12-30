@@ -3,12 +3,15 @@
 //! that leaves nothing behind, and every line stands in the frame on the
 //! left. The commands take these pieces and draw nothing of their own.
 //!
+//! The look is drawn here, by cliclack's theme; no prompt of the library
+//! itself runs: one would hold the terminal until its answer.
+//!
 //! A person at the terminal gets this look, and every detail goes into the
 //! run log only. A script gets one plain line per step and is asked nothing.
 use super::split_bar::{self, Chosen, Ends, Press};
 use super::storage::{self, Marked, Place, Storage};
 use super::term::{self, Input, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, VIOLET, YELLOW};
-use cliclack::{Theme, ThemeState};
+use cliclack::{StringCursor, Theme, ThemeState};
 use console::Style;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -402,6 +405,161 @@ impl Widget for List {
                 left_rows(&self.title)
             }
         }
+    }
+}
+
+/// One of a few rows, each a name and a hint in its own column, which
+/// shrinks to the name that was taken: drawn by the theme row for row as
+/// cliclack's own list was, whose place it takes. None: left.
+pub struct Select {
+    title: String,
+    rows: Vec<(String, String)>,
+    on: usize,
+}
+
+impl Select {
+    /// None without rows.
+    pub fn new(title: &str, rows: &[(String, String)]) -> Option<Select> {
+        (!rows.is_empty()).then(|| Select { title: title.to_owned(), rows: rows.to_vec(), on: 0 })
+    }
+
+    /// The whole of it in a state, as cliclack puts a list together.
+    fn frame(&self, state: &ThemeState, room: usize) -> Vec<String> {
+        let names = self.rows.iter().map(|(name, _)| term::text_width(name)).max().unwrap_or(0);
+        let left = room.saturating_sub(names + 8);
+        let rows: String = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, (name, hint))| {
+                let name = format!("{name}{}", " ".repeat(names - term::text_width(name)));
+                Look.format_select_item(state, i == self.on, &name, &if left < 4 { String::new() } else { term::cut_end(hint, left) })
+            })
+            .collect();
+        (Look.format_header(state, &strong(TITLE, &self.title)) + &rows + &Look.format_footer(state)).lines().map(str::to_owned).collect()
+    }
+}
+
+impl Widget for Select {
+    type Answer = Option<usize>;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        self.frame(&ThemeState::Active, room)
+    }
+
+    fn press(&mut self, key: Key) -> Option<Option<usize>> {
+        match key {
+            Key::Up | Key::Left | Key::Char('k' | 'h') => self.on = self.on.saturating_sub(1),
+            Key::Down | Key::Right | Key::Char('j' | 'l') => self.on = (self.on + 1).min(self.rows.len() - 1),
+            Key::Enter => return Some(Some(self.on)),
+            Key::Leave => return Some(None),
+            _ => {}
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Option<usize> {
+        None
+    }
+
+    fn closed(&self, answer: Option<&Option<usize>>, room: usize) -> Vec<String> {
+        shown(&format!("{}: {}", self.title, answer.copied().flatten().map_or("left", |on| &self.rows[on].0)));
+        self.frame(if answer.copied().flatten().is_some() { &ThemeState::Submit } else { &ThemeState::Cancel }, room)
+    }
+
+    fn takes_ctrl_c(&self) -> bool {
+        true
+    }
+}
+
+/// A line of text, or a secret typed unseen, with the mark where the next
+/// key goes: drawn by the theme as cliclack's own input was, whose place it
+/// takes. `check` says what is wrong with it, and it stays to be changed.
+/// None: left.
+pub struct Line<'a> {
+    title: String,
+    secret: bool,
+    typed: StringCursor,
+    /// What was wrong with it at the last Enter.
+    wrong: Option<String>,
+    check: Box<dyn Fn(&str) -> std::result::Result<(), String> + 'a>,
+}
+
+impl<'a> Line<'a> {
+    pub fn new(title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'a) -> Line<'a> {
+        Line { title: title.to_owned(), secret: false, typed: StringCursor::default(), wrong: None, check: Box::new(check) }
+    }
+
+    /// As [`Line::new`], typed unseen; it reaches no log, a wrong one neither.
+    pub fn secret(title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'a) -> Line<'a> {
+        Line { secret: true, ..Line::new(title, check) }
+    }
+
+    /// The whole of it in a state, as cliclack puts an input together.
+    fn frame(&self, state: &ThemeState) -> Vec<String> {
+        let mut shown = self.typed.clone();
+        if self.secret {
+            shown.iter_mut().for_each(|c| *c = '•');
+        }
+        let typed = match !self.secret && self.typed.is_empty() {
+            true => Look.format_placeholder(state, &StringCursor::default()),
+            false => Look.format_input(state, &shown),
+        };
+        (Look.format_header(state, &strong(TITLE, &self.title)) + &typed + &Look.format_footer(state)).lines().map(str::to_owned).collect()
+    }
+}
+
+impl Widget for Line<'_> {
+    type Answer = Option<String>;
+
+    fn rows(&self, _: usize) -> Vec<String> {
+        self.frame(&self.wrong.clone().map_or(ThemeState::Active, ThemeState::Error))
+    }
+
+    fn press(&mut self, key: Key) -> Option<Option<String>> {
+        if key != Key::Nothing {
+            self.wrong = None;
+        }
+        match key {
+            Key::Char(c) => self.typed.insert(c),
+            Key::Back => self.typed.delete_left(),
+            Key::Left => self.typed.move_left(),
+            Key::Right => self.typed.move_right(),
+            Key::Home => self.typed.move_home(),
+            Key::End => self.typed.move_end(),
+            Key::Enter => {
+                let typed = self.typed.to_string();
+                if self.secret {
+                    // Before anything is done with it, a wrong one too.
+                    orchard_cache::runlog::secret(&typed);
+                }
+                match if typed.is_empty() { Err("Input required".to_owned()) } else { (self.check)(&typed) } {
+                    Ok(()) => return Some(Some(typed)),
+                    Err(why) => self.wrong = Some(why),
+                }
+            }
+            Key::Leave => return Some(None),
+            _ => {}
+        }
+        None
+    }
+
+    fn gone(&mut self) -> Option<String> {
+        None
+    }
+
+    fn closed(&self, answer: Option<&Option<String>>, _: usize) -> Vec<String> {
+        let given = answer.is_some_and(|answer| answer.is_some());
+        shown(&format!("{}: {}", self.title, match (given, self.secret) {
+            (false, _) => "left",
+            (true, true) => "(hidden)",
+            (true, false) => "(typed)",
+        }));
+        self.frame(if given { &ThemeState::Submit } else { &ThemeState::Cancel })
+    }
+
+    fn takes_ctrl_c(&self) -> bool {
+        true
     }
 }
 
@@ -1075,7 +1233,6 @@ impl Ui {
         for set in [console::set_colors_enabled, console::set_colors_enabled_stderr, console::set_true_colors_enabled, console::set_true_colors_enabled_stderr] {
             set(term.coloured());
         }
-        cliclack::set_theme(Look);
         // Keys are read one at a time and never show where they are typed.
         term.keys(true);
         let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0, open: None, asking: false, pointed: None };
@@ -1354,18 +1511,8 @@ impl Ui {
     /// One of `rows` (a name, and a hint in its own column); None where the
     /// person leaves.
     pub fn choose(&self, title: &str, rows: &[(String, String)]) -> Option<usize> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        let names = rows.iter().map(|(name, _)| term::text_width(name)).max().unwrap_or(0);
-        let left = screen.room().saturating_sub(names + 8);
-        let mut list = cliclack::select(strong(TITLE, title));
-        for (i, (name, hint)) in rows.iter().enumerate() {
-            list = list.item(i, format!("{name}{}", " ".repeat(names - term::text_width(name))), if left < 4 { String::new() } else { term::cut_end(hint, left) });
-        }
-        let chosen = screen.term.on_stderr(|| list.interact()).ok();
-        shown(&format!("{title}: {}", chosen.map_or("left", |i| &rows[i].0)));
-        chosen
+        self.screen()?.settle(&[]);
+        self.ask(&mut Select::new(title, rows)?, &mut idle).flatten()
     }
 
     /// One of `rows`: a name, a hint, and why it can't be chosen, where it
@@ -1419,28 +1566,14 @@ impl Ui {
     /// A password, typed unseen; `check` says what is wrong with it, and it
     /// is asked again. None where the person leaves.
     pub fn password(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        let mut ask = cliclack::password(strong(TITLE, title)).mask('•').validate(move |typed: &String| {
-            // Before anything is done with it, a wrong one too.
-            orchard_cache::runlog::secret(typed);
-            check(typed)
-        });
-        let given = screen.term.on_stderr(|| ask.interact()).ok();
-        shown(&format!("{title}: {}", if given.is_some() { "(hidden)" } else { "left" }));
-        given
+        self.screen()?.settle(&[]);
+        self.ask(&mut Line::secret(title, check), &mut idle).flatten()
     }
 
     /// A line of text, typed; as [`Ui::password`].
     pub fn text(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
-        let mut screen = self.screen()?;
-        screen.settle(&[]);
-        term::forget_typed();
-        let mut ask = cliclack::input(strong(TITLE, title)).validate(move |typed: &String| check(typed));
-        let given: Option<String> = screen.term.on_stderr(|| ask.interact()).ok();
-        shown(&format!("{title}: {}", if given.is_some() { "(typed)" } else { "left" }));
-        given
+        self.screen()?.settle(&[]);
+        self.ask(&mut Line::new(title, check), &mut idle).flatten()
     }
 
     /// Asks before `things` are erased, once for all of them: true when the
@@ -2030,6 +2163,246 @@ mod tests {
         });
         assert_eq!(chosen, Some(Some(1)));
         assert_eq!(written.shows(), ["▲  Brave Browser is using your iPad.", "│", "◇  Version", "│  Edge", "│", ""]);
+    }
+
+    /// Runs the test `name` again in a process of its own, where the colours,
+    /// the run log and stderr are its alone; true in that process.
+    fn alone(name: &str) -> bool {
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &format!("commands::prompts::tests::{name}"), "--nocapture", "--test-threads=1"]).env(ALONE, "1").output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        false
+    }
+
+    const ALONE: &str = "ORCHARD_PROMPTS_ALONE";
+
+    /// The bytes cliclack's own list and password wrote in the approved
+    /// build (0.5.8, read from its terminal row by row): what takes their
+    /// place writes the same, colours included.
+    #[test]
+    fn a_choice_and_a_password_are_drawn_as_the_library_drew_them() {
+        if !alone("a_choice_and_a_password_are_drawn_as_the_library_drew_them") {
+            return;
+        }
+        console::set_colors_enabled(true);
+        console::set_true_colors_enabled(true);
+        const BLUE: &str = "\x1b[38;2;122;162;247m";
+        const TRACK: &str = "\x1b[38;2;59;66;97m";
+        const TITLE: &str = "\x1b[38;2;230;233;250m";
+        let version = |mark: &str| format!("{mark}\x1b[0m  {TITLE}\x1b[1mVersion\x1b[0m");
+        let mut list = Select::new("Version", &[("Edge".into(), String::new()), ("Stable".into(), String::new())]).unwrap();
+        assert_eq!(list.rows(80), [
+            version(&format!("{BLUE}◆")),
+            format!("{BLUE}│\x1b[0m  {BLUE}●\x1b[0m {TITLE}Edge  \x1b[0m   \x1b[38;2;86;95;137m\x1b[0m"),
+            format!("{BLUE}│\x1b[0m  \x1b[38;2;86;95;137m○\x1b[0m \x1b[38;2;169;177;214mStable\x1b[0m   \x1b[38;2;86;95;137m\x1b[0m"),
+            format!("{BLUE}└\x1b[0m"),
+        ]);
+        assert_eq!(list.press(Key::Down), None);
+        assert_eq!(list.rows(80)[2], format!("{BLUE}│\x1b[0m  {BLUE}●\x1b[0m {TITLE}Stable\x1b[0m   \x1b[38;2;86;95;137m\x1b[0m"));
+        assert_eq!(list.closed(Some(&Some(1)), 80), [version("\x1b[38;2;158;206;106m◇"), format!("{TRACK}│\x1b[0m  \x1b[38;2;169;177;214mStable\x1b[0m"), format!("{TRACK}│\x1b[0m")]);
+        assert_eq!(list.closed(Some(&None), 80), [version("\x1b[38;2;247;118;142m■"), format!("{TRACK}│\x1b[0m")]);
+        // The recommended row loses its mark as the answer, and a hint has
+        // its column.
+        let ways = Select::new("How to enter DFU mode", &[("Through recovery (recommended)".into(), "the Mac does the first step".into()), ("Buttons only".into(), String::new())]).unwrap();
+        assert!(ways.rows(80)[1].ends_with(&format!("{TITLE}Through recovery (recommended)\x1b[0m   \x1b[38;2;86;95;137mthe Mac does the first step\x1b[0m")));
+        assert_eq!(ways.closed(Some(&Some(0)), 80)[1], format!("{TRACK}│\x1b[0m  \x1b[38;2;169;177;214mThrough recovery\x1b[0m"));
+
+        let password = |mark: &str| format!("{mark}\x1b[0m  {TITLE}\x1b[1mRoot password of iOS\x1b[0m");
+        let mut line = Line::secret("Root password of iOS", |_| Ok(()));
+        assert_eq!(line.rows(80), [password(&format!("{BLUE}◆")), format!("{BLUE}│\x1b[0m  \x1b[7m \x1b[0m"), format!("{BLUE}└\x1b[0m")]);
+        assert_eq!(line.press(Key::Enter), None);
+        const YELLOW: &str = "\x1b[38;2;224;175;104m";
+        assert_eq!(line.rows(80), [password(&format!("{YELLOW}▲")), format!("{YELLOW}│\x1b[0m  \x1b[7m \x1b[0m"), format!("{YELLOW}└  Input required\x1b[0m")]);
+        for key in [Key::Char('a'), Key::Char('b')] {
+            assert_eq!(line.press(key), None);
+        }
+        assert_eq!(line.rows(80), [password(&format!("{BLUE}◆")), format!("{BLUE}│\x1b[0m  ••\x1b[7m \x1b[0m"), format!("{BLUE}└\x1b[0m")]);
+        assert_eq!(line.press(Key::Left), None);
+        assert_eq!(line.rows(80)[1], format!("{BLUE}│\x1b[0m  •\x1b[7m•\x1b[0m"));
+        const RED: &str = "\x1b[38;2;247;118;142m";
+        assert_eq!(line.closed(Some(&None), 80), [password(&format!("{RED}■")), format!("{RED}│\x1b[0m  \x1b[2m\x1b[9m••\x1b[0m"), format!("{TRACK}│\x1b[0m")]);
+        assert_eq!(line.press(Key::Enter), Some(Some("ab".into())));
+        assert_eq!(line.closed(Some(&Some("ab".into())), 80), [password("\x1b[38;2;158;206;106m◇"), format!("{TRACK}│\x1b[0m  \x1b[2m••\x1b[0m"), format!("{TRACK}│\x1b[0m")]);
+    }
+
+    #[test]
+    fn a_choice_takes_the_keys_the_library_took() {
+        let (ui, written, input) = asked();
+        let rows = [("Edge".to_owned(), "newest".to_owned()), ("Stable".to_owned(), String::new()), ("Old".to_owned(), String::new())];
+        let ask = |keys: &[&str]| types(&ui, &input, &mut Select::new("Version", &rows).unwrap(), keys);
+        // Tab is no key of it, the ends don't wrap, and Ctrl-C leaves it.
+        assert_eq!(ask(&["\t", UP, DOWN, "j", "l", "\x1b[C", "\r"]), Some(Some(2)));
+        assert_eq!(written.shows(), ["◇  Version", "│  Old", "│", ""]);
+        assert_eq!(ask(&[DOWN, "k", "h", "\x1b[D", "\r"]), Some(Some(0)));
+        assert_eq!(ask(&["\x03"]), Some(None));
+        assert_eq!(written.shows()[6..], ["■  Version", "│", ""]);
+        assert!(Select::new("Version", &rows).unwrap().takes_ctrl_c() && Select::new("Version", &[]).is_none());
+        assert_eq!(ui.choose("Version", &[]), None);
+    }
+
+    #[test]
+    fn a_line_is_typed_and_changed_until_it_is_right() {
+        let (ui, written, input) = asked();
+        let mut line = Line::new("Apple ID", |typed| if typed.contains('@') { Ok(()) } else { Err("An Apple ID is an email address".to_owned()) });
+        assert_eq!(types(&ui, &input, &mut line, &["meexample.com", "\r"]), None);
+        assert_eq!(line.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["▲  Apple ID", "│  meexample.com", "└  An Apple ID is an email address"]);
+        // What was typed stays, and is changed where the mark stands.
+        let home_right = ["\x1b[H", "\x1b[C", "\x1b[C", "@", "x", "\x7f", "\x1b[F", "\r"];
+        assert_eq!(types(&ui, &input, &mut line, &home_right), Some(Some("me@example.com".into())));
+        assert_eq!(written.shows()[3..], ["◇  Apple ID", "│  me@example.com", "│", ""]);
+        assert_eq!(types(&ui, &input, &mut Line::new("Apple ID", |_| Ok(())), &["me", "\x1b"]), Some(None));
+        assert_eq!(written.shows()[6..], ["■  Apple ID", "│  me", "│", ""]);
+    }
+
+    /// In a process of its own (the log is the process's): a password is
+    /// hidden from the log before anything is done with it, a wrong one too.
+    #[test]
+    fn a_password_never_reaches_the_log() {
+        if !alone("a_password_never_reaches_the_log") {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("orchard-prompts-secret-{}.log", std::process::id()));
+        orchard_cache::runlog::start_at(&path, "test").expect("started");
+        let (ui, written, input) = asked();
+        let check = |typed: &str| {
+            orchard_cache::note!("unlocking with {typed}");
+            if typed.ends_with('!') { Ok(()) } else { Err("That password is wrong".to_owned()) }
+        };
+        let mut line = Line::secret("Root password of iOS", check);
+        assert_eq!(types(&ui, &input, &mut line, &["hunter2-secret", "\r"]), None);
+        assert_eq!(line.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["▲  Root password of iOS", "│  ••••••••••••••", "└  That password is wrong"]);
+        assert_eq!(types(&ui, &input, &mut line, &["!", "\r"]), Some(Some("hunter2-secret!".into())));
+        assert_eq!(written.shows()[3..], ["◇  Root password of iOS", "│  •••••••••••••••", "│", ""]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!log.contains("hunter2") && log.matches("unlocking with (hidden)").count() == 2 && log.contains("Root password of iOS: (hidden)"), "{log}");
+    }
+
+    /// In a process of its own, on a terminal of its own (a pty): lines as
+    /// the driver's threads write them to stderr, and notes for the log,
+    /// come the whole time the Ui lives and after it ended, while questions
+    /// are asked and answered. None of them is on the terminal; all of them
+    /// are in the log.
+    #[test]
+    fn no_log_line_reaches_the_terminal() {
+        const NAME: &str = "commands::prompts::tests::no_log_line_reaches_the_terminal";
+        if let Some(log) = std::env::var_os(ALONE) {
+            let ui = Ui::on(Term::new(Some(std::path::Path::new(&log))), "orchard install");
+            // Started once the Ui is there, as the driver has to be.
+            let (ui, stop, asked) = (Arc::new(ui), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let noisy = {
+                let (ui, stop, asked) = (Arc::downgrade(&ui), stop.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    let mut warned = None;
+                    for n in 0.. {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        eprintln!("[{:05.1}] [driver] effect: Fetch {n}", n as f32 / 10.);
+                        orchard_cache::note!("a note for the log {n}");
+                        // What the person has to know is said while the first
+                        // question is open: above it.
+                        if asked.load(Ordering::SeqCst) && *warned.get_or_insert(n) + 25 == n {
+                            if let Some(ui) = ui.upgrade() {
+                                ui.warn("Brave Browser is using your iPad.");
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            };
+            ui.now("Reading the list of systems");
+            std::thread::sleep(Duration::from_millis(100));
+            let row = |name: &str| (name.to_owned(), String::new());
+            asked.store(true, Ordering::SeqCst);
+            assert_eq!(ui.choose("Version", &[row("Edge"), row("Stable")]), Some(1));
+            assert_eq!(ui.choose("How to enter DFU mode", &[row("Through recovery"), row("Buttons only")]), None);
+            assert_eq!(ui.password("Root password of iOS", |_| Ok(())).as_deref(), Some("alpine"));
+            assert!(ui.erases(&["Debian (31 GB)".to_owned()]));
+            ui.end("Nothing was changed");
+            drop(Arc::try_unwrap(ui).ok().expect("the thread holds no Ui"));
+            // The driver's threads may outlive the Ui for a moment.
+            std::thread::sleep(Duration::from_millis(150));
+            stop.store(true, Ordering::SeqCst);
+            noisy.join().unwrap();
+            return;
+        }
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let log = std::env::temp_dir().join(format!("orchard-prompts-pty-{}.log", std::process::id()));
+        let (mut terminal, mut its) = (0, 0);
+        let mut size = libc::winsize { ws_row: 40, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: a new pty; both ends are owned below.
+        assert_eq!(unsafe { libc::openpty(&mut terminal, &mut its, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) }, 0);
+        let (terminal, its) = unsafe { (OwnedFd::from_raw_fd(terminal), OwnedFd::from_raw_fd(its)) };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, &log)
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .stdin(its.try_clone().unwrap())
+            .stderr(its)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Each question is answered once it is on the screen, the first one
+        // once the warning stands above it.
+        let steps: [(&str, &[u8]); 5] = [("Brave Browser is using", b"\x1b[B\r"), ("◆  How to enter DFU mode", b"\x03"), ("◆  Root password of iOS", b"alpine\r"), ("Type erase to continue", b"erase\r"), ("Nothing was changed", b"")];
+        let (mut bytes, mut step, since) = (Vec::new(), 0, Instant::now());
+        let mut status = None;
+        while status.is_none() && since.elapsed() < Duration::from_secs(20) {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd { fd: terminal.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut read = [0u8; 4096];
+            // SAFETY: poll and read on the pty this test owns.
+            let n = unsafe {
+                match libc::poll(&mut fd, 1, 20) {
+                    1.. => libc::read(terminal.as_raw_fd(), read.as_mut_ptr().cast(), read.len()),
+                    _ => 0,
+                }
+            };
+            bytes.extend_from_slice(&read[..n.max(0) as usize]);
+            if step < steps.len() && shows(&bytes).iter().any(|row| row.contains(steps[step].0)) {
+                let keys = steps[step].1;
+                // SAFETY: writes the keys to the pty.
+                assert_eq!(unsafe { libc::write(terminal.as_raw_fd(), keys.as_ptr().cast(), keys.len()) }, keys.len() as isize);
+                step += 1;
+            }
+            if n <= 0 {
+                status = child.try_wait().unwrap();
+            }
+        }
+        let _ = child.kill();
+        let written = String::from_utf8_lossy(&bytes).into_owned();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let shown = shows(&bytes);
+        assert!(status.is_some_and(|status| status.success()), "{status:?} at step {step}\n{shown:#?}\n{logged}");
+        for line in ["[driver]", "effect:", "a note for the log", "] ["] {
+            assert!(!written.contains(line), "{line} is on the terminal:\n{shown:#?}");
+        }
+        // They came the whole time, and are in the log.
+        assert!(logged.contains("effect: Fetch 0") && logged.matches("[driver]").count() > 100 && logged.contains("a note for the log 100"), "{logged}");
+        assert_eq!(shown, [
+            "┌  orchard install",
+            "│",
+            "▲  Brave Browser is using your iPad.",
+            "│",
+            "◇  Version",
+            "│  Stable",
+            "│",
+            "■  How to enter DFU mode",
+            "│",
+            "◇  Root password of iOS",
+            "│  ••••••",
+            "│",
+            "◇  This erases Debian (31 GB)",
+            "│  erase",
+            "│",
+            "└  Nothing was changed",
+            "",
+        ]);
     }
 
     /// A screen that writes into what is returned with it, 60 columns wide.

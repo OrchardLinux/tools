@@ -547,32 +547,6 @@ impl Term {
         self.color
     }
 
-    /// Runs WITH while stderr is this terminal again, for a prompt that
-    /// draws itself there; the log has it back afterwards. The prompt may
-    /// have shown the cursor.
-    pub fn on_stderr<T>(&mut self, with: impl FnOnce() -> T) -> T {
-        self.cursor(false);
-        let _ = self.out.flush();
-        // SAFETY: duplicates descriptors this process owns, and puts back
-        // the one it kept.
-        let kept = unsafe { libc::dup(2) };
-        if self.fd >= 0 && self.fd != 2 {
-            unsafe { libc::dup2(self.fd, 2) };
-        }
-        let given = with();
-        if kept >= 0 {
-            unsafe {
-                libc::dup2(kept, 2);
-                libc::close(kept);
-            }
-        }
-        if self.hidden {
-            let _ = write!(self.out, "{HIDE}");
-            let _ = self.out.flush();
-        }
-        given
-    }
-
     fn clear_live(&mut self) {
         if self.tty && self.live.is_some() && self.prompt.is_none() {
             let _ = write!(self.out, "\r\x1b[2K");
