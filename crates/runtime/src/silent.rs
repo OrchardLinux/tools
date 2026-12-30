@@ -96,6 +96,12 @@ impl GivenUp {
         self.tried.insert(port.to_owned());
     }
 
+    /// The reconnect at `port` was not done after all (other work held
+    /// the device): nothing was tried there.
+    pub fn not_tried(&mut self, port: &str) {
+        self.tried.remove(port);
+    }
+
     /// Forgets since when the ports nothing silent is at any more were
     /// unlisted. What was tried there is kept.
     pub fn keep(&mut self, ports: &[&str]) {
@@ -390,6 +396,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             false
         }));
+        // Recheck 3 of the third round: a reconnect that was skipped is
+        // not "tried". Once the other orchard has let go it is done, and
+        // then still only once.
+        {
+            use orchard_flow::{step, App, Effect, Event, Flow, Options, SilentAt};
+            let dir = dir.join("skipped");
+            let mut held = crate::held::Held::in_dir(&dir);
+            let mut given_up = GivenUp::default();
+            let usb = Scripted::new(Ok(true), None);
+            let at = || Event::Silent(Some(SilentAt { port: "0x11".into(), product: None, dropped: true }));
+            let asks = |flow: Flow, event: Event| {
+                let (flow, effects) = step(App::Installer, flow, event);
+                (flow, effects.iter().filter(|e| matches!(e, Effect::Reconnect { .. })).count())
+            };
+            let flow = step(App::Installer, Flow { options: Options { reconnects: true, ..Options::default() }, ..Flow::new() }, Event::Started).0;
+            let other = Lock::acquire_in(&dir, "0x11").unwrap();
+            let (flow, asked) = asks(flow, at());
+            assert_eq!(asked, 1);
+            given_up.tried("0x11");
+            assert!(matches!(begin(&usb, &mut held, "0x11"), Begun::Skip(_)));
+            given_up.not_tried("0x11");
+            let (flow, _) = asks(flow, Event::ReconnectSkipped { port: "0x11".into() });
+            assert!(flow.silent.is_none() && flow.reconnect_tried.is_empty());
+            // While the other holds it the driver tells of no silent device
+            // there (the port is left to that work).
+            assert_eq!(held.elsewhere().collect::<Vec<_>>(), ["0x11"]);
+            let (flow, _) = asks(flow, Event::Silent(None));
+            drop(other);
+            // Free: told of again, asked for again, and it goes out.
+            let (flow, asked) = asks(flow, at());
+            assert_eq!(asked, 1);
+            given_up.tried("0x11");
+            let went = (0..200).any(|_| matches!(begin(&usb, &mut held, "0x11"), Begun::Go(..)) || {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            });
+            assert!(went);
+            // It didn't help: not again, however often it is told of.
+            let (mut flow, _) = asks(flow, Event::ReconnectEnded { port: "0x11".into(), back: false });
+            for _ in 0..5 {
+                let (next, asked) = asks(flow, Event::Silent(None));
+                assert_eq!(asked, 0);
+                let (next, asked) = asks(next, at());
+                assert_eq!(asked, 0);
+                flow = next;
+            }
+            assert!(given_up.on(&usb, &ios("0x11"), Instant::now()), "tried: given up on at once");
+        }
         // Listed by now, in another mode, or gone: nothing to do, no lock taken.
         let listed = Scripted::new(Ok(true), Some(0));
         assert!(matches!(begin(&listed, &mut held, "0x11"), Begun::Nothing));

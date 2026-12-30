@@ -884,6 +884,8 @@ impl<O: Observer> Driver<O> {
                         // nothing is asked of the person for it.
                         crate::silent::Begun::Skip(who) => {
                             orchard_cache::note!("{} the device at {port} is not reconnected: {}", crate::install::stamp(), who.lines().next().unwrap_or_default());
+                            // Nothing was tried: once it is free, it may be.
+                            self.given_up.not_tried(&port);
                             let _ = events.send(Event::ReconnectSkipped { port });
                         }
                         // No longer silent, or gone: nothing is to replug.
