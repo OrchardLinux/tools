@@ -2709,8 +2709,22 @@ impl Flow {
     /// The current wait's timer, as [`timer`] names the state's: a run with
     /// the buttons alone has its own, one per row. The runtime asks this.
     pub fn timer(&self) -> Option<(&'static str, std::time::Duration)> {
+        if self.linux_restarting() {
+            return Some(("linux-restart", LINUX_RESTART));
+        }
         let hand = self.hand.as_ref().zip(self.state.device()).and_then(|(hand, device)| hand.timer(device.sequence));
         hand.or_else(|| timer(&self.state))
+    }
+
+    /// The running Linux was told to restart into recovery mode and is
+    /// still on USB: it leaves within [`LINUX_RESTART`], or it didn't take
+    /// the restart (`Flow::linux_stayed`). Not while it asks for its
+    /// user's password (from when that is sent again), or has refused.
+    fn linux_restarting(&self) -> bool {
+        self.linux_password.as_ref().is_none_or(|asked| asked.busy)
+            && self.linux_refusal.is_none()
+            && self.at.as_ref().is_some_and(|(_, mode)| *mode == UsbMode::Installed)
+            && matches!(self.state, State::DfuAgain { seen: Some(UsbMode::Installed), recovery: None, by_hand: false, started: true, .. })
     }
 
     /// Whether the round shows the buttons' steps and Start (Enter) begins
@@ -3069,6 +3083,10 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     // The buttons' countdown belongs to the round's by-hand steps.
     if !matches!(flow.state, State::DfuAgain { by_hand: true, recovery: None, .. }) {
         flow.hand = None;
+        flow.linux_stayed = false;
+    }
+    if flow.at.as_ref().is_some_and(|(_, mode)| *mode != UsbMode::Installed) {
+        flow.linux_stayed = false;
     }
     // Back on USB, or no start to wait for: it is no longer away.
     if flow.at.is_some() || !flow.start_under_way() {
@@ -3261,6 +3279,10 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let app = flow.app_for(app);
     // (In functions of their own: this one's frame is deep enough.)
     let (flow, event) = match split_marks(flow, event) {
+        Ok(done) => return done,
+        Err(back) => back,
+    };
+    let (flow, event) = match waits_that_end(flow, event) {
         Ok(done) => return done,
         Err(back) => back,
     };
@@ -4828,6 +4850,24 @@ impl SplitBefore {
         if !matches!(flow.state, State::Splitting { .. } | State::SplitDone { .. }) || (!self.was_splitting && matches!(flow.state, State::Splitting { .. })) {
             flow.split_unchanged = false;
         }
+    }
+}
+
+/// The waits that end by the runtime's clock, and not with a failure: a
+/// running Linux that took the restart and stays up.
+fn waits_that_end(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (Flow, Event)> {
+    match event {
+        // The restart went out and Linux is still on USB: it didn't take
+        // it after all. The round is the buttons' from here, as where the
+        // restart is refused, and the program says that it didn't restart.
+        Event::Timeout if flow.linux_restarting() => {
+            if let State::DfuAgain { awaits_start, by_hand, started, .. } = &mut flow.state {
+                (*awaits_start, *by_hand, *started) = (false, true, false);
+            }
+            flow.linux_stayed = true;
+            Ok((flow, Vec::new()))
+        }
+        event => Err((flow, event)),
     }
 }
 

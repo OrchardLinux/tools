@@ -187,3 +187,59 @@ fn a_launch_lists_the_entries_of_a_device_found_in_the_proxy() {
         assert!(acts(&effects).is_empty() && after.state == flow.state);
     }
 }
+
+/// The round that found Orchard Linux running, waiting for Start.
+fn linux_round() -> Flow {
+    let state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: true, by_hand: false, started: false };
+    at(state, Some(UsbMode::Installed))
+}
+
+/// 6. A running Linux that takes the restart into recovery mode and stays
+/// up: the wait has a timer, and ends in the buttons' run with that said.
+#[test]
+fn a_linux_that_stays_up_after_its_restart_ends_in_the_buttons_run() {
+    for app in [App::Installer, App::Launcher] {
+        let flow = linux_round();
+        assert!(flow.timer().is_none(), "nothing runs before Start");
+        let (flow, effects) = step(app, flow, Event::Continue);
+        assert!(effects.iter().any(|e| matches!(e, Effect::RestartLinuxIntoRecovery(_))), "{effects:?}");
+        assert_eq!(flow.timer(), Some(("linux-restart", LINUX_RESTART)));
+        assert!(!flow.linux_stayed && !flow.hand_waits());
+        let (flow, effects) = step(app, flow, Event::Timeout);
+        assert!(effects.is_empty());
+        assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), by_hand: true, awaits_start: false, started: false, recovery: None, .. }), "{:?}", flow.state);
+        assert!(flow.linux_stayed && flow.timer().is_none());
+        // The buttons' steps, with Start for their countdown.
+        assert!(flow.hand_waits());
+        let (flow, _) = step(app, flow, Event::Continue);
+        assert!(flow.hand.is_some_and(|hand| hand.running()) && flow.linux_stayed);
+        // Said until the device leaves Linux, or the round is over.
+        let (gone, _) = step(app, flow.clone(), Event::Detached { id: ipad6().id });
+        assert!(gone.linux_stayed, "off USB on its way");
+        let (there, _) = step(app, gone, seen(ipad6(), UsbMode::Recovery));
+        assert!(!there.linux_stayed);
+    }
+}
+
+/// 6. The timer runs only while the restart is out: not while Linux asks
+/// for its password, again once that is sent, never after a refusal, and
+/// not once the device has left USB (that is the restart).
+#[test]
+fn the_wait_for_a_linux_restart_is_only_for_a_restart_that_is_out() {
+    let app = App::Launcher;
+    let (flow, _) = step(app, linux_round(), Event::Continue);
+    let (asked, _) = step(app, flow.clone(), Event::LinuxNeedsPassword { user: Some("tablet".into()) });
+    assert!(asked.timer().is_none());
+    // A Timeout that was on its way changes nothing there.
+    let (same, _) = step(app, asked.clone(), Event::Timeout);
+    assert!(same.state == asked.state && !same.linux_stayed);
+    let (sent, effects) = run(app, asked, vec![Event::EditLinuxPassword(Secret::new("pw")), Event::Continue]);
+    assert!(matches!(acts(&effects)[..], [Effect::RestartLinuxWithPassword { .. }]), "{effects:?}");
+    assert_eq!(sent.timer(), Some(("linux-restart", LINUX_RESTART)));
+    let (refused, _) = step(app, flow.clone(), Event::LinuxRefused(LinuxRefusal::NotAllowed, "no".into()));
+    assert!(refused.timer().is_none() && !refused.linux_stayed);
+    let (gone, _) = step(app, flow, Event::Detached { id: ipad6().id });
+    assert!(gone.timer().is_none());
+    let (still, _) = step(app, gone.clone(), Event::Timeout);
+    assert!(still.state == gone.state && !still.linux_stayed);
+}
