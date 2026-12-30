@@ -1691,8 +1691,9 @@ mod tests {
         let slow = serve_late_from_8(&file);
         let dir = tempfile::tempdir().unwrap();
         let (partial, upto) = partial_of(dir.path(), &file);
-        // Told to stop once a record is there.
-        let (got, _, _) = pinned_fetch(&slow, &file, dir.path(), &|_| !upto.exists());
+        // Told to stop once a record is written (the file is there, empty,
+        // from the download's start: bytes are in order once it says so).
+        let (got, _, _) = pinned_fetch(&slow, &file, dir.path(), &|_| !std::fs::metadata(&upto).is_ok_and(|m| m.len() > 0));
         assert!(got.unwrap().is_none());
         let left = std::fs::metadata(&partial).unwrap().len();
         assert!(left > 0 && left < 9 << 20, "{left}");
