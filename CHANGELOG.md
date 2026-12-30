@@ -13,6 +13,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard build` in a Mesa tree no longer falls back to an old copy of
+  Omarchy A or the package repository when one of their tags moved (the
+  `dev` and `nightly` tags move with every dev build). It said it could not
+  reach GitHub, although the network worked, and built from the copy it
+  had fetched before; it now takes the newest `main`.
 - Run logs and the logs of the tools Orchard runs no longer contain your
   Apple ID, its password or the code Apple sends, nor the password and PIN
   you choose for the installed system or iOS's root password. They are
