@@ -10,7 +10,8 @@ source=${2:-resize.c}
 [[ $out == /* ]] || out=$PWD/$out
 cd "$(dirname "$0")"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
-xcrun clang -target armv7-apple-ios8.0 -isysroot "$sdk" -marm -Os -Wall -nostdlib "$source" libSystem.tbd -o "$out"
+xcrun clang -target armv7-apple-ios8.0 -isysroot "$sdk" -marm -Os -Wall -nostdlib "$source" libSystem.tbd \
+	-Wl,-weak_library,IOKit.tbd -Wl,-weak_library,CoreFoundation.tbd -o "$out"
 # iOS 9's kernel takes SHA-1 code directories. Sign with the entitlements
 # Apple's restored_external carries, so the program keeps raw disk access and
 # the content-protection keys in the ramdisk's sandbox (see entitlements.plist).

@@ -8,6 +8,10 @@
  *                         whole LwVM chunk), then give the space behind it
  *                         to one Linux partition
  *   orchard-table=0       with orchard-data: shrink only, leave the table
+ *   orchard-data=all      back to iOS: every partition behind Data is
+ *                         removed and Data grows over the space
+ *   orchard-gate=0        change the table although the key store's state
+ *                         speaks against it (see there)
  *
  * The shrink is the kernel's own (HFSIOC_RESIZE_VOLUME, what hfs_resize
  * calls). The table is changed through the GPT the LwVM driver shows at
@@ -247,6 +251,106 @@ static uint64_t chunk_bytes(uint32_t *partitions)
 
 /* ---- The table the LwVM driver shows ---- */
 
+/* ---- The key store (effaceable storage) ----
+ * A table change makes the LwVM driver save a key there. With fewer than two
+ * groups that save rewrites the only copy, and a power cut in it loses the
+ * keys: the check resize-hfs's iPhone 5 helper makes before its release.
+ * IOKit and CoreFoundation are linked weakly; without them the state is
+ * unreadable and the table is left alone. */
+struct key_store {
+	long long groups, generation, formatted;
+};
+
+#ifdef HOST_TEST
+static int read_key_store(struct key_store *k)
+{
+	static int reads;
+	const char *given = getenv("ORCHARD_TEST_KEY_STORE");
+	if (given && !given[0])
+		return 0;
+	k->groups = given ? strtoll(given, 0, 10) : 2;
+	k->generation = 7 + reads++;
+	k->formatted = 1;
+	return 1;
+}
+#else
+#define WEAK __attribute__((weak_import))
+extern void *CFStringCreateWithCString(void *allocator, const char *text, uint32_t encoding) WEAK;
+extern void CFRelease(void *object) WEAK;
+extern unsigned long CFGetTypeID(void *object) WEAK;
+extern unsigned long CFNumberGetTypeID(void) WEAK;
+extern unsigned long CFBooleanGetTypeID(void) WEAK;
+extern unsigned char CFNumberGetValue(void *number, long type, void *value) WEAK;
+extern unsigned char CFBooleanGetValue(void *boolean) WEAK;
+extern void *IOServiceMatching(const char *name) WEAK;
+extern unsigned int IOServiceGetMatchingService(unsigned int port, void *matching) WEAK;
+extern void *IORegistryEntryCreateCFProperty(unsigned int entry, void *key, void *allocator, uint32_t options) WEAK;
+extern int IOObjectRelease(unsigned int object) WEAK;
+
+static long long key_store_number(unsigned int service, const char *name)
+{
+	long long value = -1;
+	void *key = CFStringCreateWithCString(0, name, 0x0600 /* ASCII */);
+	if (!key)
+		return -1;
+	void *property = IORegistryEntryCreateCFProperty(service, key, 0, 0);
+	CFRelease(key);
+	if (!property)
+		return -1;
+	if (CFGetTypeID(property) == CFNumberGetTypeID()) {
+		if (!CFNumberGetValue(property, 4 /* 64-bit */, &value))
+			value = -1;
+	} else if (CFGetTypeID(property) == CFBooleanGetTypeID()) {
+		value = CFBooleanGetValue(property) ? 1 : 0;
+	}
+	CFRelease(property);
+	return value;
+}
+
+static int read_key_store(struct key_store *k)
+{
+	if (!IOServiceMatching || !IOServiceGetMatchingService || !IORegistryEntryCreateCFProperty || !IOObjectRelease ||
+	    !CFStringCreateWithCString || !CFRelease || !CFGetTypeID || !CFNumberGetTypeID || !CFBooleanGetTypeID ||
+	    !CFNumberGetValue || !CFBooleanGetValue)
+		return 0;
+	unsigned int service = IOServiceGetMatchingService(0, IOServiceMatching("AppleEffaceableStorage"));
+	if (!service)
+		return 0;
+	k->groups = key_store_number(service, "GroupCount");
+	k->generation = key_store_number(service, "Generation");
+	k->formatted = key_store_number(service, "IsFormatted");
+	IOObjectRelease(service);
+	return 1;
+}
+#endif
+
+static void say_key_store(void)
+{
+	struct key_store k;
+	if (read_key_store(&k))
+		say("key store: %lld groups, generation %lld, formatted %lld", k.groups, k.generation, k.formatted);
+	else
+		say("key store: not readable");
+}
+
+/* Whether the table may change, by the key store's state. orchard-gate=0
+ * in the boot arguments turns the check off. */
+static int key_store_allows(struct key_store *k)
+{
+	const char *gate = argument("orchard-gate");
+	k->groups = k->generation = k->formatted = -1;
+	const char *why = !read_key_store(k) ? "not readable" : k->formatted != 1 ? "not formatted" :
+	                  k->groups < 2 ? "fewer than 2 groups, a power cut could lose the keys" : k->generation <= 0 ? "no generation" : 0;
+	if (!why)
+		return 1;
+	if (gate && gate[0] == '0') {
+		say("key store: %s; told to go on (orchard-gate=0)", why);
+		return 1;
+	}
+	say("key store: %s; the table is left alone", why);
+	return 0;
+}
+
 static const uint8_t HFS_TYPE[16] = { 0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac };
 static const uint8_t LINUX_TYPE[16] = { 0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 };
 
@@ -390,6 +494,8 @@ static void say_table(void)
  * reaches further keeps iOS from starting, as Project Cascadia measured).
  * 1 = written, 0 = it was like that already, -1 = refused or failed. */
 static int change_entries(uint64_t data_bytes, uint64_t chunk);
+static int return_entries(void);
+static int write_table(uint32_t old_count);
 
 static int change_table(uint64_t data_bytes, uint64_t chunk)
 {
@@ -400,7 +506,10 @@ static int change_table(uint64_t data_bytes, uint64_t chunk)
 	}
 	/* Closed on every way out: the driver looks at the table again when the
 	 * last writer lets go of the disk. */
-	int done = change_entries(data_bytes, chunk);
+	struct key_store before;
+	int done = -1;
+	if (key_store_allows(&before))
+		done = data_bytes ? change_entries(data_bytes, chunk) : return_entries();
 	close(table.fd);
 	if (done <= 0)
 		return done;
@@ -413,6 +522,47 @@ static int change_table(uint64_t data_bytes, uint64_t chunk)
 		close(fd);
 	}
 	sync();
+	struct key_store after;
+	if (read_key_store(&after))
+		say("key store: generation %lld -> %lld%s", before.generation, after.generation,
+		    after.generation > before.generation ? "" : ": it did NOT rise, iOS has not saved the new table's key");
+	return 1;
+}
+
+/* Everything behind Data goes back to Data: its entry ends where the last
+ * of them ended. 1 = written, 0 = nothing behind Data, -1 = refused. */
+static int return_entries(void)
+{
+	struct table *t = &table;
+	uint8_t *data = entry(1);
+	if (t->entry_count < 2 || !entry_used(0) || !entry_used(1) || memcmp(data, HFS_TYPE, 16)) {
+		say("table: not System and Data first; nothing written");
+		return -1;
+	}
+	uint64_t last = le64(data + 40), new_last = last, usable = le64(t->header + 48);
+	uint32_t behind = 0;
+	for (uint32_t i = 2; i < t->entry_count; i++) {
+		if (!entry_used(i))
+			continue;
+		uint64_t first = le64(entry(i) + 32), end = le64(entry(i) + 40);
+		if (!memcmp(entry(i), HFS_TYPE, 16) || first <= last || end < first || end > usable) {
+			say("table: entry %u is none of ours to remove; nothing written", i + 1);
+			return -1;
+		}
+		if (end > new_last)
+			new_last = end;
+		behind++;
+	}
+	if (!behind) {
+		say("table: nothing behind Data");
+		return 0;
+	}
+	for (uint32_t i = 2; i < t->entry_count; i++)
+		memset(entry(i), 0, t->entry_bytes);
+	put64(data + 40, new_last);
+	if (write_table(t->entry_count))
+		return -1;
+	say("table: %u entries behind Data removed, Data ends at block %llu", behind, (unsigned long long)new_last);
 	return 1;
 }
 
@@ -473,6 +623,17 @@ static int change_entries(uint64_t data_bytes, uint64_t chunk)
 	static const char name[] = "Linux";
 	for (size_t i = 0; i < sizeof name - 1; i++)
 		linux_entry[56 + 2 * i] = name[i];
+	if (write_table(old_count))
+		return -1;
+	say("table: Data ends at block %llu, Linux %llu..%llu", (unsigned long long)new_last, (unsigned long long)(new_last + 1), (unsigned long long)last);
+	return 1;
+}
+
+/* Both copies of the entries and their headers, from `table`. `old_count`
+ * is the entry count the copy at the end still names. */
+static int write_table(uint32_t old_count)
+{
+	struct table *t = &table;
 	uint32_t checksum = crc32(t->entries, t->entry_count * t->entry_bytes);
 
 	/* gptfdisk's order: the copy at the end first, then the table itself. */
@@ -503,8 +664,7 @@ static int change_entries(uint64_t data_bytes, uint64_t chunk)
 #ifndef HOST_TEST
 	ioctl(t->fd, DISK_SYNCHRONIZE);
 #endif
-	say("table: Data ends at block %llu, Linux %llu..%llu", (unsigned long long)new_last, (unsigned long long)(new_last + 1), (unsigned long long)last);
-	return 1;
+	return 0;
 }
 
 /* What the driver made of it: the table read again, the new disk node, and
@@ -529,6 +689,46 @@ static int check_table(uint64_t data_bytes)
 	if (chunk_bytes(&partitions))
 		say("%s: the LwVM header counts %u partitions", MEDIUM, partitions);
 	return 0;
+}
+
+/* After everything behind Data went back: the size of Data's entry, once
+ * the table reads back with nothing behind it and Data's disk has that
+ * size. 0 = it does not. */
+static uint64_t returned_bytes(void)
+{
+	if (open_table(O_RDONLY))
+		return 0;
+	close(table.fd);
+	say_table();
+	for (uint32_t i = 2; i < table.entry_count; i++) {
+		if (entry_used(i)) {
+			say("table: reads back with entry %u still there: NOT changed", i + 1);
+			return 0;
+		}
+	}
+	const uint8_t *data = entry(1);
+	uint64_t size = (le64(data + 40) - le64(data + 32) + 1) << table.block_shift;
+#ifndef HOST_TEST
+	uint64_t have = 0;
+	for (int i = 0; i < 10 && have < size; i++) {
+		uint32_t block = 0;
+		uint64_t blocks = 0;
+		int fd = open(DATA, O_RDONLY);
+		if (fd >= 0) {
+			if (!ioctl(fd, DISK_BLOCK_SIZE, &block) && !ioctl(fd, DISK_BLOCK_COUNT, &blocks))
+				have = blocks * block;
+			close(fd);
+		}
+		if (have < size)
+			sleep(1);
+	}
+	say("%s: %u MB", DATA, megabytes(have));
+	if (have < size) {
+		say("Data's disk has not grown to its entry's %u MB", megabytes(size));
+		return 0;
+	}
+#endif
+	return size;
 }
 
 /* ---- Programs of the ramdisk ---- */
@@ -628,14 +828,15 @@ static pid_t watch_shrink(void)
 }
 #endif
 
-/* 0 = Data's file system is `target` bytes now (or was already). */
-static int shrink(uint64_t target, const struct volume *before)
+/* 0 = Data's file system is `target` bytes now (or was already). It grows
+ * only where `grow` says so: giving the space back to iOS. */
+static int shrink(uint64_t target, const struct volume *before, int grow)
 {
 	if (before->bytes == target) {
 		say("Data is %u MB already", megabytes(target));
 		return 0;
 	}
-	if (target > before->bytes) {
+	if (target > before->bytes && !grow) {
 		say("Data is %u MB, smaller than asked: nothing done", megabytes(before->bytes));
 		return -1;
 	}
@@ -647,7 +848,7 @@ static int shrink(uint64_t target, const struct volume *before)
 		return -1;
 	}
 	if (!(before->attributes & 0x2000)) {
-		say("Data has no journal: the kernel can't shrink it");
+		say("Data has no journal: the kernel can't resize it");
 		return -1;
 	}
 	if (target & (before->block_bytes - 1)) {
@@ -656,7 +857,7 @@ static int shrink(uint64_t target, const struct volume *before)
 	}
 	if (mount_data(0))
 		return -1;
-	say("shrinking Data %u -> %u MB", megabytes(before->bytes), megabytes(target));
+	say("%s Data %u -> %u MB", target < before->bytes ? "shrinking" : "growing", megabytes(before->bytes), megabytes(target));
 	keep_log();
 #ifdef HOST_TEST
 	/* Stands in for the kernel: the test volume's block count. */
@@ -675,9 +876,9 @@ static int shrink(uint64_t target, const struct volume *before)
 	}
 #endif
 	if (failed)
-		say("the kernel refused the shrink: %s (%d)", strerror(why), why);
+		say("the kernel refused the resize: %s (%d)", strerror(why), why);
 	else
-		say("the kernel shrank Data");
+		say("the kernel resized Data");
 	keep_log();
 	if (unmount_data())
 		return -1;
@@ -721,6 +922,7 @@ static void report(void)
 		close(table.fd);
 		say_table();
 	}
+	say_key_store();
 }
 
 /* Whether this ramdisk can mount Data at all, before anything depends on
@@ -761,7 +963,7 @@ int main(void)
 #endif
 	read_bootargs();
 	const char *asked = argument("orchard-data"), *with_table = argument("orchard-table");
-	say("32-bit resize; %s", asked ? "shrinking" : "report only, nothing is changed");
+	say("32-bit resize; %s", asked ? "changing Data" : "report only, nothing is changed");
 	report();
 	if (!asked) {
 		try_mount();
@@ -772,16 +974,28 @@ int main(void)
 	struct volume before;
 	if (!chunk || read_volume(DATA, &before))
 		leave(0);
-	uint64_t target = strtoull(asked, 0, 10);
-	target = (target + chunk - 1) & ~(chunk - 1);
-	if (!target)
-		leave(0);
-
-	int done = shrink(target, &before);
-	if (!done && !(with_table && with_table[0] == '0')) {
-		done = change_table(target, chunk);
+	uint64_t target;
+	int done;
+	if (!strncmp(asked, "all", 3) && (!asked[3] || asked[3] == ' ')) {
+		/* Back to iOS: the table first, the file system can only grow into
+		 * a partition that is larger already. */
+		done = change_table(0, chunk);
+		target = done < 0 ? before.bytes : returned_bytes();
+		if (!target)
+			done = -1;
 		if (done >= 0)
-			done = check_table(target);
+			done = shrink(target, &before, 1);
+	} else {
+		target = strtoull(asked, 0, 10);
+		target = (target + chunk - 1) & ~(chunk - 1);
+		if (!target)
+			leave(0);
+		done = shrink(target, &before, 0);
+		if (!done && !(with_table && with_table[0] == '0')) {
+			done = change_table(target, chunk);
+			if (done >= 0)
+				done = check_table(target);
+		}
 	}
 	say(done ? "STOPPED: see above" : "DONE: Data is %u MB", megabytes(target));
 	if (!mount_data(0)) {

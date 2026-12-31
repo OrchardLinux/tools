@@ -50,8 +50,8 @@ def make(folder, data_blocks_fs, free_blocks, journal=True, third=None, count=4)
     return view, data, medium
 
 
-def run(program, folder, args, view, data, medium):
-    env = dict(os.environ, ORCHARD_TEST_VIEW=view, ORCHARD_TEST_DATA=data, ORCHARD_TEST_MEDIUM=medium, ORCHARD_TEST_SYSTEM=data, ORCHARD_TEST_ARGS=args, ORCHARD_TEST_LINUX_NODE=view)
+def run(program, folder, args, view, data, medium, key_store=None):
+    env = dict(os.environ, **({} if key_store is None else {"ORCHARD_TEST_KEY_STORE": key_store}), ORCHARD_TEST_VIEW=view, ORCHARD_TEST_DATA=data, ORCHARD_TEST_MEDIUM=medium, ORCHARD_TEST_SYSTEM=data, ORCHARD_TEST_ARGS=args, ORCHARD_TEST_LINUX_NODE=view)
     done = subprocess.run([program], env=env, capture_output=True, text=True, timeout=60)
     return done.returncode, done.stdout
 
@@ -129,6 +129,38 @@ def main(program):
         case("the grown table holds Data, Linux and one empty entry", (last - first + 1) * BLOCK == three and attributes == 3 << 48 and entries[2][:16] == LINUX and lfirst == last + 1 and llast == DATA_LAST and entries[3] == bytes(128))
         changed = [i // BLOCK for i in range(0, len(raw), BLOCK) if raw[i:i + BLOCK] != before[i:i + BLOCK]]
         case("growing changes only the four table blocks", changed == [1, 2, BLOCKS - 2, BLOCKS - 1])
+
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        original = open(disks[0], "rb").read()
+        run(program, folder, "orchard-data=%d" % three, *disks)
+        code, out = run(program, folder, "orchard-data=all", *disks)
+        entries, raw = table(disks[0])
+        first, last, attributes = struct.unpack_from("<QQQ", entries[1], 32)
+        with open(disks[1], "rb") as f:
+            f.seek(1024 + 44); blocks = struct.unpack(">I", f.read(4))[0]
+        case("all gives the space back: the Linux entry is gone", code == 0 and "DONE" in out and entries[2] == bytes(128) and entries[3] == bytes(128))
+        case("Data's entry ends where it ended before, identity and attributes kept", first == DATA_FIRST and last == DATA_LAST and attributes == 3 << 48 and entries[1][:32] == HFS + b"\x02" * 16)
+        case("the table is byte for byte the one before the shrink", raw == original)
+        case("Data's file system grew to its entry", blocks == fs_blocks and "growing Data" in out)
+        code, out = run(program, folder, "orchard-data=all", *disks)
+        case("all with nothing behind Data changes nothing", code == 0 and "nothing behind Data" in out and "already" in out and open(disks[0], "rb").read() == original)
+
+    for name, state, words in (("a key store with one group", "1", "fewer than 2 groups"), ("an unreadable key store", "", "not readable")):
+        with tempfile.TemporaryDirectory() as folder:
+            disks = make(folder, fs_blocks, fs_blocks - 200_000)
+            before = open(disks[0], "rb").read()
+            code, out = run(program, folder, "orchard-data=%d" % three, *disks, key_store=state)
+            case("refused: " + name, "STOPPED" in out and words in out and open(disks[0], "rb").read() == before)
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        code, out = run(program, folder, "orchard-data=%d orchard-gate=0" % three, *disks, key_store="1")
+        entries, _ = table(disks[0])
+        case("orchard-gate=0 goes on with one group", "DONE" in out and "told to go on" in out and entries[2][:16] == LINUX)
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        code, out = run(program, folder, "rd=md0", *disks)
+        case("the report names the key store", "key store: 2 groups" in out)
 
     refusals = [
         ("too little room for what is used", dict(free=100_000), three, "at least"),
