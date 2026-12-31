@@ -1562,16 +1562,22 @@ mod tests {
         (base, lowest, requests)
     }
 
-    /// A server of `file` whose ranges from 8 MiB on come late.
-    fn serve_late_from_8(file: &Arc<Vec<u8>>) -> String {
+    /// A server of `file` whose ranges from 8 MiB on wait until the test
+    /// sets the returned flag (at most 30 s), however slow the machine is.
+    fn serve_late_from_8(file: &Arc<Vec<u8>>) -> (String, Arc<AtomicBool>) {
         let served = file.clone();
-        serve(move |_, range| {
-            let mut a = Answer::range(&served, range);
+        let release = Arc::new(AtomicBool::new(false));
+        let released = release.clone();
+        let base = serve(move |_, range| {
             if range.0 >= 8 << 20 {
-                a.delay = Duration::from_millis(1500);
+                let since = std::time::Instant::now();
+                while !released.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
-            a
-        })
+            Answer::range(&served, range)
+        });
+        (base, release)
     }
 
     #[test]
@@ -1595,10 +1601,10 @@ mod tests {
     #[test]
     fn a_download_leaves_a_record_that_the_next_one_goes_on_from() {
         // Four ranges of 4.25 MiB. The first two come at once, the others
-        // late: meanwhile both files are copied as they are, which is what
-        // a kill at that moment leaves.
+        // only once both files are copied as they are, which is what a kill
+        // at that moment leaves.
         let file = Arc::new(data(17 << 20));
-        let slow = serve_late_from_8(&file);
+        let (slow, release) = serve_late_from_8(&file);
         let dir = tempfile::tempdir().unwrap();
         let (partial, upto) = partial_of(dir.path(), &file);
         let running = {
@@ -1615,6 +1621,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         let left = fs_read(&partial);
+        release.store(true, Ordering::SeqCst);
         // Not cut back: as long as the file, with the late ranges missing.
         assert_eq!(left.len(), file.len());
         assert!(left != *file);
@@ -1688,12 +1695,20 @@ mod tests {
     #[test]
     fn a_stopped_download_is_cut_back_and_needs_no_record() {
         let file = Arc::new(data(17 << 20));
-        let slow = serve_late_from_8(&file);
+        let (slow, release) = serve_late_from_8(&file);
         let dir = tempfile::tempdir().unwrap();
         let (partial, upto) = partial_of(dir.path(), &file);
         // Told to stop once a record is written (the file is there, empty,
         // from the download's start: bytes are in order once it says so).
-        let (got, _, _) = pinned_fetch(&slow, &file, dir.path(), &|_| !std::fs::metadata(&upto).is_ok_and(|m| m.len() > 0));
+        // The late ranges come once it was told.
+        let go_on = |_: &[String]| {
+            let stop = std::fs::metadata(&upto).is_ok_and(|m| m.len() > 0);
+            if stop {
+                release.store(true, Ordering::SeqCst);
+            }
+            !stop
+        };
+        let (got, _, _) = pinned_fetch(&slow, &file, dir.path(), &go_on);
         assert!(got.unwrap().is_none());
         let left = std::fs::metadata(&partial).unwrap().len();
         assert!(left > 0 && left < 9 << 20, "{left}");
