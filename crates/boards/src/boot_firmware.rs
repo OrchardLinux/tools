@@ -28,6 +28,13 @@ const MAX_MANIFEST: u64 = 1 << 20;
 /// The boot arguments iBoot32Patcher writes, as Project Cascadia's build
 /// scripts pass them.
 const BOOTARGS: &str = "cs_enforcement_disable=1 debug=0x14";
+
+/// The 32-bit iBoot's boot arguments: [`BOOTARGS`], or, experimentally,
+/// `ORCHARD_IBOOT32_BOOTARGS`, such as a ramdisk boot's. The patched iBoot
+/// gives the kernel exactly this string, so a ramdisk's names `rd=md0`.
+fn boot_args32() -> String {
+    std::env::var("ORCHARD_IBOOT32_BOOTARGS").unwrap_or_else(|_| BOOTARGS.into())
+}
 /// The boot arguments the anchor patcher writes into an A12 or A12X iBSS. Project
 /// Cascadia's `devices/a12/boot/prepare-device-bootset.py` also passes `-v`,
 /// which makes iBoot hand m1n1 a verbose boot (`video.display` 0). No other
@@ -646,7 +653,7 @@ impl Plan {
                     lines.push(format!("loaded by iBoot {name}, {}", input(name)));
                 }
             }
-            None => lines.push(format!("boot arguments {BOOTARGS}")),
+            None => lines.push(format!("boot arguments {}", boot_args32())),
         }
         lines.join("\n")
     }
@@ -729,14 +736,14 @@ impl Plan {
         let image = img3::Image::parse(ibss).context("iBSS")?;
         let key = self.img3_key(keys, &image, "iBSS")?;
         let ibss =
-            apply_steps(&image.decode(key.as_ref())?, ibss_steps, BOOTARGS).context("iBSS")?;
+            apply_steps(&image.decode(key.as_ref())?, ibss_steps, &boot_args32()).context("iBSS")?;
 
         let ibec_steps = self.steps("iBEC");
         let ibec = &inputs["iBEC"];
         let image = img3::Image::parse(ibec).context("iBEC")?;
         let key = self.img3_key(keys, &image, "iBEC")?;
         let patched =
-            apply_steps(&image.decode(key.as_ref())?, ibec_steps, BOOTARGS).context("iBEC")?;
+            apply_steps(&image.decode(key.as_ref())?, ibec_steps, &boot_args32()).context("iBEC")?;
 
         let mut files = vec![
             ("ibss.raw".into(), ibss),

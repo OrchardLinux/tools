@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1198
+exports:
+  - targets:         [ armv7-ios ]
+    symbols:         [ ___error, ___stack_chk_fail, ___stack_chk_guard, _access, _close, _closedir, _open, _opendir,
+                       _posix_spawn, _pread, _readdir, _sleep, _snprintf, _strerror, _strncmp, _waitpid, _write,
+                       dyld_stub_binder ]
+...
