@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- How long a step took is always said in seconds ("Installed Omarchy A in 104
+  seconds"), no longer in rounded minutes.
+- A terminal window made narrower while a question is open no longer leaves
+  a part of the question standing above it.
 - `orchard exec` works on a running install system, over the USB cable. It
   ended with "Host key verification failed".
 - Where a system's release can't be loaded, `orchard install` says so and
