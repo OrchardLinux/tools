@@ -2915,13 +2915,17 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             return finish(&mut out, exit, step, &e.to_string());
         }
     };
-    // An install starts from the device's own iOS: a device that runs
-    // m1n1's proxy (where a start ended) or the installed system goes back
-    // there first, instead of the run waiting for someone to restart it.
+    // An installed system goes back to iOS before the install starts. A 64-bit
+    // device already waiting in m1n1's proxy is installed from there directly
+    // (first.from_proxy) unless the caller asked to resize iOS, named a resize
+    // access route, or asked for a different local --m1n1 build.
     if args.disk.is_none() && args.demo.is_none() {
         if let Some(usb) = running_ours(global) {
-            if let Some(code) = restart_running(global, &mut out, &usb, "the install") {
-                return code;
+            let arm = (usb.mode == orchard_usb::Mode::M1n1).then(|| device_arm(global, false)).flatten();
+            if install_restarts_running(args, usb.mode, arm) {
+                if let Some(code) = restart_running(global, &mut out, &usb, "the install") {
+                    return code;
+                }
             }
         }
     }
@@ -4586,6 +4590,18 @@ pub(super) fn restarts_linux(args: &LaunchArgs) -> bool {
     args.entry.is_some() || args.list
 }
 
+/// Whether the non-interactive install path restarts `mode` into iOS before the
+/// flow starts. An installed Linux always restarts first. A 64-bit device
+/// waiting in m1n1's proxy is installed directly from there (`from_proxy`)
+/// unless the caller asked to make room (`--split` / `--access`) or requested a
+/// different local `--m1n1` build.
+fn install_restarts_running(args: &InstallArgs, mode: orchard_usb::Mode, arm: Option<bool>) -> bool {
+    if mode != orchard_usb::Mode::M1n1 {
+        return true;
+    }
+    arm == Some(true) || args.split.is_some() || args.access_route().is_some() || args.m1n1.is_some()
+}
+
 /// Takes a device that runs something of ours back to its own iOS before
 /// an install, which starts from there (a helper app and kDFU from iOS
 /// need iOS; a launch goes to recovery mode instead, linux_running): m1n1's
@@ -5282,6 +5298,22 @@ mod tests {
         assert!(launch_args(&["--from-proxy", "--ibss"]).is_none(), "the proxy is past the boot route");
         // The folder ios-kloader/build.sh built kloader into.
         assert!(launch_args(&["--kloader", "bin/ios-kloader"]).is_some());
+    }
+
+    #[test]
+    fn install_keeps_a_64bit_m1n1_proxy_when_not_resizing() {
+        use orchard_usb::Mode;
+        let plain = install_args(&["omarchy-a"]).unwrap();
+        let no_split = install_args(&["omarchy-a", "--no-split"]).unwrap();
+        assert!(!install_restarts_running(&plain, Mode::M1n1, None));
+        assert!(!install_restarts_running(&plain, Mode::M1n1, Some(false)));
+        assert!(!install_restarts_running(&no_split, Mode::M1n1, Some(false)));
+        // 32-bit boards, resize requests, explicit --m1n1, or installed Linux still restart.
+        assert!(install_restarts_running(&no_split, Mode::M1n1, Some(true)));
+        assert!(install_restarts_running(&install_args(&["omarchy-a", "--split"]).unwrap(), Mode::M1n1, Some(false)));
+        assert!(install_restarts_running(&install_args(&["omarchy-a", "--ramdisk"]).unwrap(), Mode::M1n1, Some(false)));
+        assert!(install_restarts_running(&install_args(&["omarchy-a", "--no-split", "--m1n1", "m1n1.bin"]).unwrap(), Mode::M1n1, Some(false)));
+        assert!(install_restarts_running(&no_split, Mode::Linux, Some(false)));
     }
 
     #[test]

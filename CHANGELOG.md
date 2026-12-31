@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard install` without a terminal (and with `--json`) now installs
+  directly from a 64-bit device already waiting in `m1n1`'s proxy instead of
+  restarting it back into iOS first, matching the flow's `from_proxy` setting
+  (unless `--split`, a resize access route, or a custom `--m1n1` is given).
 - `orchard install` goes step by step in the look of `orchard resize`, on
   every device and with every option: the device, the system, the storage,
   DFU mode and the account, answered while the device starts. On 64-bit
