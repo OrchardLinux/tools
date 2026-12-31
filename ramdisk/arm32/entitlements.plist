@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the 32-bit ramdisk program, which takes the place of
+  Apple's restored_external in the iOS 9 (HFS+) restore ramdisk. They are the
+  exact set Apple's own restored_external carries there (extracted from
+  iPhone4,1 13G37's /usr/local/bin/restored_external): without them the
+  program inherits the default container sandbox and every raw open of
+  /dev/rdisk* is denied ("System Policy: deny file-read-data", n94 2026-12-31).
+
+  disk-device-access grants the raw partition reads and writes the split
+  needs; the keystore and AES keys let Apple's HFS+ resize relocate the
+  content-protected files of the data volume without a passcode
+  (CP_RELOCATION_INFLIGHT). The iOS 12+/APFS ramdisk uses ../entitlements.plist
+  instead; these do not overlap.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.keystore.fdr-access</key>
+	<true/>
+	<key>com.apple.keystore.obliterate-d-key</key>
+	<true/>
+	<key>com.apple.private.IOAESAccelerator.fdr-key-handle</key>
+	<true/>
+	<key>com.apple.private.applesse.allow</key>
+	<true/>
+	<key>com.apple.private.security.disk-device-access</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+</dict>
+</plist>
