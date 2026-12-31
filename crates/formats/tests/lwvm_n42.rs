@@ -164,7 +164,8 @@ fn the_made_up_header_is_the_phones_layout() {
 #[test]
 fn releasing_datas_tail_frees_the_install_windows() {
     let h = n42();
-    lwvm::allow_n42_release(true);
+    let _one = RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    lwvm::allow_n42_release(Some(&h));
     let released = lwvm::n42_released(&h).expect("the restore's layout is released");
     let s = lwvm::parse(&released, &released, Some(MEDIA)).unwrap();
     let mut runs = lwvm::free_runs(&released, &s);
@@ -191,7 +192,8 @@ fn the_n41s_release_keeps_3_gib_from_its_own_start() {
     seal(&mut h);
     let s = lwvm::parse(&h, &h, Some(MEDIA)).unwrap();
     assert_eq!((s.partitions[0].end, s.partitions[1].begin, s.partitions[1].end), (begin, begin, DATA.1));
-    lwvm::allow_n42_release(true);
+    let _one = RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    lwvm::allow_n42_release(Some(&h));
     let released = lwvm::n42_released(&h).expect("the N41's restore layout is released");
     let s = lwvm::parse(&released, &released, Some(MEDIA)).unwrap();
     let data = s.partitions.iter().find(|p| p.number == 2).unwrap();
@@ -212,9 +214,32 @@ fn the_release_is_ioss_own_on_the_phones_table() {
         return;
     };
     let header = std::fs::read(file).unwrap();
-    lwvm::allow_n42_release(true);
+    let _one = RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    lwvm::allow_n42_release(Some(&header[..lwvm::HEADER_BYTES]));
     let released = lwvm::n42_released(&header[..lwvm::HEADER_BYTES]).unwrap();
     use sha2::Digest;
     let got: String = sha2::Sha256::digest(&released).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(got, expected);
+}
+
+/// The confirmation is one table's: the tests that set it take turns.
+static RELEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A phone whose iOS confirmed the shrink says nothing about another phone,
+/// or about itself after a restore: their tables have GUIDs of their own.
+#[test]
+fn a_release_is_only_for_the_table_ios_confirmed() {
+    let _one = RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    let a = n42();
+    let mut b = n42();
+    b[0x10] ^= 1; // the medium's GUID
+    seal(&mut b);
+    lwvm::allow_n42_release(None);
+    assert!(lwvm::n42_released(&a).is_none());
+    lwvm::allow_n42_release(Some(&a));
+    assert!(lwvm::n42_released(&a).is_some());
+    assert!(lwvm::n42_released(&b).is_none());
+    // Forgotten when the next try starts.
+    lwvm::allow_n42_release(None);
+    assert!(lwvm::n42_released(&a).is_none());
 }

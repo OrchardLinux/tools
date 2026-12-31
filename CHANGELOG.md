@@ -147,6 +147,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard install` can erase iOS and give the system the whole storage, also
   where there is no room beside iOS. It takes one round into DFU mode and
   asks for `erase` after naming what goes.
+- iPhone 5: a storage shrink that iOS confirmed on one phone no longer lets
+  the install release the storage of another phone in the same run.
 - What an install lists as erased is now only what it replaces, in scripts
   and in the app too. Other systems were listed although they always stayed.
 - On the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s) `orchard resize` and the
