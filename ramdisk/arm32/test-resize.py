@@ -18,24 +18,26 @@ def entry(kind, unique, first, last, attributes, name):
     return kind + unique + struct.pack("<QQQ", first, last, attributes) + name.encode("utf-16-le").ljust(72, b"\0")
 
 
-def header(current, other, entries_lba, entries):
+def header(current, other, entries_lba, entries, count=4):
     h = bytearray(BLOCK)
-    struct.pack_into("<8sIIIIQQQQ16sQIII", h, 0, b"EFI PART", 1, 92, 0, 0, current, other, 6, DATA_LAST + 3, b"\x11" * 16, entries_lba, 4, 128, zlib.crc32(entries))
+    struct.pack_into("<8sIIIIQQQQ16sQIII", h, 0, b"EFI PART", 1, 92, 0, 0, current, other, 6, DATA_LAST + 3, b"\x11" * 16, entries_lba, count, 128, zlib.crc32(entries[:count * 128]))
     struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])))
     return bytes(h)
 
 
-def make(folder, data_blocks_fs, free_blocks, journal=True, third=None):
+def make(folder, data_blocks_fs, free_blocks, journal=True, third=None, count=4):
     entries = entry(HFS, b"\x01" * 16, SYSTEM_FIRST, DATA_FIRST - 1, 0, "System") + entry(HFS, b"\x02" * 16, DATA_FIRST, DATA_LAST, 3 << 48, "Data")
     entries += third or bytes(128)
     entries = entries.ljust(4 * 128, b"\0")
+    if count == 2:  # what the driver shows on an iPhone 4s; behind the two entries anything may stand
+        entries = entries[:256] + b"\xa5" * 256
     view = os.path.join(folder, "view")
     with open(view, "wb") as f:
         f.truncate(BLOCKS * BLOCK)
-        f.seek(BLOCK); f.write(header(1, BLOCKS - 1, 2, entries))
+        f.seek(BLOCK); f.write(header(1, BLOCKS - 1, 2, entries, count))
         f.seek(2 * BLOCK); f.write(entries)
         f.seek((BLOCKS - 2) * BLOCK); f.write(entries)
-        f.seek((BLOCKS - 1) * BLOCK); f.write(header(BLOCKS - 1, 1, BLOCKS - 2, entries))
+        f.seek((BLOCKS - 1) * BLOCK); f.write(header(BLOCKS - 1, 1, BLOCKS - 2, entries, count))
     data = os.path.join(folder, "data")
     with open(data, "wb") as f:
         f.truncate(1 << 16)
@@ -61,8 +63,9 @@ def table(view):
     for lba, entries_lba in ((1, 2), (BLOCKS - 1, BLOCKS - 2)):
         h = raw[lba * BLOCK:lba * BLOCK + 92]
         assert zlib.crc32(h[:16] + bytes(4) + h[20:]) == struct.unpack_from("<I", h, 16)[0], "header checksum"
+        count = struct.unpack_from("<I", h, 80)[0]
         entries = raw[entries_lba * BLOCK:entries_lba * BLOCK + 4 * 128]
-        assert zlib.crc32(entries) == struct.unpack_from("<I", h, 88)[0], "entries checksum"
+        assert zlib.crc32(entries[:count * 128]) == struct.unpack_from("<I", h, 88)[0], "entries checksum"
         out.append(entries)
     assert out[0] == out[1], "the copy at the end differs"
     return [out[0][i:i + 128] for i in range(0, 512, 128)], raw
@@ -113,6 +116,19 @@ def main(program):
         entries, _ = table(disks[0])
         first, last = struct.unpack_from("<QQ", entries[1], 32)
         case("a size is rounded up to a whole chunk", code == 0 and (last - first + 1) * BLOCK == three)
+
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, three // BLOCK, three // BLOCK - 1000, count=2)
+        before = open(disks[0], "rb").read()
+        code, out = run(program, folder, "orchard-data=%d" % three, *disks)
+        entries, raw = table(disks[0])
+        counts = [struct.unpack_from("<I", raw, lba * BLOCK + 80)[0] for lba in (1, BLOCKS - 1)]
+        first, last, attributes = struct.unpack_from("<QQQ", entries[1], 32)
+        lfirst, llast = struct.unpack_from("<QQ", entries[2], 32)
+        case("a table of two entries grows to four", code == 0 and "DONE" in out and counts == [4, 4])
+        case("the grown table holds Data, Linux and one empty entry", (last - first + 1) * BLOCK == three and attributes == 3 << 48 and entries[2][:16] == LINUX and lfirst == last + 1 and llast == DATA_LAST and entries[3] == bytes(128))
+        changed = [i // BLOCK for i in range(0, len(raw), BLOCK) if raw[i:i + BLOCK] != before[i:i + BLOCK]]
+        case("growing changes only the four table blocks", changed == [1, 2, BLOCKS - 2, BLOCKS - 1])
 
     refusals = [
         ("too little room for what is used", dict(free=100_000), three, "at least"),

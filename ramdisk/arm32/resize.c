@@ -368,6 +368,7 @@ static void say_table(void)
 	say("%s: block %u, %u MB", VIEW, t->block_bytes, megabytes(t->blocks << t->block_shift));
 	say("  revision %08x, usable %llu..%llu, backup at %llu", le32(t->header + 8),
 	    (unsigned long long)le64(t->header + 40), (unsigned long long)le64(t->header + 48), (unsigned long long)t->backup_lba);
+	say("  %u entries of %u bytes at block %llu", t->entry_count, t->entry_bytes, (unsigned long long)t->entries_lba);
 	for (uint32_t i = 0; i < t->entry_count; i++) {
 		if (!entry_used(i))
 			continue;
@@ -388,11 +389,36 @@ static void say_table(void)
  * Data gives up, and never a block past Data's old end (a table that
  * reaches further keeps iOS from starting, as Project Cascadia measured).
  * 1 = written, 0 = it was like that already, -1 = refused or failed. */
+static int change_entries(uint64_t data_bytes, uint64_t chunk);
+
 static int change_table(uint64_t data_bytes, uint64_t chunk)
 {
-	struct table *t = &table;
-	if (open_table(O_RDWR))
+	if (open_table(O_RDWR)) {
+		if (table.fd >= 0)
+			close(table.fd);
 		return -1;
+	}
+	/* Closed on every way out: the driver looks at the table again when the
+	 * last writer lets go of the disk. */
+	int done = change_entries(data_bytes, chunk);
+	close(table.fd);
+	if (done <= 0)
+		return done;
+	say("table: written");
+
+	/* The driver takes the change over on the next read inside a partition. */
+	int fd = open(SYSTEM, O_RDONLY);
+	if (fd >= 0) {
+		pread(fd, scratch, sizeof scratch, 0);
+		close(fd);
+	}
+	sync();
+	return 1;
+}
+
+static int change_entries(uint64_t data_bytes, uint64_t chunk)
+{
+	struct table *t = &table;
 	uint32_t used = 0;
 	for (uint32_t i = 0; i < t->entry_count; i++)
 		used += entry_used(i);
@@ -419,9 +445,21 @@ static int change_table(uint64_t data_bytes, uint64_t chunk)
 		say("table: Data's entry is no larger than that; nothing written");
 		return -1;
 	}
+	/* The driver's table has as many entries as the medium has partitions
+	 * (two on the iPhone 4s, measured). A third needs a longer table: four
+	 * entries, where the blocks before the first usable one hold them. */
+	uint32_t old_count = t->entry_count;
 	if (t->entry_count < 3) {
-		say("table: no room for a third entry; nothing written");
-		return -1;
+		uint32_t grown = 4, bytes = grown * t->entry_bytes;
+		uint64_t room = (le64(t->header + 40) - t->entries_lba) << t->block_shift;
+		if (bytes > t->entries_bytes || bytes > room) {
+			say("table: %u entries and no room for a third; nothing written", t->entry_count);
+			return -1;
+		}
+		memset(t->entries + old_count * t->entry_bytes, 0, bytes - old_count * t->entry_bytes);
+		t->entry_count = grown;
+		put32(t->header + 80, grown);
+		say("table: %u entries become %u", old_count, grown);
 	}
 
 	put64(data + 40, new_last);
@@ -440,8 +478,9 @@ static int change_table(uint64_t data_bytes, uint64_t chunk)
 	/* gptfdisk's order: the copy at the end first, then the table itself. */
 	uint8_t backup[MOST_BLOCK];
 	if (t->backup_lba > 1 && t->backup_lba < t->blocks && !read_blocks(t->fd, t->backup_lba, t->block_shift, backup, t->block_bytes) &&
-	    header_holds(backup, t->block_bytes) && le32(backup + 80) == t->entry_count && le32(backup + 84) == t->entry_bytes) {
+	    header_holds(backup, t->block_bytes) && le32(backup + 80) == old_count && le32(backup + 84) == t->entry_bytes) {
 		uint64_t backup_entries = le64(backup + 72);
+		put32(backup + 80, t->entry_count);
 		put32(backup + 88, checksum);
 		seal_header(backup);
 		if (write_blocks(t->fd, backup_entries, t->block_shift, t->entries, t->entries_bytes) ||
@@ -464,16 +503,7 @@ static int change_table(uint64_t data_bytes, uint64_t chunk)
 #ifndef HOST_TEST
 	ioctl(t->fd, DISK_SYNCHRONIZE);
 #endif
-	close(t->fd);
 	say("table: Data ends at block %llu, Linux %llu..%llu", (unsigned long long)new_last, (unsigned long long)(new_last + 1), (unsigned long long)last);
-
-	/* The driver takes the change over on the next read inside a partition. */
-	int fd = open(SYSTEM, O_RDONLY);
-	if (fd >= 0) {
-		pread(fd, scratch, sizeof scratch, 0);
-		close(fd);
-	}
-	sync();
 	return 1;
 }
 
