@@ -1290,6 +1290,12 @@ impl Executor {
         *self.data.lock().expect("data lock") = None;
     }
 
+    /// A test's release for the 32-bit boards, as if it had been read.
+    #[cfg(test)]
+    pub(crate) fn set_release_arm(&self, release: Release) {
+        *self.release_arm.lock().expect("release lock") = Some(release);
+    }
+
     /// Installs a local release build instead of the published one: its
     /// directory (with `index.toml`), or its `index.toml`. Files are read
     /// where they are and checked like downloads.

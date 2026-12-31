@@ -1814,7 +1814,19 @@ mod tests {
             eprintln!("orchard's data has no emmc.toml for tank yet");
             return;
         };
-        worker.start_emmc(&Account::default());
+        // A system to install, and its account.
+        worker.executor.set_release_arm(Release { base: "pacman".into(), no_account: false, access: crate::release::Access::Ssh, ..crate::demo::release("", true) });
+        let word = |text: &str| text.to_owned();
+        let account = Account { username: word("tablet"), password: word("correct horse 9"), password_again: word("correct horse 9"), pin: word("246813"), pin_again: word("246813"), pin_asked: true, ..Account::default() };
+        // Read, but not approved: refused before the backup starts.
+        let layout = emmc_layout(7_818_182_656);
+        worker.send_reading(layout.clone());
+        rx.try_iter().for_each(drop);
+        worker.start_emmc(&account);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::InstallRefusedUntouched(NOT_APPROVED.into())]);
+        // Approved as it was read.
+        worker.approval = worker.device.as_ref().map(|device| Approval { device: device.id.clone(), whole: None, place: Some(layout) });
+        worker.start_emmc(&account);
         let events: Vec<Event> = rx.try_iter().collect();
         assert_eq!(events.first(), Some(&Event::BackupProgress(0)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::InstallRefusedUntouched(_))), "{events:?}");
