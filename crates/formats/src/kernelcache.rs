@@ -570,6 +570,12 @@ pub fn aveh7_images<'a>(kc: &Kernelcache<'a>) -> Result<Vec<&'a [u8]>> {
     ave_images(kc, "com.apple.driver.AppleAVEH7", 4)
 }
 
+/// AppleAVEH8 video encoder firmware: the ARM image in AppleAVEH8's
+/// `__TEXT.__const` ("Zeus", for the A9), which ends as AppleAVEH7's do.
+pub fn aveh8_images<'a>(kc: &Kernelcache<'a>) -> Result<Vec<&'a [u8]>> {
+    ave_images(kc, "com.apple.driver.AppleAVEH8", 4)
+}
+
 fn ave_images<'a>(kc: &Kernelcache<'a>, bundle: &str, trailer: usize) -> Result<Vec<&'a [u8]>> {
     let own = kc.kext_or_merged(bundle)?;
     let sections = own.as_deref().unwrap_or(&kc.sections);
@@ -587,7 +593,7 @@ const AVE_MAX: usize = 4 << 20;
 /// Where constants go on behind an image (a merged kext, or AppleAVEH7's own
 /// `__TEXT.__const`), the image's end is not marked by the section. The known
 /// images end with `trailer` 0xff bytes, `trailer` bytes into a page of their
-/// own (8 for AVE2, 4 for AppleAVEH7), so every such end within [`AVE_MAX`]
+/// own (8 for AVE2, 4 for AppleAVEH7 and AppleAVEH8), so every such end within [`AVE_MAX`]
 /// is a candidate as well.
 fn ave_split(constant: &[u8], trailer: usize) -> Vec<&[u8]> {
     const SPIN: [u8; 4] = [0xfe, 0xff, 0xff, 0xea];
@@ -1140,6 +1146,21 @@ mod tests {
         let kc = Kernelcache::new(&fs).unwrap();
         assert!(aveh7_images(&kc).unwrap().contains(&image.as_slice()));
         assert!(ave2_images(&kc).is_err());
+        assert!(aveh8_images(&kc).is_err());
+
+        // The A9's AppleAVEH8, whose image ends the same way.
+        let fs_cmds = [
+            segment("__TEXT", BASE, 0, 0x5000, &[]),
+            entry(
+                "com.apple.driver.AppleAVEH8",
+                BASE + kext_at as u64,
+                kext_at,
+            ),
+        ];
+        put(&mut fs, 0, &header(macho::MH_FILESET, &fs_cmds));
+        let kc = Kernelcache::new(&fs).unwrap();
+        assert!(aveh8_images(&kc).unwrap().contains(&image.as_slice()));
+        assert!(aveh7_images(&kc).is_err());
     }
 
     #[test]

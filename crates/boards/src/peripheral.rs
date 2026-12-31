@@ -94,9 +94,12 @@ enum Step {
     /// A10/A11 video encoder firmware: the AVE2 image of AppleAVE2 whose hash
     /// is the output's.
     Ave2,
-    /// A8/A8X/A9 video encoder firmware: the ARM image of AppleAVEH7 whose
+    /// A8/A8X video encoder firmware: the ARM image of AppleAVEH7 whose
     /// hash is the output's.
     AveH7,
+    /// A9 video encoder firmware: the ARM image of AppleAVEH8 whose hash is
+    /// the output's.
+    AveH8,
     AgxG9p,
     AgxG9g,
     /// A11 GPU firmware, laid out as the A10's.
@@ -489,6 +492,11 @@ fn run(
             Step::AveH7 => pinned(
                 output,
                 kernelcache::aveh7_images(&Kernelcache::new(kernel(kernels, first, &data)?)?)?,
+                "video encoder firmware",
+            )?,
+            Step::AveH8 => pinned(
+                output,
+                kernelcache::aveh8_images(&Kernelcache::new(kernel(kernels, first, &data)?)?)?,
                 "video encoder firmware",
             )?,
             Step::AgxG9p => {
@@ -900,6 +908,7 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
         "vxd393-firmware-from-kernelcache@1" => (Step::Vxd393, &[]),
         "ave2-firmware-from-kernelcache@1" => (Step::Ave2, &[]),
         "aveh7-firmware-from-kernelcache@1" => (Step::AveH7, &[]),
+        "aveh8-firmware-from-kernelcache@1" => (Step::AveH8, &[]),
         "agx-g9p-firmware-from-kernelcache@1" => (Step::AgxG9p, &[]),
         "agx-g9g-firmware-from-kernelcache@1" => (Step::AgxG9g, &[]),
         "agx-g10p-firmware-from-kernelcache@1" => (Step::AgxG10p, &[]),
@@ -1179,6 +1188,7 @@ mod tests {
         for (name, expected) in [
             ("ave2-firmware-from-kernelcache@1", Step::Ave2),
             ("aveh7-firmware-from-kernelcache@1", Step::AveH7),
+            ("aveh8-firmware-from-kernelcache@1", Step::AveH8),
         ] {
             let plain = step(name, Some("kernelcache"), &[]);
             assert_eq!(parse(&plain, &recipe).unwrap(), Some(expected));
