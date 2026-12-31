@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard exec` works on a running install system, over the USB cable. It
+  ended with "Host key verification failed".
+- Where a system's release can't be loaded, `orchard install` says so and
+  offers to try again, instead of standing at "Reading the release".
+- A cable that loses contact for a moment while you choose a system no longer
+  leaves the install at "Starting your iPad".
 - `orchard install` goes step by step in the look of `orchard resize`, on
   every device and with every option: the device, the system, the storage,
   DFU mode and the account, answered while the device starts. On 64-bit
@@ -477,6 +483,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- "Use the whole iPad instead" also stands where the storage isn't prepared
+  yet, for an iPad whose storage can't be split.
 - The installer's run log no longer contains your Apple ID, its password or
   the code Apple sends, nor the system's password and PIN or iOS's root
   password: a log can be shared as it is.

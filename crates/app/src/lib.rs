@@ -1185,11 +1185,12 @@ impl Installer {
                     self.erase_shown = Some((layout.clone(), *approved));
                     self.erase_whole = device.whole_device.then(|| device.clone());
                 }
+                // Over the split screens, and where the storage isn't prepared.
+                if let (true, orchard_flow::State::ChooseSplit { layout, .. } | orchard_flow::State::NotPrepared { env: Some(layout), .. }) = (self.flow.confirming_whole, &self.flow.state) {
+                    self.whole_shown = Some((layout.clone(), self.flow.whole_approved));
+                }
                 if let orchard_flow::State::ChooseSplit { layout, approved, .. } = &self.flow.state {
                     self.split_erase_shown = Some((layout.clone(), *approved));
-                    if self.flow.confirming_whole {
-                        self.whole_shown = Some((layout.clone(), self.flow.whole_approved));
-                    }
                     if let Some((_, offer)) = layout.snapshot_offer() {
                         self.snapshot_shown = Some((layout.clone(), offer));
                     }
