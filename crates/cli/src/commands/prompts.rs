@@ -2261,8 +2261,15 @@ pub(crate) mod tests {
         for line in ["[driver]", "effect:", "a note for the log", "] ["] {
             assert!(!written.contains(line), "{line} is on the terminal:\n{shown:#?}");
         }
-        // They came the whole time, and are in the log.
-        assert!(logged.contains("effect: Fetch 0") && logged.matches("[driver]").count() > 100 && logged.contains("a note for the log 100"), "{logged}");
+        // They came the whole time, and are in the log: before the first
+        // question is answered and after the end. (Not how
+        // many: that is the computer's speed.)
+        let (before, rest) = logged.split_once("[shown] Version: Stable").unwrap_or_else(|| panic!("{logged}"));
+        let (during, after) = rest.split_once("[shown] Nothing was changed").unwrap_or_else(|| panic!("{logged}"));
+        for part in [before, after] {
+            assert!(part.contains("[driver] effect: Fetch") && part.contains("a note for the log"), "{logged}");
+        }
+        assert!(before.contains("effect: Fetch 0") && during.contains("[shown] Root password of iOS: (hidden)"), "{logged}");
         assert_eq!(shown, [
             "┌  orchard install",
             "│",
