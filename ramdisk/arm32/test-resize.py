@@ -50,6 +50,21 @@ def make(folder, data_blocks_fs, free_blocks, journal=True, third=None, count=4)
     return view, data, medium
 
 
+def ask(program, args, view, data, medium, requests):
+    """Report mode, then the requests as the computer sends them over the cable: the answers, as JSON."""
+    import json
+    env = dict(os.environ, ORCHARD_TEST_VIEW=view, ORCHARD_TEST_DATA=data, ORCHARD_TEST_MEDIUM=medium, ORCHARD_TEST_SYSTEM=data, ORCHARD_TEST_ARGS=args, ORCHARD_TEST_LINUX_NODE=view, ORCHARD_TEST_SERVE="1")
+    done = subprocess.run([program], env=env, input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True, text=True, timeout=60)
+    return [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+
+
+def entries_of(view):
+    with open(view, "rb") as f:
+        f.seek(2 * BLOCK)
+        raw = f.read(4 * 128)
+    return [raw[i:i + 128] for i in range(0, 512, 128)]
+
+
 def run(program, folder, args, view, data, medium, key_store=None):
     env = dict(os.environ, **({} if key_store is None else {"ORCHARD_TEST_KEY_STORE": key_store}), ORCHARD_TEST_VIEW=view, ORCHARD_TEST_DATA=data, ORCHARD_TEST_MEDIUM=medium, ORCHARD_TEST_SYSTEM=data, ORCHARD_TEST_ARGS=args, ORCHARD_TEST_LINUX_NODE=view)
     done = subprocess.run([program], env=env, capture_output=True, text=True, timeout=60)
@@ -161,6 +176,38 @@ def main(program):
         disks = make(folder, fs_blocks, fs_blocks - 200_000)
         code, out = run(program, folder, "rd=md0", *disks)
         case("the report names the key store", "key store: 2 groups" in out)
+
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        hello, first = ask(program, "rd=md0", *disks, [{"hello": {"token": "x", "protocol": 1}}, {"snapshot": {}}])
+        layout = first["ok"]["layout"]
+        kinds = [(p["id"], p["kind"], p["firstLBA"], p["lastLBA"]) for p in layout["partitions"]]
+        case("hello names protocol 1", hello["ok"]["protocol"] == 1)
+        case("the storage report has Data where the container stands", kinds == [("p1", "other", SYSTEM_FIRST, DATA_FIRST - 1), ("p2", "apfs", DATA_FIRST, DATA_LAST)] and layout["backingPartitionID"] == "p2" and layout["sectorSize"] == BLOCK and layout["lastUsableLBA"] == DATA_LAST + 3)
+        used = 200_000 * BLOCK
+        least = used + used // 8 + (256 << 20)
+        case("it gives Data's size, what is used and the least it can be", layout["containerBytes"] == full and layout["allocatedBytes"] == used and layout["minimumContainerBytes"] == -(-least // CHUNK) * CHUNK and first["ok"]["operation"] is None)
+
+        answers = ask(program, "rd=md0", *disks, [{"hello": {"token": "x", "protocol": 1}}, {"split": {"apfs_bytes": three, "revision": "wrong", "replacing": []}},
+                                               {"split": {"apfs_bytes": 4096, "revision": layout["revision"], "replacing": []}}])
+        case("a split for another state of the storage is refused", answers[1]["error"]["message"] == "Storage changed." and answers[2]["error"]["message"].startswith("iOS cannot be resized") and entries_of(disks[0])[2] == bytes(128))
+
+        answers = ask(program, "rd=md0", *disks, [{"hello": {"token": "x", "protocol": 1}}, {"split": {"apfs_bytes": three, "revision": layout["revision"], "replacing": []}}, {"snapshot": {}}])
+        after = answers[2]["ok"]
+        kinds = [(p["id"], p["kind"]) for p in after["layout"]["partitions"]]
+        data_entry = after["layout"]["partitions"][1]
+        case("a split over the cable shrinks Data and makes the Linux partition", answers[1] == {"ok": {}} and kinds == [("p1", "other"), ("p2", "apfs"), ("p3", "linux")] and (data_entry["lastLBA"] - data_entry["firstLBA"] + 1) * BLOCK == three and after["layout"]["containerBytes"] == three)
+        case("the operation ends completed at the size asked", after["operation"]["status"] == "completed" and after["operation"]["plan"]["targetBytes"] == three and after["operation"]["observedCapacityBytes"] == three)
+
+        smaller = three - (512 << 20)
+        answers = ask(program, "rd=md0", *disks, [{"hello": {"token": "x", "protocol": 1}}, {"split": {"apfs_bytes": smaller, "revision": after["layout"]["revision"], "replacing": ["p3"]}}, {"snapshot": {}}])
+        again = answers[2]["ok"]["layout"]
+        data_entry, linux_entry = again["partitions"][1], again["partitions"][2]
+        case("another size with Linux there: one Linux partition behind the new Data", len(again["partitions"]) == 3 and (data_entry["lastLBA"] - data_entry["firstLBA"] + 1) * BLOCK == smaller and linux_entry["firstLBA"] == data_entry["lastLBA"] + 1 and linux_entry["lastLBA"] == DATA_LAST)
+
+        answers = ask(program, "rd=md0", *disks, [{"hello": {"token": "x", "protocol": 1}}, {"split": {"apfs_bytes": full, "revision": again["revision"], "replacing": ["p3"]}}, {"snapshot": {}}])
+        back = answers[2]["ok"]["layout"]
+        case("the whole room gives everything back", len(back["partitions"]) == 2 and back["partitions"][1]["lastLBA"] == DATA_LAST and back["containerBytes"] == full)
 
     refusals = [
         ("too little room for what is used", dict(free=100_000), three, "at least"),

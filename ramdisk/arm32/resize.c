@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -79,9 +80,20 @@ static const char *test_path(const char *name, const char *otherwise)
 #define MOUNTED "/mnt2"
 #define LOG_FILE MOUNTED "/mobile/Media/orchard-resize.log"
 
-/* What the report says, kept for the log file. */
-static char kept[16384];
-static size_t kept_bytes;
+/* What the report says, and how a resize asked over the cable stands. In
+ * memory shared with the processes forked later: the one that answers the
+ * computer reads what the one that works writes. */
+#define KEPT_MOST 32768
+struct shared {
+	size_t kept_bytes;
+	char kept[KEPT_MOST];
+	int status;             /* 0 none, 1 running, 2 completed, 3 failed */
+	uint32_t percent;       /* the kernel's own progress of a shrink */
+	uint64_t target, before;
+};
+static struct shared unshared, *sh = &unshared;
+#define kept (sh->kept)
+#define kept_bytes (sh->kept_bytes)
 static int screen = 1;
 
 static void say(const char *format, ...)
@@ -825,6 +837,7 @@ static pid_t watch_shrink(void)
 		uint32_t progress = 0;
 		if (!fsctl(MOUNTED, HFS_RESIZE_PROGRESS, &progress, 0) && progress != last) {
 			say("shrinking: %u%%", progress);
+			sh->percent = progress;
 			last = progress;
 		}
 	}
@@ -939,6 +952,44 @@ static void try_mount(void)
 	unmount_data();
 }
 
+/* One resize: `asked` is a size in bytes for Data, or "all" for everything
+ * back to iOS. 0 = done, -1 = stopped, 1 = nothing to work with. */
+static int resize_as(const char *asked, int with_table)
+{
+	uint64_t chunk = chunk_bytes(0);
+	struct volume before;
+	if (!chunk || read_volume(DATA, &before))
+		return 1;
+	uint64_t target;
+	int done;
+	sh->before = before.bytes;
+	if (!strncmp(asked, "all", 3) && (!asked[3] || asked[3] == ' ')) {
+		/* Back to iOS: the table first, the file system can only grow into
+		 * a partition that is larger already. */
+		done = change_table(0, chunk);
+		target = done < 0 ? before.bytes : returned_bytes();
+		if (!target)
+			done = -1;
+		sh->target = target;
+		if (done >= 0)
+			done = shrink(target, &before, 1);
+	} else {
+		target = strtoull(asked, 0, 10);
+		target = (target + chunk - 1) & ~(chunk - 1);
+		if (!target)
+			return 1;
+		sh->target = target;
+		done = shrink(target, &before, 0);
+		if (!done && with_table) {
+			done = change_table(target, chunk);
+			if (done >= 0)
+				done = check_table(target);
+		}
+	}
+	say(done ? "STOPPED: see above" : "DONE: Data is %u MB", megabytes(target));
+	return done ? -1 : 0;
+}
+
 /* ---- The computer, over the cable ----
  * As the 64-bit ramdisk program does it (ramdisk/orchard-ramdisk.c): 127.0.0.1
  * on lo0, the USB multiplexer's interface from the system's own
@@ -1023,6 +1074,8 @@ static void ecid_text(char *out, size_t most)
 	IOObjectRelease(chosen);
 }
 
+#endif
+
 static void send_all(int fd, const char *text, size_t count)
 {
 	while (count) {
@@ -1034,10 +1087,157 @@ static void send_all(int fd, const char *text, size_t count)
 	}
 }
 
-static void serve(int fd)
+/* The storage as the computer's resize reads it from the 64-bit program
+ * (crates/runtime/src/companion.rs, StorageLayout): Data stands where the
+ * APFS container stands there. 0 where the disks can't be read. */
+static char revision[20];
+
+static size_t layout_json(char *out, size_t room)
 {
-	static char line[4096], out[2 * sizeof kept + 256];
+	struct volume data;
+	uint64_t chunk = chunk_bytes(0);
+	if (!chunk || read_volume(DATA, &data) || open_table(O_RDONLY))
+		return 0;
+	close(table.fd);
+	struct table *t = &table;
+	char machine[32] = "unknown";
+	size_t length = sizeof machine;
+	sysctlbyname("hw.machine", machine, &length, 0, 0);
+	snprintf(revision, sizeof revision, "%08x%08x", le32(t->header + 16), le32(t->header + 88));
+	uint64_t least = data.used_bytes + (data.used_bytes >> 3) + (256u << 20);
+	least = (least + chunk - 1) & ~(chunk - 1);
+	size_t n = snprintf(out, room, "{\"revision\":\"%s\",\"diskID\":\"lwvm\",\"diskName\":\"disk0s1\",\"deviceName\":\"%s\","
+	                    "\"sectorSize\":%u,\"totalBlocks\":%llu,\"firstUsableLBA\":%llu,\"lastUsableLBA\":%llu,\"chunkBytes\":%llu,\"partitions\":[",
+	                    revision, machine, t->block_bytes, (unsigned long long)t->blocks, (unsigned long long)le64(t->header + 40),
+	                    (unsigned long long)le64(t->header + 48), (unsigned long long)chunk);
+	for (uint32_t i = 0, shown = 0; i < t->entry_count && n < room; i++) {
+		if (!entry_used(i))
+			continue;
+		const uint8_t *e = entry(i);
+		char name[37];
+		int c = 0;
+		for (; c < 36 && e[56 + 2 * c]; c++)
+			name[c] = e[56 + 2 * c] >= 0x20 && e[56 + 2 * c] < 0x7f && e[56 + 2 * c] != '"' && e[56 + 2 * c] != '\\' && !e[57 + 2 * c] ? e[56 + 2 * c] : '?';
+		name[c] = 0;
+		int hfs = !memcmp(e, HFS_TYPE, 16);
+		n += snprintf(out + n, room - n, "%s{\"id\":\"p%u\",\"name\":\"%s\",\"bsdName\":\"disk0s1s%u\",\"kind\":\"%s\","
+		              "\"firstLBA\":%llu,\"lastLBA\":%llu,\"typeGUID\":\"%08x\",\"contents\":\"%s\"}",
+		              shown++ ? "," : "", i + 1, name, i + 1, i == 1 && hfs ? "apfs" : i >= 2 && !hfs ? "linux" : "other",
+		              (unsigned long long)le64(e + 32), (unsigned long long)le64(e + 40), le32(e), hfs ? "HFS+" : "");
+	}
+	if (n < room)
+		n += snprintf(out + n, room - n, "],\"containerID\":\"data\",\"backingPartitionID\":\"p2\",\"containerBytes\":%llu,"
+		              "\"allocatedBytes\":%llu,\"minimumContainerBytes\":%llu,\"growthSupported\":true,\"issue\":null}",
+		              (unsigned long long)data.bytes, (unsigned long long)data.used_bytes, (unsigned long long)least);
+	return n < room ? n : 0;
+}
+
+static size_t operation_json(char *out, size_t room)
+{
+	static const char *const names[] = { "", "running", "completed", "failed" };
+	if (!sh->status)
+		return snprintf(out, room, "null");
+	/* How far, in bytes: the kernel says a percent of the blocks it moves.
+	 * 41/4096 stands for 1/100 (no division here). */
+	uint64_t gone = sh->before > sh->target ? ((sh->before - sh->target) >> 12) * 41 * sh->percent : 0;
+	uint64_t observed = sh->status == 2 ? sh->target : sh->before - gone;
+	return snprintf(out, room, "{\"id\":\"ramdisk\",\"status\":\"%s\",\"message\":null,\"plan\":{\"targetBytes\":%llu,"
+	                "\"before\":{\"containerBytes\":%llu}},\"observedCapacityBytes\":%llu,\"apfsStep\":{\"targetBytes\":%llu}}",
+	                names[sh->status], (unsigned long long)sh->target, (unsigned long long)sh->before,
+	                (unsigned long long)observed, (unsigned long long)sh->target);
+}
+
+/* The computer's key for requests that change the storage: it writes 64
+ * characters behind the mark before it sends the program. A program nobody
+ * wrote one into takes any hello (a build run by hand). */
+static volatile const char token_slot[] = "ORCHARD-TOKEN=0000000000000000000000000000000000000000000000000000000000000000";
+
+static int token_fits(const char *line)
+{
+	const volatile char *token = token_slot + 14;
+	int set = 0;
+	for (int i = 0; i < 64; i++)
+		set |= token[i] != '0';
+	if (!set)
+		return 1;
+	const char *given = strstr(line, "\"token\"");
+	given = given ? strchr(given + 7, '"') : 0;
+	if (!given)
+		return 0;
+	for (int i = 0; i < 64; i++)
+		if (given[1 + i] != token[i])
+			return 0;
+	return given[65] == '"';
+}
+
+/* {"split": {"apfs_bytes": N, "revision": "…", "replacing": […]}}: Data
+ * becomes N bytes and the rest behind it one Linux partition; N of the
+ * whole room gives everything back. The work runs in its own process. */
+static const char *split_start(const char *line)
+{
+	static char size[24];
+	const char *bytes = strstr(line, "\"apfs_bytes\""), *given = strstr(line, "\"revision\"");
+	struct volume data;
+	uint64_t chunk = chunk_bytes(0);
+	static char scrap[8192];
+	if (sh->status == 1)
+		return "A split is running.";
+	if (!layout_json(scrap, sizeof scrap) || read_volume(DATA, &data) || !chunk)
+		return "The storage can't be read.";
+	given = given ? strchr(given + 10, '"') : 0;
+	if (!given || strncmp(given + 1, revision, strlen(revision)) || given[1 + strlen(revision)] != '"')
+		return "Storage changed.";
+	bytes = bytes ? strchr(bytes, ':') : 0;
+	uint64_t asked = bytes ? strtoull(bytes + 1, 0, 10) : 0;
+	const uint8_t *entry2 = entry(1);
+	uint64_t first = le64(entry2 + 32), end = le64(entry2 + 40);
+	uint32_t behind = 0;
+	for (uint32_t i = 2; i < table.entry_count; i++) {
+		if (entry_used(i)) {
+			behind++;
+			if (le64(entry(i) + 40) > end)
+				end = le64(entry(i) + 40);
+		}
+	}
+	uint64_t room = (end - first + 1) << table.block_shift;
+	uint64_t least = data.used_bytes + (data.used_bytes >> 3) + (256u << 20);
+	if (!asked || asked > room || asked < least)
+		return "iOS cannot be resized to that size.";
+	/* The last chunk of the room need not be whole: within it means all. */
+	int all = asked + chunk > room;
+	asked = (asked + chunk - 1) & ~(chunk - 1);
+	snprintf(size, sizeof size, "%llu", (unsigned long long)asked);
+	sh->status = 1;
+	sh->percent = 0;
+	sh->before = data.bytes;
+	sh->target = all ? room : asked;
+	pid_t child = fork();
+	if (child < 0) {
+		sh->status = 0;
+		return "The work could not be started.";
+	}
+	if (child == 0) {
+		int done = 0;
+		/* Partitions behind Data go back first: one Linux partition is
+		 * then made anew behind the Data asked for. */
+		if (behind)
+			done = resize_as("all", 1);
+		if (!done && !all)
+			done = resize_as(size, 1);
+		sh->status = done ? 3 : 2;
+		_exit(0);
+	}
+#ifdef HOST_TEST
+	waitpid(child, 0, 0);
+#endif
+	return 0;
+}
+
+static void serve(int fd, int to)
+{
+	static char line[4096], out[2 * KEPT_MOST + 4096];
 	size_t length = 0;
+	int allowed = 0;
 	for (;;) {
 		char *end = memchr(line, '\n', length);
 		if (!end) {
@@ -1052,15 +1252,33 @@ static void serve(int fd)
 		name = name ? name + 1 : "";
 		size_t n = 0;
 		int hello = !strncmp(name, "hello\"", 6);
+		if (hello)
+			allowed = token_fits(line);
 		if (hello || !strncmp(name, "status\"", 7)) {
-			/* The computer says hello first. Its token is not checked yet:
-			 * nothing asked over the cable changes the storage. */
-			char id[32], machine[32] = "unknown";
+			/* The computer says hello first, with its key: only with the
+			 * right one does a later request change the storage. */
+			char id[32] = "", machine[32] = "unknown";
 			size_t room = sizeof machine;
+#ifndef HOST_TEST
 			ecid_text(id, sizeof id);
+#endif
 			sysctlbyname("hw.machine", machine, &room, 0, 0);
 			n = snprintf(out, sizeof out, "{\"ok\":{%s\"ramdisk\":true,\"ecid\":\"%s\",\"machine\":\"%s\",\"operation\":{}}}\n",
 			             hello ? "\"protocol\":1," : "", id, machine);
+		} else if (!strncmp(name, "snapshot\"", 9)) {
+			n = snprintf(out, sizeof out, "{\"ok\":{\"layout\":");
+			size_t layout = layout_json(out + n, sizeof out - n - 2048);
+			if (layout) {
+				n += layout;
+				n += snprintf(out + n, sizeof out - n, ",\"operation\":");
+				n += operation_json(out + n, sizeof out - n);
+				n += snprintf(out + n, sizeof out - n, "}}\n");
+			} else {
+				n = snprintf(out, sizeof out, "{\"error\":{\"message\":\"The storage can't be read.\"}}\n");
+			}
+		} else if (!strncmp(name, "split\"", 6)) {
+			const char *why = allowed ? split_start(line) : "This computer did not start the ramdisk.";
+			n = why ? snprintf(out, sizeof out, "{\"error\":{\"message\":\"%s\"}}\n", why) : snprintf(out, sizeof out, "{\"ok\":{}}\n");
 		} else if (!strncmp(name, "ping\"", 5)) {
 			n = snprintf(out, sizeof out, "{\"ok\":{}}\n");
 		} else if (!strncmp(name, "log\"", 4)) {
@@ -1078,20 +1296,27 @@ static void serve(int fd)
 				}
 			}
 			n += snprintf(out + n, sizeof out - n, "\"}}\n");
+		} else if (!strncmp(name, "restart\"", 8) && sh->status == 1) {
+			n = snprintf(out, sizeof out, "{\"error\":{\"message\":\"A split is running.\"}}\n");
 		} else if (!strncmp(name, "restart\"", 8)) {
-			send_all(fd, "{\"ok\":{}}\n", 10);
+			send_all(to, "{\"ok\":{}}\n", 10);
 			say("restarting (asked over the cable)");
+#ifdef HOST_TEST
+			exit(0);
+#else
 			sync();
 			reboot(0);
+#endif
 		} else {
 			n = snprintf(out, sizeof out, "{\"error\":{\"message\":\"This ramdisk does not know that request.\"}}\n");
 		}
-		send_all(fd, out, n);
+		send_all(to, out, n);
 		length -= end + 1 - line;
 		memmove(line, end + 1, length);
 	}
 }
 
+#ifndef HOST_TEST
 static void serve_computer(void)
 {
 	loopback_up();
@@ -1112,7 +1337,7 @@ static void serve_computer(void)
 			sleep(60);
 			continue;
 		}
-		serve(c);
+		serve(c, c);
 		close(c);
 	}
 }
@@ -1121,6 +1346,8 @@ static void serve_computer(void)
 static void leave(int ran)
 {
 #ifdef HOST_TEST
+	if (getenv("ORCHARD_TEST_SERVE"))
+		serve(0, 1);
 	exit(ran ? 0 : 1);
 #else
 	/* Never restart by itself: the screen is the only report on a device
@@ -1134,6 +1361,9 @@ static void leave(int ran)
 
 int main(void)
 {
+	void *memory = mmap(0, sizeof *sh, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+	if (memory != MAP_FAILED)
+		sh = memory;
 #ifndef HOST_TEST
 	int console = open("/dev/console", O_WRONLY);
 	if (console >= 0)
@@ -1151,34 +1381,9 @@ int main(void)
 		leave(0);
 	}
 
-	uint64_t chunk = chunk_bytes(0);
-	struct volume before;
-	if (!chunk || read_volume(DATA, &before))
+	int done = resize_as(asked, !(with_table && with_table[0] == '0'));
+	if (done > 0)
 		leave(0);
-	uint64_t target;
-	int done;
-	if (!strncmp(asked, "all", 3) && (!asked[3] || asked[3] == ' ')) {
-		/* Back to iOS: the table first, the file system can only grow into
-		 * a partition that is larger already. */
-		done = change_table(0, chunk);
-		target = done < 0 ? before.bytes : returned_bytes();
-		if (!target)
-			done = -1;
-		if (done >= 0)
-			done = shrink(target, &before, 1);
-	} else {
-		target = strtoull(asked, 0, 10);
-		target = (target + chunk - 1) & ~(chunk - 1);
-		if (!target)
-			leave(0);
-		done = shrink(target, &before, 0);
-		if (!done && !(with_table && with_table[0] == '0')) {
-			done = change_table(target, chunk);
-			if (done >= 0)
-				done = check_table(target);
-		}
-	}
-	say(done ? "STOPPED: see above" : "DONE: Data is %u MB", megabytes(target));
 	if (!mount_data(0)) {
 		keep_log();
 		unmount_data();
@@ -1186,3 +1391,4 @@ int main(void)
 	leave(1);
 	return 0;
 }
+
