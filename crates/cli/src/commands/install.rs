@@ -5451,6 +5451,7 @@ mod tests {
 
     #[test]
     fn a_round_in_ios_waits_for_enter_and_takes_dfu_mode_by_hand_meanwhile() {
+        orchard_flow::set_device_model_here(orchard_flow::Model::IpadHome);
         use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
         let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None, whole_device: false };
         let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }, ..Flow::new() };
@@ -6175,6 +6176,7 @@ channels = [{ name = "stable" }]
     /// The same through the run's loop: flows as the driver sends them.
     #[test]
     fn the_using_notice_stands_once_on_the_terminal() {
+        orchard_flow::set_device_model_here(orchard_flow::Model::IpadHome);
         let screen = Screen::default();
         let mut out = Out { term: Term::wide(Box::new(screen.clone()), Some(80)), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "install", "omarchy-a"]).unwrap();
@@ -6377,6 +6379,7 @@ channels = [{ name = "stable" }]
     /// lines say Apple's restore system.
     #[test]
     fn the_ramdisk_route_says_what_runs_on_the_device() {
+        orchard_flow::set_device_model_here(orchard_flow::Model::IpadHome);
         use orchard_flow::Helper;
         assert_eq!(running_said(Some(Helper::Ramdisk)), "Your iPad runs Apple's restore system with the installer's program");
         assert_eq!(starting_said(Some(Helper::Ramdisk)), ("Starting Apple's restore system on your iPad", "a few minutes"));

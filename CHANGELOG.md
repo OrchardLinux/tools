@@ -237,6 +237,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   and 13, and `--access dopamine` on Linux or with `--xtool`) uses xtool
   2.0.0-beta.6, which ends Apple's -29004 "possible environment mismatch"
   and -20970 errors. If you signed in to xtool before, sign in again.
+- An install can copy a phone's own firmware from an iOS before APFS (the
+  iPhone 5's modem files), where the board's recipe lists it.
 - `orchard resize` is one guided command with a new look: it asks for the
   device, the access method and the size, and shows the whole storage, with
   what is erased, before anything is changed. The last question has a way

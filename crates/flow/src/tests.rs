@@ -7636,3 +7636,15 @@ fn a_silent_device_is_reconnected_once_each_time_it_is_given_up_on() {
     let (kept, _) = step(app, asks(), Event::SetOptions(Options::default()));
     assert!(kept.options.reconnects, "the program's, whatever the Options say");
 }
+
+/// A thread with words of its own keeps them: another thread's flow doesn't
+/// change them, and its own flow doesn't change another's.
+#[test]
+fn a_threads_own_device_words_stay_its_own() {
+    crate::set_device_model_here(Model::IpadHome);
+    std::thread::spawn(|| crate::set_device_model(Model::FireTvStick)).join().unwrap();
+    assert_eq!(crate::device_word(), "iPad");
+    crate::set_device_model(Model::Ipod);
+    assert_eq!(crate::device_word(), "iPod touch");
+    std::thread::spawn(|| assert_ne!(crate::device_word(), "iPod touch")).join().unwrap();
+}
