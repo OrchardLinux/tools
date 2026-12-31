@@ -142,20 +142,20 @@ pub fn ssh_access(global: &Global, user: Option<&str>) -> Result<Output> {
     orchard_runtime::ssh_keys::installed(&cache, &user, target.device.identity.unit.as_deref())?;
     // Plain ssh by the device's short name (and the address, for one device).
     let name = match target.device.identity.unit.as_deref() {
-        Some(unit) => Some(orchard_runtime::ssh_config::add(&cache, unit, &device_model(global, &target.device), &user)?),
+        Some(unit) => Some(orchard_runtime::ssh_config::add(&cache, unit, &device_model(global, &target.device), &user, false)?),
         None => None,
     };
     Ok(Access { user, keys: keys.len(), name }.into())
 }
 
-/// The device's model (`iPad7,5`) from the board data, for its ssh name.
+/// The device's model (`iPad 6 (Wi-Fi)`) from the board data, for its ssh name.
 fn device_model(global: &Global, device: &orchard_usb::Device) -> String {
-    let product = device.identity.board.as_deref().and_then(|board| {
+    let name = device.identity.board.as_deref().and_then(|board| {
         let store = Store::open(global.cache.as_deref()).ok()?;
         let data = orchard_boards::data::board_data::existing(global.data.as_deref(), &store)?;
-        orchard_boards::catalog::Catalog::open(&data).ok()?.board(board).ok()?.products.into_iter().next()
+        orchard_boards::catalog::Catalog::open(&data).ok()?.board(board).ok().map(|board| board.display_name)
     });
-    product.unwrap_or_default()
+    name.unwrap_or_default()
 }
 
 #[derive(Serialize)]
