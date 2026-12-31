@@ -13,6 +13,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- While the files that start the device download, the install says
+  "Downloading boot files", in the terminal and the window.
 - An installed system's `ssh` name is its device's model: `ssh iphone-6s`,
   and `iphone-6s-2` for a second one, in place of `iphone` and `iphone-2`.
   A device that has a name keeps it until the next install on it.
