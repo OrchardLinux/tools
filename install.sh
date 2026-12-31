@@ -22,7 +22,7 @@
 #   sh -s -- --system ID        then install that system (a distribution's
 #                               install.sh passes it): in the window, or with
 #                               --cli in this terminal
-#   sh -s -- --channel stable|edge  with --system: which of its builds
+#   sh -s -- --channel NAME   with --system: which of its channels
 set -eu
 BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/latest/download}
 bin=${ORCHARD_BIN:-$HOME/.local/bin}
@@ -35,7 +35,7 @@ channel=
 
 say() { printf '%s\n' "$*"; }
 fail() { say "$*" >&2; exit 1; }
-usage="(--dev, --cli, --system ID, --channel stable|edge)"
+usage="(--dev, --cli, --system ID, --channel NAME)"
 while [ $# -gt 0 ]; do
     case "$1" in
         --dev) dev=1; BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/download/dev} ;;
@@ -44,15 +44,15 @@ while [ $# -gt 0 ]; do
         --window) ;;
         --system) [ $# -gt 1 ] || fail "--system needs a system's name."; system=$2; shift ;;
         --system=*) system=${1#--system=} ;;
-        --channel) [ $# -gt 1 ] || fail "--channel needs stable or edge."; channel=$2; shift ;;
+        --channel) [ $# -gt 1 ] || fail "--channel needs a name."; channel=$2; shift ;;
         --channel=*) channel=${1#--channel=} ;;
         *) fail "Unknown option $1 $usage." ;;
     esac
     shift
 done
+# The system names its channels; the installer knows which it has.
 case "$channel" in
-    ""|stable|dev|edge) ;;
-    *) fail "--channel takes stable or edge, not $channel." ;;
+    *[!a-z0-9.-]*) fail "--channel takes a channel's name, not $channel." ;;
 esac
 
 os=$(uname -s)

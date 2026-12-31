@@ -59,9 +59,54 @@ pub fn count(bytes: usize) {
     DOWNLOADED.fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
+/// Whether what is read is still needed: asked about every [`TICK`] while a
+/// read is under way, on whichever thread reads.
+pub type Go = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a read says that ended because nobody needs it any more.
+pub const STOPPED: &str = "stopped: no longer needed";
+
+thread_local! {
+    /// The predicate the remote files this thread opens take ([`while_needed`]).
+    static NEEDED: std::cell::RefCell<Option<Go>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with every remote file this thread opens in it stoppable:
+/// its reads end within a moment of `go` saying no (also the reads of its
+/// forks on other threads), with an error [`stopped`] knows. What a caller
+/// stored of earlier reads stays. Downloads into a file have their own
+/// predicate (`download`, `orchard_cache::pinned`); this one is for the
+/// reads that had none: members of a remote archive, ranges of a firmware.
+pub fn while_needed<T>(go: Go, work: impl FnOnce() -> T) -> T {
+    struct Back(Option<Go>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NEEDED.with(|needed| *needed.borrow_mut() = self.0.take());
+        }
+    }
+    let _back = Back(NEEDED.with(|needed| needed.borrow_mut().replace(go)));
+    work()
+}
+
+/// Whether `error` is a read that ended because nobody needed it any more.
+pub fn stopped(error: &Error) -> bool {
+    error.code == Code::Io && error.to_string().contains(STOPPED)
+}
+
+fn no_longer_needed() -> Error {
+    Error::new(Code::Io, STOPPED)
+}
+
+/// This thread's predicate, for a file it opens now.
+fn needed_here() -> Option<Go> {
+    NEEDED.with(|needed| needed.borrow().clone())
+}
+
 /// A remote file. The caller knows its size from the catalog, so the
 /// server's idea of the size is checked, not trusted.
 pub struct Http {
+    /// Whether its reads are still needed ([`while_needed`]); None: always.
+    go: Option<Go>,
     agent: ureq::Agent,
     /// The address as given.
     url: String,
@@ -89,13 +134,25 @@ struct Notes {
     more: usize,
 }
 
+/// How a download asks for its file.
+enum Asked<'a> {
+    /// In ranges, several at once. It hears how far the file is complete in
+    /// order each time that grows, and the hash of those bytes.
+    Ranges(&'a mut dyn FnMut(u64, &Sha256)),
+    /// Whole, in one request.
+    One,
+}
+
 /// How many of a download's retried ranges the run log names.
 const NOTES: usize = 8;
 
 impl Http {
     /// `timeout` bounds connecting, the response headers and each body read.
+    #[track_caller]
     pub fn new(url: &str, size: u64, timeout: Duration) -> Result<Http> {
+        crate::guard::refuse(&format!("reading {url}"))?;
         Ok(Http {
+            go: needed_here(),
             agent: agent(url, timeout)?,
             url: url.into(),
             target: Mutex::new(url.into()),
@@ -109,10 +166,18 @@ impl Http {
 
     /// Opens a remote file whose size is not known in advance, asking the
     /// server for it. Its redirect is resolved on the way.
+    #[track_caller]
     pub fn probe(url: &str, timeout: Duration) -> Result<Http> {
+        crate::guard::refuse(&format!("reading {url}"))?;
+        // Nothing is asked of a server for a file nobody needs.
+        let go = needed_here();
+        if go.as_ref().is_some_and(|go| !go()) {
+            return Err(no_longer_needed());
+        }
         let agent = agent(url, timeout)?;
         let (target, size) = first_byte(&agent, url)?;
         Ok(Http {
+            go,
             agent,
             url: url.into(),
             target: Mutex::new(target),
@@ -140,7 +205,24 @@ impl Http {
         progress: &mut dyn FnMut(u64),
         go: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        self.fill(file, from, hash, progress, go, false)
+        self.fill(file, from, hash, progress, go, Asked::Ranges(&mut |_, _| {}))
+    }
+
+    /// [`Http::download`], telling `mark` how far the file is complete in
+    /// order each time that grows, with the hash of exactly those bytes as
+    /// they were read back from the file. The cut at the end only happens
+    /// when this returns: a caller that notes what `mark` hears can go on
+    /// from there after a process that was killed.
+    pub fn download_marking(
+        &self,
+        file: &File,
+        from: u64,
+        hash: &mut Sha256,
+        progress: &mut dyn FnMut(u64),
+        go: &dyn Fn() -> bool,
+        mark: &mut dyn FnMut(u64, &Sha256),
+    ) -> Result<bool> {
+        self.fill(file, from, hash, progress, go, Asked::Ranges(mark))
     }
 
     /// The same from the start of the file, as one request over one
@@ -154,7 +236,7 @@ impl Http {
         progress: &mut dyn FnMut(u64),
         go: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        self.fill(file, 0, hash, progress, go, true)
+        self.fill(file, 0, hash, progress, go, Asked::One)
     }
 
     /// The ranges that were asked for again since this was last read, for
@@ -185,8 +267,9 @@ impl Http {
         hash: &mut Sha256,
         progress: &mut dyn FnMut(u64),
         go: &dyn Fn() -> bool,
-        one: bool,
+        mut asked: Asked,
     ) -> Result<bool> {
+        let one = matches!(asked, Asked::One);
         file.set_len(self.size)?;
         let mut buffer = vec![0u8; 1 << 20];
         let mut hashed = from;
@@ -204,6 +287,9 @@ impl Http {
                     at += n as u64;
                 }
                 hashed = end;
+                if let Asked::Ranges(mark) = &mut asked {
+                    mark(end, hash);
+                }
                 Ok(())
             },
             &mut |received| progress(from + received),
@@ -698,7 +784,9 @@ fn parts(body: &[u8], boundary: &str, ranges: &[(u64, usize)], size: u64) -> Res
         .ok_or_else(|| bad("multipart range response misses a range"))
 }
 
+#[track_caller]
 pub fn agent(url: &str, timeout: Duration) -> Result<ureq::Agent> {
+    crate::guard::refuse(&format!("reading {url}"))?;
     // The tests serve files over plain HTTP from this machine.
     let local_test = cfg!(test) && url.starts_with("http://127.0.0.1:");
     if !url.starts_with("https://") && !local_test {
@@ -728,13 +816,17 @@ impl Source for Http {
             base: offset,
             bytes: Mutex::new(vec![0; len]),
         };
-        self.ranges(offset, offset + len as u64, false, &memory, &mut |_, _| Ok(()), &mut |_| {}, &|| true)?;
+        let go = || self.go.as_ref().is_none_or(|go| go());
+        if !go() || !self.ranges(offset, offset + len as u64, false, &memory, &mut |_, _| Ok(()), &mut |_| {}, &go)? {
+            return Err(no_longer_needed());
+        }
         Ok(memory.bytes.into_inner().expect("memory lock"))
     }
 
     /// The same file over the same pool of connections.
     fn fork(&self) -> Option<Box<dyn Source + Send>> {
         Some(Box::new(Http {
+            go: self.go.clone(),
             agent: self.agent.clone(),
             url: self.url.clone(),
             target: Mutex::new(self.target.lock().expect("target lock").clone()),
@@ -760,6 +852,9 @@ impl Source for Http {
         }
         let mut out = Vec::with_capacity(ranges.len());
         for batch in ranges.chunks(MAX_RANGES) {
+            if self.go.as_ref().is_some_and(|go| !go()) {
+                return Err(no_longer_needed());
+            }
             if batch.len() == 1 || self.multipart == Some(false) {
                 for &(offset, len) in batch {
                     out.push(self.fetch(offset, len)?);
@@ -992,11 +1087,13 @@ mod tests {
         /// Closes the connection after this much of the body.
         cut: Option<usize>,
         delay: Duration,
+        /// A slow line: the body in pieces of 64 KiB, this long apart.
+        trickle: Duration,
     }
 
     impl Answer {
         fn status(status: u16) -> Answer {
-            Answer { status, headers: vec![], body: vec![], cut: None, delay: Duration::ZERO }
+            Answer { status, headers: vec![], body: vec![], cut: None, delay: Duration::ZERO, trickle: Duration::ZERO }
         }
 
         /// A range of `data`, as a server that supports ranges sends it.
@@ -1010,6 +1107,7 @@ mod tests {
                 body: data[first as usize..=last as usize].to_vec(),
                 cut: None,
                 delay: Duration::ZERO,
+                trickle: Duration::ZERO,
             }
         }
     }
@@ -1049,7 +1147,17 @@ mod tests {
                     }
                     head += "\r\n";
                     let body = &a.body[..a.cut.unwrap_or(a.body.len())];
-                    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body));
+                    if a.trickle.is_zero() {
+                        let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body));
+                        return;
+                    }
+                    let _ = stream.write_all(head.as_bytes());
+                    for piece in body.chunks(64 << 10) {
+                        if stream.write_all(piece).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(a.trickle);
+                    }
                 });
             }
         });
@@ -1181,6 +1289,63 @@ mod tests {
         // Larger than allowed: refused before downloading.
         let e = store.fetch(&format!("{base}/root"), &sha(&file), 1 << 20).unwrap_err();
         assert_eq!(e.code, Code::TooLarge);
+    }
+
+    /// A read of a remote file that nobody needs any more ends within a
+    /// moment, on a line that would take many seconds; so does its fork's
+    /// on another thread; a file opened outside is read to its end. (A
+    /// server that sends nothing at all holds a request for its timeout,
+    /// as it does for a download.)
+    #[test]
+    fn a_read_nobody_needs_any_more_ends_within_a_moment() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let file = Arc::new(data(12 << 20));
+        let served = file.clone();
+        let slow = serve(move |_, range| {
+            // A slow line: each range would take about 13 s.
+            let mut a = Answer::range(&served, range);
+            a.trickle = Duration::from_millis(200);
+            a
+        });
+        let url = format!("{slow}/ipsw");
+        let needed = Arc::new(AtomicBool::new(true));
+        let go: Go = {
+            let needed = needed.clone();
+            Arc::new(move || needed.load(SeqCst))
+        };
+        let (mut inside, mut fork) = while_needed(go.clone(), || {
+            let http = Http::new(&url, file.len() as u64, QUICK).unwrap();
+            let fork = http.fork().unwrap();
+            (http, fork)
+        });
+        // Opened after the scope: no predicate.
+        let mut outside = Http::new(&url, file.len() as u64, QUICK).unwrap();
+        let stopper = {
+            let needed = needed.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                needed.store(false, SeqCst);
+            })
+        };
+        let started = std::time::Instant::now();
+        let forked = std::thread::spawn(move || fork.fetch(0, 9 << 20).map(drop));
+        // A long stretch in ranges, and a short one in one request.
+        let long = inside.fetch(0, 9 << 20).map(drop);
+        let short = inside.fetch(0, 4096).map(drop);
+        let took = started.elapsed();
+        stopper.join().unwrap();
+        for ended in [long, short, forked.join().unwrap()] {
+            assert!(stopped(&ended.unwrap_err()));
+        }
+        assert!(took < Duration::from_millis(1300), "ended after {took:?}");
+        // Several ranges asked at once: not asked at all any more.
+        assert!(stopped(&inside.read_ranges(&[(0, 16), (64, 16)]).unwrap_err()));
+        // Nor is a server asked for a file's size.
+        let asked = while_needed(go, || Http::probe(&url, QUICK).map(drop));
+        assert!(stopped(&asked.unwrap_err()));
+        // The scope is over: this thread opens files as ever.
+        assert!(needed_here().is_none());
+        assert_eq!(outside.fetch(0, 4096).unwrap(), file[..4096]);
     }
 
     #[test]
@@ -1355,6 +1520,223 @@ mod tests {
         assert!(both.iter().any(|(_, said)| said.iter().any(|l| l.contains("another orchard is downloading it"))));
         // The address resolved once and each range asked for once.
         assert_eq!(requests.load(Ordering::SeqCst) as u64, 1 + ranges_of(file.len() as u64));
+        assert_eq!(names(dir.path()), [sha(&file)]);
+    }
+
+    /// The record beside a partial file of `file`: that its first `upto`
+    /// bytes are those of `stated`.
+    fn record(file: &[u8], upto: usize, stated: &[u8]) -> String {
+        format!("orchard-partial-1 {:020} {} {upto:020} {}\n", file.len(), sha(file), sha(&stated[..upto]))
+    }
+
+    /// Where the partial file of `file` and its record are in `dir`.
+    fn partial_of(dir: &std::path::Path, file: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
+        (dir.join(format!("{}.partial", sha(file))), dir.join(format!("{}.partial.upto", sha(file))))
+    }
+
+    /// What a download of `file` leaves when its process is killed: the
+    /// partial file at its full length, the first 5 MiB in, a hole of 4 MiB
+    /// after them, and what follows in again (ranges come in any order).
+    fn killed(file: &[u8]) -> Vec<u8> {
+        let mut left = file.to_vec();
+        left[5 << 20..9 << 20].fill(0);
+        left
+    }
+
+    /// A server of `file`, each answer after `delay`, that notes the lowest
+    /// byte a range began at and counts the requests.
+    fn serve_noting(file: &Arc<Vec<u8>>, delay: Duration) -> (String, Arc<AtomicU64>, Arc<AtomicUsize>) {
+        let served = file.clone();
+        let (lowest, requests) = (Arc::new(AtomicU64::new(u64::MAX)), Arc::new(AtomicUsize::new(0)));
+        let (low, count) = (lowest.clone(), requests.clone());
+        let base = serve(move |_, range| {
+            count.fetch_add(1, Ordering::SeqCst);
+            // Byte 0 alone is the request that resolves the address.
+            if range != (0, 0) {
+                low.fetch_min(range.0, Ordering::SeqCst);
+            }
+            let mut a = Answer::range(&served, range);
+            a.delay = delay;
+            a
+        });
+        (base, lowest, requests)
+    }
+
+    /// A server of `file` whose ranges from 8 MiB on come late.
+    fn serve_late_from_8(file: &Arc<Vec<u8>>) -> String {
+        let served = file.clone();
+        serve(move |_, range| {
+            let mut a = Answer::range(&served, range);
+            if range.0 >= 8 << 20 {
+                a.delay = Duration::from_millis(1500);
+            }
+            a
+        })
+    }
+
+    #[test]
+    fn a_killed_download_goes_on_from_what_its_record_proves() {
+        let file = Arc::new(data(13 << 20));
+        let (base, lowest, _) = serve_noting(&file, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let (partial, upto) = partial_of(dir.path(), &file);
+        std::fs::write(&partial, killed(&file)).unwrap();
+        std::fs::write(&upto, record(&file, 5 << 20, &file)).unwrap();
+        let (got, said, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        let got = got.unwrap().unwrap();
+        // The hole and all after it came again; nothing before it did.
+        assert_eq!(fs_read(&got.path), *file);
+        assert_eq!((got.fetched, got.kept), (8 << 20, 5 << 20));
+        assert_eq!(lowest.load(Ordering::SeqCst), 5 << 20);
+        assert!(said.join("\n").contains(&format!("{} bytes kept from before", 5 << 20)), "{said:?}");
+        assert_eq!(names(dir.path()), [sha(&file)]);
+    }
+
+    #[test]
+    fn a_download_leaves_a_record_that_the_next_one_goes_on_from() {
+        // Four ranges of 4.25 MiB. The first two come at once, the others
+        // late: meanwhile both files are copied as they are, which is what
+        // a kill at that moment leaves.
+        let file = Arc::new(data(17 << 20));
+        let slow = serve_late_from_8(&file);
+        let dir = tempfile::tempdir().unwrap();
+        let (partial, upto) = partial_of(dir.path(), &file);
+        let running = {
+            let (file, dir) = (file.clone(), dir.path().to_owned());
+            std::thread::spawn(move || pinned_fetch(&slow, &file, &dir, &|_| true).0)
+        };
+        let started = std::time::Instant::now();
+        // The record first: the partial file only ever gets ahead of it.
+        let line = loop {
+            match std::fs::read_to_string(&upto) {
+                Ok(line) if line.ends_with('\n') => break line,
+                _ => assert!(started.elapsed() < Duration::from_secs(10), "no record was written"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let left = fs_read(&partial);
+        // Not cut back: as long as the file, with the late ranges missing.
+        assert_eq!(left.len(), file.len());
+        assert!(left != *file);
+        let at: u64 = line.split(' ').nth(3).unwrap().parse().unwrap();
+        assert!(at > 0 && at < 9 << 20, "{line}");
+        assert_eq!(line, record(&file, at as usize, &file));
+        // The download itself ends well and leaves no record.
+        assert_eq!(fs_read(&running.join().unwrap().unwrap().unwrap().path), *file);
+        assert_eq!(names(dir.path()), [sha(&file)]);
+
+        let (base, lowest, _) = serve_noting(&file, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let (partial, upto) = partial_of(dir.path(), &file);
+        std::fs::write(&partial, &left).unwrap();
+        std::fs::write(&upto, &line).unwrap();
+        let (got, _, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        let got = got.unwrap().unwrap();
+        assert_eq!(fs_read(&got.path), *file);
+        assert_eq!((got.fetched, got.kept), (file.len() as u64 - at, at));
+        assert_eq!(lowest.load(Ordering::SeqCst), at);
+        assert_eq!(names(dir.path()), [sha(&file)]);
+    }
+
+    #[test]
+    fn a_record_that_proves_nothing_starts_the_download_over() {
+        let file = Arc::new(data(13 << 20));
+        // Another file of the same size, and one of another size.
+        let mut other = file.to_vec();
+        other[0] ^= 1;
+        let longer = data(14 << 20);
+        let good = record(&file, 5 << 20, &file);
+        // Where a record's last field, the hash of the bytes, begins.
+        let hash_at = good.len() - 65;
+        let earlier = record(&file, 4 << 20, &file);
+        let records: Vec<(&str, Option<Vec<u8>>)> = vec![
+            ("none", None),
+            ("empty", Some(vec![])),
+            ("garbage", Some(vec![0xa7; good.len()])),
+            ("much too long", Some(vec![b'1'; 1 << 20])),
+            ("cut short", Some(good.as_bytes()[..good.len() - 1].to_vec())),
+            // The offset of one write and the hash of another.
+            ("torn", Some([&good.as_bytes()[..hash_at], &earlier.as_bytes()[hash_at..]].concat())),
+            ("beyond the file", Some(record(&longer, 14 << 20, &longer).replace(&sha(&longer), &sha(&file)).into_bytes())),
+            ("of a file of another size", Some(record(&longer, 5 << 20, &longer).replace(&sha(&longer), &sha(&file)).into_bytes())),
+            ("of another file", Some(record(&other, 5 << 20, &other).into_bytes())),
+            ("of another file's bytes", Some(record(&file, 5 << 20, &other).into_bytes())),
+            // True of the file, not of what is on disk: it reaches into the hole.
+            ("ahead of the disk", Some(record(&file, 7 << 20, &file).into_bytes())),
+            ("ahead of the disk, to the end", Some(record(&file, 13 << 20, &file).into_bytes())),
+        ];
+        for (what, record) in records {
+            let (base, lowest, _) = serve_noting(&file, Duration::ZERO);
+            let dir = tempfile::tempdir().unwrap();
+            let (partial, upto) = partial_of(dir.path(), &file);
+            std::fs::write(&partial, killed(&file)).unwrap();
+            if let Some(record) = record {
+                std::fs::write(&upto, record).unwrap();
+            }
+            let (got, said, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+            let got = got.unwrap().unwrap();
+            assert_eq!(fs_read(&got.path), *file, "{what}");
+            // All of it came over the network, once: nothing was kept, and
+            // no checksum failed on the way.
+            assert_eq!((got.fetched, got.kept), (file.len() as u64, 0), "{what}");
+            assert_eq!(lowest.load(Ordering::SeqCst), 0, "{what}");
+            assert!(said.is_empty(), "{what}: {said:?}");
+            assert_eq!(names(dir.path()), [sha(&file)], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_download_is_cut_back_and_needs_no_record() {
+        let file = Arc::new(data(17 << 20));
+        let slow = serve_late_from_8(&file);
+        let dir = tempfile::tempdir().unwrap();
+        let (partial, upto) = partial_of(dir.path(), &file);
+        // Told to stop once a record is written (the file is there, empty,
+        // from the download's start: bytes are in order once it says so).
+        let (got, _, _) = pinned_fetch(&slow, &file, dir.path(), &|_| !std::fs::metadata(&upto).is_ok_and(|m| m.len() > 0));
+        assert!(got.unwrap().is_none());
+        let left = std::fs::metadata(&partial).unwrap().len();
+        assert!(left > 0 && left < 9 << 20, "{left}");
+        // Whatever the record says, all of a file that was cut back is kept.
+        std::fs::write(&upto, b"nothing of use").unwrap();
+        let (base, lowest, _) = serve_noting(&file, Duration::ZERO);
+        let (got, _, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        let got = got.unwrap().unwrap();
+        assert_eq!(fs_read(&got.path), *file);
+        assert_eq!((got.fetched, got.kept), (file.len() as u64 - left, left));
+        assert_eq!(lowest.load(Ordering::SeqCst), left);
+        assert_eq!(names(dir.path()), [sha(&file)]);
+    }
+
+    #[test]
+    fn two_downloads_at_once_after_a_kill_share_one_record() {
+        // Both find the killed download's files. One takes the lock, goes
+        // on from the record and writes it anew; the other waits for the
+        // finished file and reads or writes neither.
+        let file = Arc::new(data(13 << 20));
+        let (base, lowest, requests) = serve_noting(&file, Duration::from_millis(150));
+        let dir = tempfile::tempdir().unwrap();
+        let (partial, upto) = partial_of(dir.path(), &file);
+        std::fs::write(&partial, killed(&file)).unwrap();
+        std::fs::write(&upto, record(&file, 5 << 20, &file)).unwrap();
+        let started: Vec<_> = (0..2)
+            .map(|_| {
+                let (base, file, dir) = (base.clone(), file.clone(), dir.path().to_owned());
+                std::thread::spawn(move || {
+                    let (got, said, _) = pinned_fetch(&base, &file, &dir, &|_| true);
+                    (got.unwrap().unwrap(), said)
+                })
+            })
+            .collect();
+        let both: Vec<_> = started.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(fs_read(&both[0].0.path), *file);
+        let mut took: Vec<(u64, u64)> = both.iter().map(|(got, _)| (got.fetched, got.kept)).collect();
+        took.sort();
+        assert_eq!(took, [(0, 0), (8 << 20, 5 << 20)]);
+        assert!(both.iter().any(|(_, said)| said.iter().any(|l| l.contains("another orchard is downloading it"))));
+        // The address resolved once and each missing range asked for once.
+        assert_eq!(lowest.load(Ordering::SeqCst), 5 << 20);
+        assert_eq!(requests.load(Ordering::SeqCst) as u64, 1 + ranges_of(8 << 20));
         assert_eq!(names(dir.path()), [sha(&file)]);
     }
 

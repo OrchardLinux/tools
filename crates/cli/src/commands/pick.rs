@@ -79,21 +79,27 @@ fn names(catalog: Option<&Catalog>, devices: &[Device]) -> Vec<Option<String>> {
         .collect()
 }
 
-/// Asks a device running iOS for its ECID and product type, once a run
-/// per device (lockdown: two values read, nothing changed on it).
+/// Asks a device running iOS for its ECID and product type, and remembers
+/// the answer for the run (lockdown: two values read, nothing changed on
+/// it). One without an answer yet is asked again the next time, and waited
+/// for only once: a command that looks for a device again and again goes on.
 pub fn told() -> Told {
-    let asked: Mutex<HashMap<String, (Option<String>, Option<String>)>> = Mutex::new(HashMap::new());
+    type Known = HashMap<String, Option<(Option<String>, Option<String>)>>;
+    let asked: Mutex<Known> = Mutex::new(HashMap::new());
     Arc::new(move |device: &Device| {
         let Some(udid) = device.identity.udid.clone() else { return (None, None) };
         let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
-        asked
-            .entry(udid)
-            .or_insert_with(|| {
-                let told = super::devices::ask(std::slice::from_ref(device));
-                let (device, model, _) = super::devices::with_answers(device.clone(), &told);
-                (device.identity.ecid, model)
-            })
-            .clone()
+        let patience = match asked.get(&udid) {
+            Some(Some(known)) => return known.clone(),
+            Some(None) => super::devices::BRIEFLY,
+            None => super::devices::ASKING,
+        };
+        let told = super::devices::ask_for(std::slice::from_ref(device), patience);
+        let answered = told.contains_key(&udid);
+        let (device, model, _) = super::devices::with_answers(device.clone(), &told);
+        let said = (device.identity.ecid, model);
+        asked.insert(udid, answered.then(|| said.clone()));
+        said
     })
 }
 

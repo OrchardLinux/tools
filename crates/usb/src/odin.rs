@@ -72,7 +72,9 @@ const CDC_DATA: u8 = 0x0a;
 
 impl Odin {
     /// Opens the download interface of a device in [`Mode::SamsungDownload`].
+    #[track_caller]
     pub fn open(device: &Device) -> Result<Odin, Error> {
+        crate::guard::refuse("open Samsung's download mode")?;
         let open = || -> Result<Odin, Fault> {
             crate::wire::expect_mode(device, Mode::SamsungDownload)?;
             let cdc = |i: &nusb::InterfaceInfo| i.class() == CDC_DATA;

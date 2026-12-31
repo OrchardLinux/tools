@@ -2,6 +2,15 @@
 //! of the cache: `<sha256>` once it is complete and checked,
 //! `<sha256>.partial` until then.
 //!
+//! A download writes its ranges in any order into a partial file of the
+//! full length, and cuts it back to what is complete in order when it
+//! stops. A process that is killed cuts nothing, so beside the partial file
+//! `<sha256>.partial.upto` says how far it is complete in order, with the
+//! SHA-256 of exactly those bytes. The next download keeps them only when
+//! the bytes in the file have that hash: a record that is old, damaged,
+//! another file's or ahead of what reached the disk proves nothing, and the
+//! download starts over. The record is written under the download's lock.
+//!
 //! One download of a file at a time, across processes: a second orchard
 //! that wants the same file waits for the first and takes what it made. Two
 //! writers on one partial file break each other (each sizes and cuts it as
@@ -16,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{Hash, Hasher};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,6 +48,10 @@ pub struct Fetched {
 
 /// Between two looks at whether another orchard still downloads the file.
 const WAIT: Duration = Duration::from_millis(200);
+/// The least time between two records of how far a partial file is
+/// complete: each one flushes the file first, and a killed download loses
+/// no more than this much of what was in order.
+const RECORD_EVERY: Duration = Duration::from_secs(1);
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -79,11 +92,18 @@ pub fn fetch(
     let _ = std::fs::remove_file(&aside);
     let started = Instant::now();
 
+    let record = files.join(format!("{}.partial.upto", pin.sha256));
     let mut hash = Sha256::new();
-    let kept = resume(&partial, pin.bytes, &mut hash);
+    let kept = match resume(&partial, pin.bytes, &mut hash) {
+        0 => recorded(&partial, &record, pin, &mut hash),
+        kept => kept,
+    };
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(kept == 0).open(&partial)?;
     let http = Http::new(pin.url, pin.bytes, timeout)?;
-    let finished = http.download(&file, kept, &mut hash, progress, go);
+    let finished = {
+        let mut upto = Upto::open(&record, &file, pin, kept, &hash);
+        http.download_marking(&file, kept, &mut hash, progress, go, &mut |at, hash| upto.mark(at, hash))
+    };
     let ranges = http::ranges_of(pin.bytes - kept);
     let asked_again = http.notes();
     if !asked_again.is_empty() || kept > 0 {
@@ -97,6 +117,9 @@ pub fn fetch(
     }
     file.sync_all()?;
     drop(file);
+    // The record is about the partial file as its ranges came in: not
+    // about the finished file, nor about a second copy in its place.
+    let _ = std::fs::remove_file(&record);
     let first = hex(&hash.finalize());
     let mut fetched = pin.bytes - kept;
     if first != pin.sha256 {
@@ -161,7 +184,8 @@ fn in_one(
 /// while it is shorter than the file, hashed into `hash`. Zero where there
 /// is none or it can't be read; the download then starts over. One as long
 /// as the file was cut off mid-download (it is sized first and its ranges
-/// come in any order) and may have holes, so it starts over too.
+/// come in any order) and may have holes: zero here too, and [`recorded`]
+/// says what of it is kept.
 pub fn resume(partial: &Path, bytes: u64, hash: &mut Sha256) -> u64 {
     let Ok(mut file) = File::open(partial) else { return 0 };
     if !file.metadata().is_ok_and(|m| m.len() > 0 && m.len() < bytes) {
@@ -182,6 +206,107 @@ pub fn resume(partial: &Path, bytes: u64, hash: &mut Sha256) -> u64 {
     }
     *hash = read;
     kept
+}
+
+/// The record's one line. It has the same length each time it is written
+/// for a file, so a new one replaces the old one in place, in one write.
+fn record_line(pin: &Pin, upto: u64, hash: &Sha256) -> String {
+    format!("orchard-partial-1 {:020} {} {upto:020} {}\n", pin.bytes, pin.sha256, hex(&hash.clone().finalize()))
+}
+
+/// The bytes of a download that was killed which are kept: the first of
+/// `partial`, as far as `record` says they are complete in order, hashed
+/// into `hash`. Zero, and the download starts over, unless the partial file
+/// has the file's full length (a shorter one was cut back and needs no
+/// record), the record is whole and for this file, and the bytes it speaks
+/// of are in the partial file and have the hash it states. That last check
+/// is what keeps a hole from being taken as data, whoever wrote the record
+/// and whatever happened to either file since.
+fn recorded(partial: &Path, record: &Path, pin: &Pin, hash: &mut Sha256) -> u64 {
+    let Ok(file) = File::open(partial) else { return 0 };
+    if !file.metadata().is_ok_and(|m| m.len() == pin.bytes) {
+        return 0;
+    }
+    // A record is one short line; anything long is not one.
+    if !std::fs::metadata(record).is_ok_and(|m| m.len() <= 1024) {
+        return 0;
+    }
+    let Ok(mut line) = std::fs::read_to_string(record) else { return 0 };
+    // A line that a torn write cut short has no end.
+    if line.pop() != Some('\n') {
+        return 0;
+    }
+    let fields: Vec<&str> = line.split(' ').collect();
+    let &["orchard-partial-1", bytes, sha256, upto, stated] = fields.as_slice() else { return 0 };
+    let (Ok(bytes), Ok(upto)) = (bytes.parse::<u64>(), upto.parse::<u64>()) else { return 0 };
+    if bytes != pin.bytes || sha256 != pin.sha256 || upto == 0 || upto > pin.bytes {
+        return 0;
+    }
+    let mut read = Sha256::new();
+    let mut buffer = vec![0u8; BLOCK];
+    let mut first = file.take(upto);
+    let mut kept = 0u64;
+    loop {
+        match first.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                read.update(&buffer[..n]);
+                kept += n as u64;
+            }
+            Err(_) => return 0,
+        }
+    }
+    if kept != upto || hex(&read.clone().finalize()) != stated {
+        return 0;
+    }
+    *hash = read;
+    kept
+}
+
+/// The record beside a partial file while it is downloaded.
+struct Upto<'a> {
+    /// None when it can't be written: the download goes on without one.
+    record: Option<File>,
+    partial: &'a File,
+    pin: &'a Pin<'a>,
+    written: Option<Instant>,
+}
+
+impl<'a> Upto<'a> {
+    /// `kept` bytes of `partial` are in `hash` already. With none, an old
+    /// record goes: it is not about the file that is written now.
+    fn open(path: &Path, partial: &'a File, pin: &'a Pin<'a>, kept: u64, hash: &Sha256) -> Upto<'a> {
+        if kept == 0 {
+            let _ = std::fs::remove_file(path);
+        }
+        let record = OpenOptions::new().write(true).create(true).truncate(false).open(path).ok();
+        let mut upto = Upto { record, partial, pin, written: None };
+        if kept > 0 {
+            // Before the partial file gets its full length again: from
+            // then on only the record says what of it is complete.
+            upto.mark(kept, hash);
+        }
+        upto
+    }
+
+    /// The first `upto` bytes of the partial file are complete and in
+    /// `hash`. Not more often than `RECORD_EVERY`. The file is flushed
+    /// first, so the record is not ahead of the disk. Where that or the
+    /// write fails, the record before it stands: it is still true.
+    fn mark(&mut self, upto: u64, hash: &Sha256) {
+        if self.written.is_some_and(|at| at.elapsed() < RECORD_EVERY) {
+            return;
+        }
+        let Some(mut record) = self.record.as_ref() else { return };
+        if self.partial.sync_data().is_err() {
+            return;
+        }
+        let line = record_line(self.pin, upto, hash);
+        let wrote = record.seek(SeekFrom::Start(0)).and_then(|_| record.write_all(line.as_bytes()));
+        if wrote.and_then(|()| record.sync_data()).is_ok() {
+            self.written = Some(Instant::now());
+        }
+    }
 }
 
 /// One process at a file's download: an exclusive lock on a file beside

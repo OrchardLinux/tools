@@ -125,7 +125,9 @@ fn held(mut refused: Fault, location: &str) -> Fault {
 impl Port {
     /// Opens the device at `device.location`, with the bulk OUT endpoint the
     /// protocol uses, if any.
+    #[track_caller]
     pub fn open(device: &Device, mode: Mode, bulk_out: Option<u8>) -> Result<Port, Fault> {
+        crate::guard::fault("opening a USB device")?;
         expect_mode(device, mode)?;
         let info = nusb::list_devices()
             .wait()?
@@ -163,7 +165,9 @@ impl Port {
     /// serial function the stream goes through. macOS sends a class
     /// request to an interface it has not handed over; Linux does not.
     #[cfg(not(target_os = "linux"))]
+    #[track_caller]
     pub fn open_unclaimed(device: &Device, mode: Mode) -> Result<Port, Fault> {
+        crate::guard::fault("opening a USB device")?;
         expect_mode(device, mode)?;
         let info = nusb::list_devices()
             .wait()?
@@ -183,7 +187,9 @@ impl Port {
 /// A USB reset of the device at `device.location`, in whatever mode it is:
 /// only the reset, with no configuration set and no interface claimed first.
 /// The device enumerates again afterwards.
+#[track_caller]
 pub fn reset_device(device: &Device) -> Result<(), crate::Error> {
+    crate::guard::refuse("resetting a USB device")?;
     use crate::error::During;
     let reset = || -> Result<(), Fault> {
         let info = nusb::list_devices()

@@ -5,6 +5,7 @@ use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::apfs::{self, Inode, Node, Tree, Xattr};
 pub use orchard_formats::apfs::{DirEntry, EntryKind};
 use orchard_formats::decmpfs;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -35,6 +36,8 @@ pub struct Container<S> {
 struct View {
     root: u64,
     root_oid: u64,
+    /// The root node is stored without its header.
+    headerless: bool,
     tree: Tree,
     /// The object map that turns child ids into blocks, for virtual trees.
     omap: Option<u64>,
@@ -122,7 +125,7 @@ impl<S: Source> Container<S> {
                 format!("APFS container has no volume {index}"),
             )
         })?;
-        let block = self.lookup(self.omap, oid, self.xid)?;
+        let (block, _) = self.lookup(self.omap, oid, self.xid)?;
         let superblock = self.block(block)?;
         if apfs::object(&superblock)?.oid != oid {
             return Err(Error::new(
@@ -135,6 +138,11 @@ impl<S: Source> Container<S> {
 
     /// A metadata block, checksum-checked.
     fn block(&mut self, n: u64) -> Result<Rc<[u8]>> {
+        self.metadata(n, false)
+    }
+
+    /// A metadata block; one stored without its header has no checksum.
+    fn metadata(&mut self, n: u64, headerless: bool) -> Result<Rc<[u8]>> {
         if let Some(block) = self.cache.get(&n) {
             return Ok(block.clone());
         }
@@ -148,7 +156,7 @@ impl<S: Source> Container<S> {
             .source
             .read_at(n * self.block_size as u64, self.block_size)?
             .into();
-        if apfs::object(&block)?.xid > self.xid {
+        if !headerless && apfs::object(&block)?.xid > self.xid {
             return Err(Error::new(
                 Code::Format,
                 "APFS object is newer than the container",
@@ -163,11 +171,13 @@ impl<S: Source> Container<S> {
         Ok(block)
     }
 
-    /// The block where virtual object `oid` lives at transaction `xid`.
-    fn lookup(&mut self, omap: u64, oid: u64, xid: u64) -> Result<u64> {
+    /// The block where virtual object `oid` lives at transaction `xid`, and
+    /// whether it is stored without its header.
+    fn lookup(&mut self, omap: u64, oid: u64, xid: u64) -> Result<(u64, bool)> {
         let view = View {
             root: omap,
             root_oid: omap,
+            headerless: false,
             tree: Tree::Plain,
             omap: None,
             xid: self.xid,
@@ -180,7 +190,7 @@ impl<S: Source> Container<S> {
             }
         }
         match best {
-            Some(m) if !m.deleted => Ok(m.block),
+            Some(m) if !m.deleted => Ok((m.block, m.headerless)),
             _ => Err(Error::new(
                 Code::Format,
                 format!("APFS object {oid} is missing"),
@@ -192,13 +202,16 @@ impl<S: Source> Container<S> {
     fn records(&mut self, view: View, target: (u64, u8)) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut stack = vec![(view.root, view.root_oid, None::<u16>)];
-        while let Some((block, oid, parent)) = stack.pop() {
+        let mut stack = vec![(view.root, view.root_oid, view.headerless, None::<u16>)];
+        while let Some((block, oid, headerless, parent)) = stack.pop() {
             if seen.len() > MAX_DEPTH * 1024 || !seen.insert(block) {
                 return Err(Error::new(Code::Format, "APFS tree loops"));
             }
-            let data = self.block(block)?;
-            let node = Node::parse(&data)?;
+            let data = self.metadata(block, headerless)?;
+            let node = match headerless {
+                true => Node::parse_headerless(&data, oid, view.xid)?,
+                false => Node::parse(&data)?,
+            };
             let fits = node.oid == oid
                 && node.xid <= view.xid
                 && node.root == parent.is_none()
@@ -228,12 +241,29 @@ impl<S: Source> Container<S> {
                 if i + 1 < node.len() && view.tree.prefix(node.key(i + 1))? < target {
                     continue;
                 }
-                let child = node.child(i)?;
-                let physical = match view.omap {
-                    Some(omap) => self.lookup(omap, child, view.xid)?,
-                    None => child,
+                // A sealed volume counts its nodes from the root's id, and
+                // keeps each child's SHA-256 next to it.
+                let sealed = node.value(i).filter(|v| headerless && v.len() == 40);
+                let child = match sealed {
+                    Some(_) => view.root_oid.checked_add(node.child(i)?).ok_or_else(|| {
+                        Error::new(Code::Format, "APFS child id is out of range")
+                    })?,
+                    None => node.child(i)?,
                 };
-                stack.push((physical, child, Some(node.level)));
+                let (physical, headerless) = match view.omap {
+                    Some(omap) => self.lookup(omap, child, view.xid)?,
+                    None => (child, false),
+                };
+                if let Some(value) = sealed {
+                    let data = self.metadata(physical, headerless)?;
+                    if Sha256::digest(&data)[..] != value[8..] {
+                        return Err(Error::new(
+                            Code::Format,
+                            "APFS tree node does not match its seal",
+                        ));
+                    }
+                }
+                stack.push((physical, child, headerless, Some(node.level)));
             }
         }
         Ok(out)
@@ -261,15 +291,16 @@ pub struct Volume<'a, S> {
 impl<'a, S: Source> Volume<'a, S> {
     fn open(container: &'a mut Container<S>, superblock: apfs::Volume) -> Result<Volume<'a, S>> {
         let omap = apfs::omap_tree(&container.block(superblock.omap)?)?;
-        let root = match superblock.root_virtual {
+        let (root, headerless) = match superblock.root_virtual {
             true => container.lookup(omap, superblock.root, superblock.xid)?,
-            false => superblock.root,
+            false => (superblock.root, false),
         };
         Ok(Volume {
             container,
             view: View {
                 root,
                 root_oid: superblock.root,
+                headerless,
                 tree: Tree::Files,
                 omap: superblock.root_virtual.then_some(omap),
                 xid: superblock.xid,
@@ -512,6 +543,7 @@ impl<'a, S: Source> Volume<'a, S> {
             let view = View {
                 root: self.extents,
                 root_oid: self.extents,
+                headerless: false,
                 tree: Tree::Plain,
                 omap: None,
                 xid: self.view.xid,

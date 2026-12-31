@@ -318,19 +318,25 @@ fn write_answer(out: &mut impl Outbound, bytes: &[u8], flags: u32) -> Result<(),
 /// One session over an opened link: Hello, then answers until the link goes
 /// or the device lets the disk go. Its reader has stopped when it returns.
 pub(crate) fn serve_link(disk: &Disk, out: impl Outbound, input: impl Inbound) -> End {
+    serve_link_told(disk, out, input, &|| {})
+}
+
+/// [`serve_link`]; `attached` is called once the device has taken the disk
+/// in this session.
+fn serve_link_told(disk: &Disk, out: impl Outbound, input: impl Inbound, attached: &dyn Fn()) -> End {
     let ended = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let reading = {
         let ended = ended.clone();
         std::thread::spawn(move || reader(input, tx, &ended))
     };
-    let end = session(disk, out, rx);
+    let end = session(disk, out, rx, attached);
     ended.store(true, Ordering::SeqCst);
     let _ = reading.join();
     end
 }
 
-fn session(disk: &Disk, mut out: impl Outbound, rx: mpsc::Receiver<Result<Incoming, Fault>>) -> End {
+fn session(disk: &Disk, mut out: impl Outbound, rx: mpsc::Receiver<Result<Incoming, Fault>>, attached: &dyn Fn()) -> End {
     let lost = |fault: Fault| End::Lost(Error { action: "serve the disk", kind: fault.kind, detail: fault.detail });
     if let Err(f) = out.write(&hello(disk), &within(WRITE_TIMEOUT)) {
         return lost(f);
@@ -343,6 +349,7 @@ fn session(disk: &Disk, mut out: impl Outbound, rx: mpsc::Receiver<Result<Incomi
         Err(RecvTimeoutError::Timeout) => return lost(Fault::new(Kind::Timeout, "the device didn't answer the Hello")),
         Err(RecvTimeoutError::Disconnected) => return lost(Fault::new(Kind::Disconnected, "the link closed")),
     };
+    attached();
     loop {
         let request = match rx.recv() {
             Ok(Ok(Incoming::Request(r))) => r,
@@ -370,8 +377,14 @@ pub fn has_interface(device: &Device) -> Result<bool, Error> {
 
 /// One session with the device's disk program over USB.
 pub fn serve(device: &Device, disk: &Disk) -> End {
+    serve_told(device, disk, &|| {})
+}
+
+/// [`serve`]; `attached` is called once the device has taken the disk in
+/// this session: from then on it is served.
+pub fn serve_told(device: &Device, disk: &Disk, attached: &dyn Fn()) -> End {
     match usb_link::open(device) {
-        Ok((out, input)) => serve_link(disk, out, input),
+        Ok((out, input)) => serve_link_told(disk, out, input, attached),
         Err(f) => End::Lost(Error { action: "open the device's disk interface", kind: f.kind, detail: f.detail }),
     }
 }
@@ -473,7 +486,9 @@ mod usb_link {
         }
     }
 
+    #[track_caller]
     pub fn has_interface(device: &Device) -> Result<bool, Fault> {
+        crate::guard::fault("looking at a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|i| location(i) == device.location)
@@ -482,7 +497,9 @@ mod usb_link {
         Ok(has)
     }
 
+    #[track_caller]
     pub fn open(device: &Device) -> Result<(UsbOut, UsbIn), Fault> {
+        crate::guard::fault("opening a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|i| location(i) == device.location)

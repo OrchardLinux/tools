@@ -4,6 +4,7 @@
 //! [`orchard_flow::Event::Detached`]. Discovery only lists devices; nothing is
 //! opened or sent. Effects are carried out by executors added one at a time.
 pub mod access_checkra1n;
+mod adb_key;
 pub mod afc;
 pub mod split_check;
 pub mod access_dopamine;
@@ -38,6 +39,7 @@ pub mod ssh_config;
 pub mod ssh_keys;
 pub mod timezone;
 pub mod session_log;
+pub mod storage_now;
 pub mod lockdown;
 pub mod overlay;
 pub mod proxy_linux;
@@ -55,6 +57,7 @@ pub mod usbmux;
 pub mod usbmuxd_fix;
 pub mod using;
 pub mod replug;
+pub mod silent;
 pub mod resize_app;
 pub mod restore_firmware;
 pub use orchard_boards::release;
@@ -345,6 +348,36 @@ pub fn download_boards(catalog: &Catalog) -> Vec<Device> {
         .filter(|board| catalog.board_chip(board).is_ok_and(|chip| chip.brom.is_some()))
         .map(|board| describe(catalog, &board, ""))
         .filter(|device| device.support == Support::Supported && device.model.download_mode())
+        .collect()
+}
+
+/// The boards whose ramdisk starts through Pongo, which takes the first
+/// device it finds (`ramdisk_access::through_pongo`, by the chip): the flow
+/// asks for the other devices to be unplugged only there.
+pub fn ramdisk_through_pongo(catalog: &Catalog) -> Vec<String> {
+    let names = catalog.boards().unwrap_or_default();
+    names.into_iter().filter(|name| catalog.board(name).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| ramdisk_access::through_pongo(&chip.soc))).collect()
+}
+
+/// Whether Touch ID's own calibration goes with a device's own system
+/// (orchard docs/remove-ios.md): the A8 to A10 chips, on a model with a
+/// home button. Erased with that system, only restoring it brings it back.
+pub fn has_calibration(chip: &str, model: Model) -> bool {
+    let chip = chip.trim_end_matches(|c: char| c.is_ascii_uppercase());
+    matches!(chip, "A8" | "A9" | "A10") && matches!(model, Model::IpadHome | Model::IphoneHome)
+}
+
+/// The boards whose Touch ID calibration goes with their own system
+/// ([`has_calibration`]), for the flow (`Flow::touch_id_boards`).
+pub fn touch_id_boards(catalog: &Catalog) -> Vec<String> {
+    let names = catalog.boards().unwrap_or_default();
+    names
+        .into_iter()
+        .filter(|name| {
+            let Ok(board) = catalog.board(name) else { return false };
+            let model = describe(catalog, &board, "").model;
+            catalog.board_chip(&board).is_ok_and(|chip| has_calibration(&chip.name, model))
+        })
         .collect()
 }
 
@@ -649,6 +682,20 @@ impl Watcher {
 
 #[cfg(test)]
 mod tests {
+    /// Touch ID keeps its calibration in the own system on the A8 to A10
+    /// with a home button; nowhere else.
+    #[test]
+    fn touch_id_calibration_goes_with_the_own_system_on_a8_to_a10_with_a_home_button() {
+        use orchard_flow::Model;
+        for chip in ["A8", "A8X", "A9", "A9X", "A10", "A10X"] {
+            assert!(super::has_calibration(chip, Model::IpadHome) && super::has_calibration(chip, Model::IphoneHome), "{chip}");
+            assert!(!super::has_calibration(chip, Model::IphoneNoHome), "{chip}: no home button");
+        }
+        for chip in ["A7", "A11", "A12", "A12Z", "A6"] {
+            assert!(!super::has_calibration(chip, Model::IpadHome), "{chip}");
+        }
+    }
+
     use super::*;
 
     #[test]

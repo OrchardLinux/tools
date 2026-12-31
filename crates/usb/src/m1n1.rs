@@ -52,7 +52,9 @@ fn le64(bytes: &[u8]) -> u64 {
 }
 
 impl Proxy {
+    #[track_caller]
     pub fn open(device: &Device) -> Result<Proxy, Error> {
+        crate::guard::refuse("open m1n1's proxy")?;
         let open = || {
             expect_mode(device, Mode::M1n1)?;
             match crate::m1n1_bulk::Pipe::open(device)? {

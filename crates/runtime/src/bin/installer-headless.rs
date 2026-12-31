@@ -81,6 +81,7 @@ fn main() {
                 pin_again: (*pin).into(),
                 ssh: false,
                 pin_asked,
+                none: false,
             }),
             ["e"] => Event::Approve(true),
             ["c"] => Event::Continue,

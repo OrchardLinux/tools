@@ -130,10 +130,10 @@ fn update_state(started: Instant) -> orchard_cli::UpdateState {
     }
 }
 
-/// The system image's download in percent, while the install waits for a
-/// download (the account step's "Still downloading …: N%").
-fn download_percent(flow: &Flow, percent: Option<u8>) -> Option<u8> {
-    flow.downloading().and(percent)
+/// How far the file the install waits for is, in percent (the account
+/// step's "Downloading …: N%").
+fn download_percent(flow: &Flow, percent: impl Fn(orchard_flow::assets::Asset) -> u8) -> Option<u8> {
+    flow.downloading().map(percent)
 }
 
 impl Observer for Bridge {
@@ -328,6 +328,22 @@ static LINK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static SYSTEM_ACCOUNT: Mutex<Option<(String, bool)>> = Mutex::new(None);
 
 impl Installer {
+    /// What the chosen system's release declares, as the flow has it: no
+    /// account for the installer to set (`account = false`).
+    pub fn no_account(&self) -> bool {
+        self.flow.release.as_ref().is_some_and(|release| release.no_account)
+    }
+
+    /// "Allow this computer in" is USB debugging (`access = "adb"`).
+    pub fn adb(&self) -> bool {
+        self.flow.release.as_ref().is_some_and(|release| release.access == orchard_flow::WayIn::Adb)
+    }
+
+    /// It brings its own kernel (`base = "none"`): installed, not started.
+    pub fn own_kernel(&self) -> bool {
+        self.flow.release.as_ref().is_some_and(|release| release.own_kernel)
+    }
+
     /// "Orchard", and the system once it is chosen or a link names it.
     fn window_title(&self) -> SharedString {
         if !self.flow.one_app {
@@ -672,7 +688,8 @@ impl Installer {
         }
         // The password field takes focus as the form opens. gpui drops focus
         // on a field not drawn yet, so ask again until it holds.
-        if self.focus_password && !screens::dialog_open(self) {
+        // Without an account there is no field to take it.
+        if self.focus_password && !self.no_account() && !screens::dialog_open(self) {
             let focus = gpui::Focusable::focus_handle(self.inputs.as_ref().unwrap()[0].read(cx), cx);
             if focus.is_focused(window) {
                 self.focus_password = false;
@@ -682,14 +699,19 @@ impl Installer {
             }
         }
         let texts: Vec<String> = self.inputs.as_ref().unwrap().iter().map(|i| i.read(cx).text().to_string()).collect();
-        let typed = orchard_flow::Account {
-            username: self.username.to_string(),
-            password: texts[0].clone(),
-            password_again: texts[1].clone(),
-            pin: texts[2].clone(),
-            pin_again: texts[3].clone(),
-            ssh: account.ssh,
-            pin_asked: self.pin,
+        let typed = match self.no_account() {
+            // Nothing is typed: the flow's account, as the flow holds it.
+            true => orchard_flow::Account { ssh: account.ssh, none: true, ..Default::default() },
+            false => orchard_flow::Account {
+                username: self.username.to_string(),
+                password: texts[0].clone(),
+                password_again: texts[1].clone(),
+                pin: texts[2].clone(),
+                pin_again: texts[3].clone(),
+                ssh: account.ssh,
+                pin_asked: self.pin,
+                none: false,
+            },
         };
         self.ssh_chosen = account.ssh;
         if typed != *account {
@@ -1461,7 +1483,7 @@ pub fn run(app: Kind) {
                             cx.notify();
                         }
                         // A downloaded chunk sends no event: redraw as its percent changes.
-                        let percent = download_percent(&installer.flow, orchard_runtime::exec::root_image_percent());
+                        let percent = download_percent(&installer.flow, orchard_runtime::exec::fetch_percent);
                         if percent != installer.download_percent {
                             installer.download_percent = percent;
                             cx.notify();
@@ -1630,18 +1652,17 @@ mod tests {
     /// while the install waits for a download, gone once nothing does.
     #[test]
     fn the_download_percent_shows_while_the_install_waits_for_a_download() {
-        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
         let account = |env| Flow {
             state: State::CreateAccount { device: ipad(), account: Default::default(), env, erase_approved: false, slow: false },
             ..Flow::new()
         };
         let waiting = account(Some(layout));
         assert!(waiting.downloading().is_some());
-        assert_eq!(download_percent(&waiting, Some(69)), Some(69));
-        assert_eq!(download_percent(&waiting, Some(70)), Some(70));
-        assert_eq!(download_percent(&waiting, None), None);
+        assert_eq!(download_percent(&waiting, |_| 69), Some(69));
+        assert_eq!(download_percent(&waiting, |_| 70), Some(70));
         // The device isn't ready yet: the hint is its, not the download's.
-        assert_eq!(download_percent(&account(None), Some(69)), None);
+        assert_eq!(download_percent(&account(None), |_| 69), None);
     }
 
     /// The account form fading out as the old screen (tools 0.4.3 and
