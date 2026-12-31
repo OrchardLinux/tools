@@ -64,6 +64,12 @@ impl Target {
         self.device.system == Some(System::Ram)
     }
 
+    /// The install system, while an install runs or waits: it lets nobody
+    /// in over SSH, and its serial console is a root shell, as a payload's.
+    fn installing(&self) -> bool {
+        self.device.system == Some(System::Install)
+    }
+
     /// Fails once the device is no longer there as it was found.
     fn check(&self) -> Result<()> {
         let listed = orchard_usb::list().map_err(|e| Error::new(Code::Usb, e.to_string()))?;
@@ -221,6 +227,12 @@ pub fn connect(cache: &Path, reach: &Reach) -> Result<Vec<OsString>> {
     }
     let target = target(&reach.device)?;
     let check = || target.check();
+    // Not signed in to as the installed system it isn't: that one's host key
+    // and user are kept under the same unit, and would be refused.
+    if target.installing() {
+        return Err(Error::new(Code::Unsupported, "the install system is running: it lets nobody in over SSH")
+            .hint("orchard exec runs one command on it over the USB cable; push and pull take --serial"));
+    }
     if !target.payload() {
         // The unit's own name on USB, where it gives one: its host key and
         // its user are kept under it.
@@ -388,13 +400,13 @@ pub fn adt(device: &Selector) -> Result<(Target, Vec<u8>)> {
     Ok((target, tree))
 }
 
-/// The payload's serial console, opened.
+/// The serial console of a payload or of the install system, opened.
 fn console(target: &Target) -> Result<Console<Tty>> {
-    if !target.payload() {
+    if !target.payload() && !target.installing() {
         return Err(Error::new(Code::Unsupported, "an installed system's serial console is a login, not a shell")
-            .hint("--serial is for RAM payloads"));
+            .hint("--serial is for RAM payloads and the install system"));
     }
-    let port = target.console.as_deref().ok_or_else(|| Error::new(Code::NotFound, "the RAM payload has no USB serial port here"))?;
+    let port = target.console.as_deref().ok_or_else(|| Error::new(Code::NotFound, "the device has no USB serial port here"))?;
     target.check()?;
     Ok(Console::new(Tty::open(port)?))
 }
@@ -411,10 +423,30 @@ pub fn shell(cache: &Path, reach: &Reach) -> Result<i32> {
     status(Command::new(&options[0]).args(&options[1..]).arg("-t").arg(address))
 }
 
-/// Runs `words` as one command on the system. Its exit status.
+/// How long a command over the serial console may take.
+const OVER_SERIAL: Duration = Duration::from_secs(600);
+
+/// `line` on a serial console: its exit status and what it printed, with
+/// the console's line ends made plain.
+fn over_serial<W: serial::Wire>(console: &mut Console<W>, line: &str) -> Result<(i32, String)> {
+    let (code, printed) = console.run(&format!("{PATH}{line}"), OVER_SERIAL)?;
+    Ok((i32::from(code), printed.replace("\r\n", "\n")))
+}
+
+/// Runs `words` as one command on the system. Its exit status. On the
+/// install system over its serial console: what it printed comes at its end,
+/// up to 64 KB.
 pub fn exec(cache: &Path, reach: &Reach, words: &[String]) -> Result<i32> {
-    let argv = connect(cache, reach)?;
     let line = words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ");
+    if reach.host.is_none() && !reach.ram {
+        let target = target(&reach.device)?;
+        if target.installing() {
+            let (code, printed) = over_serial(&mut console(&target)?, &line)?;
+            print!("{printed}");
+            return Ok(code);
+        }
+    }
+    let argv = connect(cache, reach)?;
     status(Command::new(&argv[0]).args(&argv[1..]).arg(format!("{PATH}{line}")))
 }
 
@@ -688,6 +720,26 @@ mod tests {
             arg.to_str().is_some_and(|s| s.starts_with("ProxyCommand=") && s.ends_with("net-proxy --interface usb0 %h %p"))
         }));
         assert!(args.iter().any(|arg| arg == "StrictHostKeyChecking=yes"));
+    }
+
+    /// tools#453: the install system was signed in to as the installed
+    /// system of the same unit, and its host key refused.
+    #[test]
+    fn the_install_system_is_reached_over_its_console() {
+        let target = |system| Target { device: device(Some(system), "1"), console: None, interface: None };
+        assert!(target(System::Install).installing() && !target(System::Install).payload());
+        assert!(!target(System::Ram).installing() && !target(System::Installed).installing());
+        // Its console is opened (there is no port in this test); an
+        // installed system's is a login.
+        assert_eq!(console(&target(System::Install)).err().unwrap().code, Code::NotFound);
+        assert_eq!(console(&target(System::Installed)).err().unwrap().code, Code::Unsupported);
+        let script = serial::tests::Script::new(true, |line| {
+            assert!(line.contains("uname") && line.contains("/usr/sbin"), "{line}");
+            (b"Linux\r\n7.4\r\n".to_vec(), 3)
+        });
+        let (code, printed) = over_serial(&mut Console::new(script), "uname -a").unwrap();
+        assert_eq!(code, 3);
+        assert!(printed.contains("Linux\n7.4") && !printed.contains('\r'), "{printed:?}");
     }
 
     #[test]

@@ -1696,14 +1696,20 @@ pub(crate) fn gradient_text(text: &str) -> gpui::StyledText {
 }
 
 /// 3.7: storage not prepared.
-fn not_prepared(cx: &mut Context<Installer>) -> Div {
+/// "Use the whole iPad instead" stands here too, where the board starts
+/// without iPadOS: a split may not be possible on it at all (tools#453).
+fn not_prepared(flow: &Flow, cx: &mut Context<Installer>) -> Div {
+    let mut buttons = actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx));
+    if flow.whole_ipad_from_here() {
+        buttons = buttons.child(whole_ipad_button(cx));
+    }
     column()
         .child(header(
             orchard_flow::for_device("Your iPad's storage is not prepared yet"),
             orchard_flow::for_device(&format!("Your iPad restarts and the installer walks you through the next steps to split the storage between iPadOS and {}.", sys())).to_owned(),
             RED,
         ))
-        .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx))))
+        .child(buttons.child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx))))
 }
 
 /// 3.9: the install failed.
@@ -1902,7 +1908,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         State::CreateAccount { account, env, .. } => create_account(installer, account, env.is_some(), cx).into_any_element(),
         // The erase dialog (3.6) sits over the form: what was typed stays.
         State::ConfirmErase { account, .. } => create_account(installer, account, true, cx).into_any_element(),
-        State::NotPrepared { .. } => not_prepared(cx).into_any_element(),
+        State::NotPrepared { .. } => not_prepared(&installer.flow, cx).into_any_element(),
         State::Installing { percent, link: Link::Lost, streamed: false, .. } => {
             let _ = percent;
             column()

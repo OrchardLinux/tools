@@ -61,6 +61,11 @@ A payload built with `transport = false`, or one whose init does not run
 `/usr/libexec/orchard/usb-session`, has no SSH; `push` and `pull` then take
 `--serial`.
 
+The install system (while an install runs, waits or has failed) has no SSH.
+`orchard exec` runs its command there over the USB serial console, as root:
+what it printed comes when it is done, up to 64 KB. `push` and `pull` take
+`--serial`.
+
 A device that refuses the key says so, with what gives it the key. Keys
 that another tool made are not tried.
 
@@ -101,9 +106,9 @@ checksum that differs leaves the `.part` file and fails.
 
 - Over SSH, any size. A connection that drops is made again once, and the
   file starts over.
-- `--serial`: over the USB serial console, for a payload without SSH, 1 byte
-  to 16 MiB. A place that cannot be written is refused before any byte of
-  the file is sent. Not for an installed system, whose console is a login.
+- `--serial`: over the USB serial console, for a payload without SSH
+  and for the install system, 1 byte to 16 MiB. A place that cannot be
+  written is refused before any byte of the file is sent. Not for an installed system, whose console is a login.
 
 `--json` gives `{"from", "to", "size", "sha256"}`.
 

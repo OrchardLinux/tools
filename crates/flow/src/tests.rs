@@ -3362,7 +3362,7 @@ fn the_whole_ipad_can_be_chosen_in_the_install_system() {
     ] {
         let typed = matches!(state, State::CreateAccount { .. });
         let flow = Flow { state, ..Flow::new() };
-        assert!(flow.whole_ipad_from_here() && !flow.whole_ipad_offered(), "the app's button stays where it was");
+        assert!(flow.whole_ipad_from_here() && !flow.whole_ipad_offered(), "not the split screens' own offer");
         let (flow, _) = step(App::Installer, flow, Event::UseWholeIpad);
         assert!(!flow.whole_ipad, "not without its approval");
         let (flow, _) = steps_from(flow, vec![Event::AskWholeIpad(true), Event::AssetReady(Asset::RootImage), Event::ApproveWholeIpad(true), Event::UseWholeIpad]);

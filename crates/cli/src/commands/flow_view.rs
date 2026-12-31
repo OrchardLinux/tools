@@ -843,6 +843,20 @@ pub mod tests {
             let Some(End::Failed(e)) = act(&waited, &program(App::Installer), &Local::default(), &shown, answer).end else { panic!() };
             assert_eq!(e.code, Code::Network);
         }
+        // The release is read with the root: a screen that waits for it says
+        // so too, in place of "Reading the release" for good.
+        let stick = orchard_flow::Device { whole_device: true, model: orchard_flow::Model::FireTvStick, ..device() };
+        for state in [State::DownloadSteps { device: stick }, State::Found { device: device(), mode: UsbMode::Normal, confirm_skip: false, restart: false }] {
+            let mut unread = flow(state);
+            unread.release = None;
+            unread.assets.set(Asset::RootImage, orchard_flow::AssetState::Failed(orchard_flow::Cause::Network, "timed out".into()));
+            let shown = view(&unread, &program(App::Installer), &Local::default());
+            assert_eq!(shown.id, StepId::FetchFailed, "{shown:?}");
+            unread.release = flow(State::Connect).release;
+            assert!(unread.release.is_some());
+            let shown = view(&unread, &program(App::Installer), &Local::default());
+            assert_ne!(shown.id, StepId::FetchFailed, "only the root is missing, and nothing here waits for it");
+        }
         let mut unattended = program(App::Installer);
         unattended.answers.yes = true;
         let Some(End::Failed(e)) = view(&waited, &unattended, &Local::default()).end else { panic!() };
