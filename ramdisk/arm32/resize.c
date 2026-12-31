@@ -2,7 +2,8 @@
  * offered to users yet. It takes restored_external's place in Apple's
  * restore ramdisk and is told what to do by the kernel's boot arguments:
  *
- *   (nothing)             report only: every disk is opened for reading
+ *   (nothing)             report only: every disk is opened for reading,
+ *                         and Data is mounted read-only once, as a test
  *   orchard-data=BYTES    shrink iOS's Data volume to BYTES (rounded up to a
  *                         whole LwVM chunk), then give the space behind it
  *                         to one Linux partition
@@ -523,13 +524,14 @@ static int run(char *const argv[])
 
 static int mounted;
 
-static int mount_data(void)
+static int mount_data(int read_only)
 {
 	if (mounted)
 		return 0;
 	mkdir(MOUNTED, 0755);
-	char *const argv[] = { "/sbin/mount_hfs", (char *)DATA_BLOCK, MOUNTED, 0 };
-	int status = run(argv);
+	char *const writable[] = { "/sbin/mount_hfs", (char *)DATA_BLOCK, MOUNTED, 0 };
+	char *const reading[] = { "/sbin/mount_hfs", "-o", "ro", (char *)DATA_BLOCK, MOUNTED, 0 };
+	int status = run(read_only ? reading : writable);
 	if (status) {
 		say("mounting Data: status %04x", status);
 		return -1;
@@ -622,7 +624,7 @@ static int shrink(uint64_t target, const struct volume *before)
 		say("the size is no whole number of Data's blocks");
 		return -1;
 	}
-	if (mount_data())
+	if (mount_data(0))
 		return -1;
 	say("shrinking Data %u -> %u MB", megabytes(before->bytes), megabytes(target));
 	keep_log();
@@ -691,6 +693,17 @@ static void report(void)
 	}
 }
 
+/* Whether this ramdisk can mount Data at all, before anything depends on
+ * it. Read-only; the kernel still replays Data's journal where iOS left
+ * one, as iOS's own next start would. */
+static void try_mount(void)
+{
+	if (mount_data(1))
+		return;
+	say("Data mounts read-only: %s", access(MOUNTED "/mobile", F_OK) ? "but has no mobile folder" : "mobile is there");
+	unmount_data();
+}
+
 static void leave(int restart)
 {
 #ifdef HOST_TEST
@@ -720,10 +733,12 @@ int main(void)
 #endif
 	read_bootargs();
 	const char *asked = argument("orchard-data"), *with_table = argument("orchard-table");
-	say("32-bit resize; %s", asked ? "shrinking" : "report only, nothing is written");
+	say("32-bit resize; %s", asked ? "shrinking" : "report only, nothing is changed");
 	report();
-	if (!asked)
+	if (!asked) {
+		try_mount();
 		leave(0);
+	}
 
 	uint64_t chunk = chunk_bytes(0);
 	struct volume before;
@@ -741,7 +756,7 @@ int main(void)
 			done = check_table(target);
 	}
 	say(done ? "STOPPED: see above" : "DONE: Data is %u MB", megabytes(target));
-	if (!mount_data()) {
+	if (!mount_data(0)) {
 		keep_log();
 		unmount_data();
 	}
