@@ -158,6 +158,9 @@ fn ipad6() -> Device {
     }
 }
 
+/// Why the start of `ORCHARD_DEMO_START=dfu` fails.
+const FAILS_IN_DFU: &str = "the boot ROM did not run gaster's patch after the USB reset";
+
 thread_local! {
     /// The demo's device has the ramdisk route too, as routes.toml has it
     /// (taken only by name): for a program that recommends it
@@ -175,7 +178,12 @@ thread_local! {
 ///   its user's password for the restart, and is replaced;
 /// - `several`: two systems after iPadOS, of which one stays;
 /// - `shrink`, `erase`: iPadOS has all of the storage;
-/// - `retry`: the first start of the install system doesn't work;
+/// - `retry`: the first start doesn't work (the device is back in its
+///   own system);
+/// - `missed`: the first try to enter DFU mode ends in iPadOS again,
+///   whichever way was taken: the way is asked again;
+/// - `retry-dfu`: it fails with the device still in DFU mode, where it
+///   enumerates anew: asked, and nothing starts again by itself;
 /// - `lost`: the start comes back only once the plug was put in again;
 /// - `phone32`: an iPhone 5 on its own iOS, taken into kDFU from there;
 /// - `unreadable`: an iPhone 4s in pwned DFU mode whose install system
@@ -195,6 +203,8 @@ pub fn play(case: &str) -> bool {
         "fresh" | "several" | "shrink" | "erase" => {}
         "existing" => set("ORCHARD_DEMO_MODE", "linux"),
         "retry" => set("ORCHARD_DEMO_START", "fails"),
+        "retry-dfu" => set("ORCHARD_DEMO_START", "dfu"),
+        "missed" => set("ORCHARD_DEMO_FAILS", "1"),
         "lost" => set("ORCHARD_DEMO_LOST", "1"),
         "phone32" => {
             set("ORCHARD_DEMO_DEVICE", "n42");
@@ -645,6 +655,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     // ORCHARD_DEMO_START=fails: the first start of the install system
     // doesn't work (the device comes back in its own system instead).
     let mut start_fails = std::env::var("ORCHARD_DEMO_START").as_deref() == Ok("fails");
+    let mut start_fails_in_dfu = std::env::var("ORCHARD_DEMO_START").as_deref() == Ok("dfu");
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -722,7 +733,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         if let (Some(now), Some(device)) = (next.hand.filter(|now| Some(*now) != hand), next.state.device()) {
             if now.row + 1 == orchard_flow::recovery::hand_rows(device.sequence).len() {
                 due.push((at(0.5), Event::Detached { id: ipad().id }));
-                due.push((at(1.), attached(UsbMode::Dfu)));
+                // ORCHARD_DEMO_FAILS: the buttons were missed too, the first time.
+                let mode = if std::mem::take(&mut starts_ipados) { UsbMode::Normal } else { UsbMode::Dfu };
+                due.push((at(if mode == UsbMode::Dfu { 1. } else { 4. }), attached(mode)));
             }
         }
         // Erased from the install system (asked there, or as agreed before
@@ -804,6 +817,28 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                 }
                 Effect::SignIn { .. } => due.push((at(1.5), Event::SignInNeedsCode)),
                 Effect::SubmitCode(_) => due.push((at(1.5), Event::SignedIn)),
+                ref start @ (Effect::BootIpadosWithOverlay(_) | Effect::ListEntries(_)) if start_fails || start_fails_in_dfu => {
+                    // ORCHARD_DEMO_START=dfu, =fails: as for the install
+                    // system's start below, for the helper's and the
+                    // launcher's. Back in its own iOS the start has failed
+                    // at once (the ramdisk's: the runtime's `RunsIos`); its
+                    // tool's own word comes long after, and counts for
+                    // nothing by then.
+                    due.push((at(1.), Event::Detached { id: ipad().id }));
+                    if std::mem::take(&mut start_fails_in_dfu) {
+                        due.push((at(1.4), Event::ChainFailed(FAILS_IN_DFU.into())));
+                        due.push((at(1.7), attached(UsbMode::Dfu)));
+                    } else {
+                        start_fails = false;
+                        due.push((at(3.), attached(UsbMode::Normal)));
+                        due.push((at(3.2), Event::RunsIos(ipad().id)));
+                        // (A helper that starts iOS itself hears it from its tool.)
+                        if matches!(start, Effect::BootIpadosWithOverlay(_)) && next.helper() != Some(orchard_flow::Helper::Ramdisk) {
+                            due.push((at(3.2), Event::ChainFailed("it restarted normally instead".into())));
+                        }
+                        due.push((at(9.), Event::ChainFailed("the tool's time limit is up".into())));
+                    }
+                }
                 Effect::BootIpadosWithOverlay(_) => {
                     // ORCHARD_DEMO_STALL=1: palera1n stalls after checkm8 until "replugged".
                     if std::env::var_os("ORCHARD_DEMO_STALL").is_some() {
@@ -963,6 +998,16 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     if std::env::var_os("ORCHARD_DEMO_STALL").is_some() {
                         due.push((at(0.8), Event::BootStalled));
                         due.push((at(2.5), Event::BootResumed));
+                    }
+                    // ORCHARD_DEMO_START=dfu: the first start fails with the
+                    // device still in DFU mode, where it enumerates anew
+                    // right after (an exploit's resets): nothing may start
+                    // again by itself.
+                    if std::mem::take(&mut start_fails_in_dfu) {
+                        due.push((at(1.), Event::Detached { id: ipad().id }));
+                        due.push((at(1.4), Event::ChainFailed(FAILS_IN_DFU.into())));
+                        due.push((at(1.7), attached(UsbMode::Dfu)));
+                        continue;
                     }
                     due.push((at(1.), Event::Detached { id: ipad().id }));
                     if std::mem::take(&mut start_fails) {

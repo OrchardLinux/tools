@@ -1281,6 +1281,8 @@ impl<O: Observer> Driver<O> {
         let mut ios_since: Option<Instant> = None;
         let mut muxd_next = Instant::now();
         let mut muxd_said: Option<orchard_flow::Usbmuxd> = None;
+        // When the device was last asked whether it runs iOS (`asks_ios`).
+        let mut ios_asked: Option<Instant> = None;
         // Since when the flow's device is off USB during its start
         // (Flow::away_timer).
         let mut away: Option<Instant> = None;
@@ -1792,6 +1794,24 @@ impl<O: Observer> Driver<O> {
                                 flow = self.feed(flow, Event::Runs(name));
                             }
                         }
+                        // Listed like iOS while the ramdisk is started on it:
+                        // its own iOS, or Apple's restore ramdisk? The flow
+                        // can't tell them apart on USB, and a ramdisk that
+                        // doesn't answer yet is no iOS: only iOS's own answer
+                        // counts, asked for every two seconds, off this loop.
+                        if let Some((id, udid)) = asks_ios(&flow).filter(|id| !self.ramdisks.contains_key(*id)).and_then(|id| Some((id.clone(), self.udids.get(id)?.clone()))) {
+                            if ios_asked.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2)) {
+                                ios_asked = Some(Instant::now());
+                                let events = self.events.clone();
+                                std::thread::spawn(move || {
+                                    let kind = crate::lockdown::query_type(std::path::Path::new(crate::usbmux::SOCKET), &udid);
+                                    if answers_as_ios(kind.as_deref().ok()) {
+                                        orchard_cache::note!("{} start: the device answers as iOS while the ramdisk is started on it", crate::install::stamp());
+                                        let _ = events.send(Event::RunsIos(id));
+                                    }
+                                });
+                            }
+                        }
                     }
                     Err(e) => {
                         self.observer.problem(&format!("usb: {e}"));
@@ -1932,6 +1952,22 @@ fn narrowed(given: &Option<crate::Only>, chosen: Option<&orchard_flow::DeviceId>
     Some(Some(only))
 }
 
+/// The device the ramdisk is being started on, while it lists on USB like
+/// one running iOS: what it runs is asked of it ([`answers_as_ios`]).
+fn asks_ios(flow: &Flow) -> Option<&orchard_flow::DeviceId> {
+    let orchard_flow::State::WaitingForIpados { device, .. } = &flow.state else { return None };
+    let listed = flow.at.as_ref().is_some_and(|(id, mode)| *id == device.id && *mode == UsbMode::Normal);
+    (listed && flow.helper() == Some(orchard_flow::Helper::Ramdisk)).then_some(&device.id)
+}
+
+/// Whether what answered on a device's lockdown port is iOS itself. Apple's
+/// restore ramdisk answers as `restored`, and one that is still coming up
+/// (or a device that says nothing yet) doesn't answer: neither is iOS, so a
+/// start is never called failed for a ramdisk that is slow to answer.
+fn answers_as_ios(kind: Option<&str>) -> bool {
+    kind == Some("com.apple.mobile.lockdown")
+}
+
 /// Whether the ramdisk route's files are wanted: for as long as the flow
 /// holds them as asked for (under way, here, or failed), and not by
 /// whether a helper is in effect at this moment. A device that drops off
@@ -1967,6 +2003,16 @@ fn named_timer_due(running: &mut Option<(&'static str, Instant)>, timer: Option<
 #[cfg(test)]
 mod timer_tests {
     use super::*;
+
+    /// Only iOS's own answer makes a ramdisk's start a failed one: Apple's
+    /// restore ramdisk, and a device that doesn't answer yet, are no iOS.
+    /// Asked only while the ramdisk is started on a device listed like iOS.
+    #[test]
+    fn only_a_device_that_answers_as_ios_fails_the_ramdisks_start() {
+        assert!(answers_as_ios(Some("com.apple.mobile.lockdown")));
+        assert!(!answers_as_ios(Some("com.apple.mobile.restored")) && !answers_as_ios(None));
+        assert_eq!(asks_ios(&Flow::new()), None);
+    }
 
     /// Recheck 2, the driver's half. The run is narrowed to the picked
     /// device by its ECID on whatever port, and stays so with the device
