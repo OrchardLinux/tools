@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Runs resize.c's Mac test build against made-up disks: a table like the
+one the LwVM driver shows (revision 1, 4096-byte blocks, System and Data),
+a Data volume header and an LwVM header. Checks what is written and every
+refusal. Usage: test-resize.py PROGRAM"""
+import os, struct, subprocess, sys, tempfile, zlib
+
+BLOCK = 4096
+CHUNK = 16 << 20  # a 16 GB medium
+MEDIA = 15_854_493_696 + (1 << 20)
+HFS = bytes.fromhex("005346480000aa11aa1100306543ecac")
+LINUX = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
+SYSTEM_FIRST, DATA_FIRST, DATA_LAST = 6, 555993, 3870725
+BLOCKS = DATA_LAST + 1 + 40
+
+
+def entry(kind, unique, first, last, attributes, name):
+    return kind + unique + struct.pack("<QQQ", first, last, attributes) + name.encode("utf-16-le").ljust(72, b"\0")
+
+
+def header(current, other, entries_lba, entries):
+    h = bytearray(BLOCK)
+    struct.pack_into("<8sIIIIQQQQ16sQIII", h, 0, b"EFI PART", 1, 92, 0, 0, current, other, 6, DATA_LAST + 3, b"\x11" * 16, entries_lba, 4, 128, zlib.crc32(entries))
+    struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])))
+    return bytes(h)
+
+
+def make(folder, data_blocks_fs, free_blocks, journal=True, third=None):
+    entries = entry(HFS, b"\x01" * 16, SYSTEM_FIRST, DATA_FIRST - 1, 0, "System") + entry(HFS, b"\x02" * 16, DATA_FIRST, DATA_LAST, 3 << 48, "Data")
+    entries += third or bytes(128)
+    entries = entries.ljust(4 * 128, b"\0")
+    view = os.path.join(folder, "view")
+    with open(view, "wb") as f:
+        f.truncate(BLOCKS * BLOCK)
+        f.seek(BLOCK); f.write(header(1, BLOCKS - 1, 2, entries))
+        f.seek(2 * BLOCK); f.write(entries)
+        f.seek((BLOCKS - 2) * BLOCK); f.write(entries)
+        f.seek((BLOCKS - 1) * BLOCK); f.write(header(BLOCKS - 1, 1, BLOCKS - 2, entries))
+    data = os.path.join(folder, "data")
+    with open(data, "wb") as f:
+        f.truncate(1 << 16)
+        f.seek(1024)
+        f.write(b"HX" + struct.pack(">HI", 5, 0x80002100 if journal else 0x80000100) + bytes(32) + struct.pack(">III", 4096, data_blocks_fs, free_blocks))
+    medium = os.path.join(folder, "medium")
+    with open(medium, "wb") as f:
+        f.truncate(1 << 16)
+        f.write(bytes.fromhex("6a9088cf8afd630ae351e24887e0b98b") + bytes(16) + struct.pack("<QI", MEDIA, 2))
+    return view, data, medium
+
+
+def run(program, folder, args, view, data, medium):
+    env = dict(os.environ, ORCHARD_TEST_VIEW=view, ORCHARD_TEST_DATA=data, ORCHARD_TEST_MEDIUM=medium, ORCHARD_TEST_SYSTEM=data, ORCHARD_TEST_ARGS=args, ORCHARD_TEST_LINUX_NODE=view)
+    done = subprocess.run([program], env=env, capture_output=True, text=True, timeout=60)
+    return done.returncode, done.stdout
+
+
+def table(view):
+    with open(view, "rb") as f:
+        raw = f.read()
+    out = []
+    for lba, entries_lba in ((1, 2), (BLOCKS - 1, BLOCKS - 2)):
+        h = raw[lba * BLOCK:lba * BLOCK + 92]
+        assert zlib.crc32(h[:16] + bytes(4) + h[20:]) == struct.unpack_from("<I", h, 16)[0], "header checksum"
+        entries = raw[entries_lba * BLOCK:entries_lba * BLOCK + 4 * 128]
+        assert zlib.crc32(entries) == struct.unpack_from("<I", h, 88)[0], "entries checksum"
+        out.append(entries)
+    assert out[0] == out[1], "the copy at the end differs"
+    return [out[0][i:i + 128] for i in range(0, 512, 128)], raw
+
+
+def main(program):
+    fs_blocks = DATA_LAST - DATA_FIRST + 1
+    full = fs_blocks * BLOCK
+    three = 3 << 30
+    failures = []
+
+    def case(name, ok):
+        print(("ok   " if ok else "FAIL ") + name)
+        if not ok:
+            failures.append(name)
+
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        before = open(disks[0], "rb").read()
+
+        code, out = run(program, folder, "rd=md0", *disks)
+        case("no argument only reports", code == 1 and "report only" in out and open(disks[0], "rb").read() == before)
+        case("the report names both entries and the chunk size", "1 System" in out and "2 Data" in out and "chunks of 16 MB" in out)
+
+        code, out = run(program, folder, "rd=md0 orchard-data=%d orchard-table=0" % three, *disks)
+        case("shrink only leaves the table", code == 0 and "DONE" in out and open(disks[0], "rb").read() == before)
+
+        code, out = run(program, folder, "rd=md0 orchard-data=%d" % three, *disks)
+        entries, raw = table(disks[0])
+        first, last, attributes = struct.unpack_from("<QQQ", entries[1], 32)
+        lfirst, llast, lattributes = struct.unpack_from("<QQQ", entries[2], 32)
+        case("an already shrunk Data goes on to the table", code == 0 and "already" in out and "DONE" in out)
+        case("Data keeps its start, identity and attributes", first == DATA_FIRST and entries[1][:32] == HFS + b"\x02" * 16 and attributes == 3 << 48)
+        case("Data is exactly the size asked", (last - first + 1) * BLOCK == three)
+        case("Linux takes the rest and ends where Data ended", entries[2][:16] == LINUX and lfirst == last + 1 and llast == DATA_LAST and lattributes == 0)
+        case("Linux has a name and a random identity", entries[2][56:66] == "Linux".encode("utf-16-le") and entries[2][16:32] != bytes(16))
+        case("System and the fourth entry are untouched", entries[0] == before[2 * BLOCK:2 * BLOCK + 128] and entries[3] == bytes(128))
+        changed = [i // BLOCK for i in range(0, len(raw), BLOCK) if raw[i:i + BLOCK] != before[i:i + BLOCK]]
+        case("only the four table blocks changed", changed == [1, 2, BLOCKS - 2, BLOCKS - 1])
+
+        after = raw
+        code, out = run(program, folder, "rd=md0 orchard-data=%d" % three, *disks)
+        case("a second run changes nothing", code == 0 and "already ends there" in out and open(disks[0], "rb").read() == after)
+
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        code, out = run(program, folder, "orchard-data=%d" % (three - 5), *disks)
+        entries, _ = table(disks[0])
+        first, last = struct.unpack_from("<QQ", entries[1], 32)
+        case("a size is rounded up to a whole chunk", code == 0 and (last - first + 1) * BLOCK == three)
+
+    refusals = [
+        ("too little room for what is used", dict(free=100_000), three, "at least"),
+        ("no journal", dict(journal=False), three, "no journal"),
+        ("larger than Data", dict(), full + (64 << 20), "smaller than asked"),
+        ("a third entry already there", dict(third=entry(LINUX, b"\x09" * 16, DATA_LAST + 1, DATA_LAST + 2, 0, "Other")), three, "expected System and Data only"),
+    ]
+    for name, how, size, words in refusals:
+        with tempfile.TemporaryDirectory() as folder:
+            disks = make(folder, fs_blocks, how.get("free", fs_blocks - 200_000), how.get("journal", True), how.get("third"))
+            before = open(disks[0], "rb").read()
+            code, out = run(program, folder, "orchard-data=%d" % size, *disks)
+            case("refused: " + name, "STOPPED" in out and words in out and open(disks[0], "rb").read() == before)
+
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        with open(disks[0], "r+b") as f:
+            f.seek(2 * BLOCK + 130); f.write(b"\xff")
+        before = open(disks[0], "rb").read()
+        code, out = run(program, folder, "orchard-data=%d" % three, *disks)
+        case("refused: a table whose checksum differs", "STOPPED" in out and open(disks[0], "rb").read() == before)
+
+    print("%d failed" % len(failures))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))

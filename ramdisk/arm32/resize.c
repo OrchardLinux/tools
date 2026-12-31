@@ -1,0 +1,750 @@
+/* The 32-bit ramdisk resize (A5 to A6X: HFS+ on LwVM). Experimental, not
+ * offered to users yet. It takes restored_external's place in Apple's
+ * restore ramdisk and is told what to do by the kernel's boot arguments:
+ *
+ *   (nothing)             report only: every disk is opened for reading
+ *   orchard-data=BYTES    shrink iOS's Data volume to BYTES (rounded up to a
+ *                         whole LwVM chunk), then give the space behind it
+ *                         to one Linux partition
+ *   orchard-table=0       with orchard-data: shrink only, leave the table
+ *
+ * The shrink is the kernel's own (HFSIOC_RESIZE_VOLUME, what hfs_resize
+ * calls). The table is changed through the GPT the LwVM driver shows at
+ * /dev/rdisk0s1, the way gptfdisk does it under iOS: the driver writes the
+ * real LwVM header itself.
+ *
+ * A 4s has no USB in this ramdisk, so the screen is the report; a shrink
+ * also leaves its lines in Data's mobile/Media/orchard-resize.log, which iOS
+ * hands out over USB afterwards.
+ *
+ * No 64-bit division anywhere: there is no compiler runtime to link (sizes
+ * are powers of two, so shifts do). */
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define HFS_RESIZE_VOLUME   _IOW('h', 2, uint64_t)
+#define HFS_RESIZE_PROGRESS _IOR('h', 1, uint32_t)
+#define DISK_BLOCK_SIZE     _IOR('d', 24, uint32_t)
+#define DISK_BLOCK_COUNT    _IOR('d', 25, uint64_t)
+#define DISK_SYNCHRONIZE    _IO('d', 22)
+
+int fsctl(const char *path, unsigned long request, void *data, unsigned int options);
+int unmount(const char *dir, int flags);
+int reboot(int how);
+int sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, size_t newlen);
+void arc4random_buf(void *buf, size_t n);
+
+#ifdef HOST_TEST
+/* The Mac test build: the disks are files named by the environment, the
+ * boot arguments come from ORCHARD_TEST_ARGS, and the kernel's shrink is
+ * stood in for by rewriting the test volume's block count. */
+static const char *test_path(const char *name, const char *otherwise)
+{
+	const char *path = getenv(name);
+	return path ? path : otherwise;
+}
+#define VIEW   test_path("ORCHARD_TEST_VIEW", "/nonexistent")
+#define MEDIUM test_path("ORCHARD_TEST_MEDIUM", "/nonexistent")
+#define SYSTEM test_path("ORCHARD_TEST_SYSTEM", "/nonexistent")
+#define DATA   test_path("ORCHARD_TEST_DATA", "/nonexistent")
+#define DATA_BLOCK DATA
+#define LINUX_NODE test_path("ORCHARD_TEST_LINUX_NODE", "/nonexistent")
+#else
+#define VIEW   "/dev/rdisk0s1"
+#define MEDIUM "/dev/rdisk0"
+#define SYSTEM "/dev/rdisk0s1s1"
+#define DATA   "/dev/rdisk0s1s2"
+#define DATA_BLOCK "/dev/disk0s1s2"
+#define LINUX_NODE "/dev/disk0s1s3"
+#endif
+#define MOUNTED "/mnt2"
+#define LOG_FILE MOUNTED "/mobile/Media/orchard-resize.log"
+
+/* What the report says, kept for the log file. */
+static char kept[16384];
+static size_t kept_bytes;
+static int screen = 1;
+
+static void say(const char *format, ...)
+{
+	char line[200];
+	va_list args;
+	va_start(args, format);
+	int n = vsnprintf(line, sizeof line - 1, format, args);
+	va_end(args);
+	if (n < 0)
+		return;
+	if (n > (int)sizeof line - 2)
+		n = sizeof line - 2;
+	line[n++] = '\n';
+	static const char prefix[] = "orchard: ";
+	write(screen, prefix, sizeof prefix - 1);
+	write(screen, line, n);
+	if (kept_bytes + n <= sizeof kept) {
+		memcpy(kept + kept_bytes, line, n);
+		kept_bytes += n;
+	}
+}
+
+static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static void put32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static void put64(uint8_t *p, uint64_t v) { put32(p, (uint32_t)v); put32(p + 4, (uint32_t)(v >> 32)); }
+
+/* log2 of a power of two; -1 for anything else. */
+static int shift_of(uint64_t v)
+{
+	if (!v || (v & (v - 1)))
+		return -1;
+	int s = 0;
+	while (!(v & 1)) {
+		v >>= 1;
+		s++;
+	}
+	return s;
+}
+
+static uint32_t megabytes(uint64_t bytes) { return (uint32_t)(bytes >> 20); }
+
+static uint32_t crc32(const uint8_t *data, size_t count)
+{
+	uint32_t crc = 0xffffffff;
+	for (size_t i = 0; i < count; i++) {
+		crc ^= data[i];
+		for (int bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+	}
+	return ~crc;
+}
+
+/* Raw disks take whole, aligned blocks only. */
+#define MOST_BLOCK 16384
+static uint8_t scratch[MOST_BLOCK] __attribute__((aligned(MOST_BLOCK)));
+
+/* ---- The boot arguments ---- */
+
+static char bootargs[1024];
+
+static void read_bootargs(void)
+{
+#ifdef HOST_TEST
+	const char *given = getenv("ORCHARD_TEST_ARGS");
+	snprintf(bootargs, sizeof bootargs, "%s", given ? given : "");
+#else
+	size_t size = sizeof bootargs - 1;
+	if (sysctlbyname("kern.bootargs", bootargs, &size, 0, 0))
+		bootargs[0] = 0;
+#endif
+}
+
+/* The value of `name=` among the boot arguments; 0 where it is absent. */
+static const char *argument(const char *name)
+{
+	size_t length = strlen(name);
+	for (const char *at = bootargs; *at;) {
+		while (*at == ' ')
+			at++;
+		if (!strncmp(at, name, length) && at[length] == '=')
+			return at + length + 1;
+		while (*at && *at != ' ')
+			at++;
+	}
+	return 0;
+}
+
+/* ---- The Data volume's header ---- */
+
+struct volume {
+	char kind;              /* '+' or 'X' */
+	uint32_t attributes, block_bytes, blocks, free_blocks;
+	int block_shift;
+	uint64_t bytes, used_bytes;
+};
+
+static int read_volume(const char *path, struct volume *v)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		say("%s: open: %s", path, strerror(errno));
+		return -1;
+	}
+	ssize_t got = pread(fd, scratch, sizeof scratch, 0);
+	close(fd);
+	if (got < 1536) {
+		say("%s: read %d: %s", path, (int)got, strerror(errno));
+		return -1;
+	}
+	const uint8_t *h = scratch + 1024;
+	if (h[0] != 'H' || (h[1] != '+' && h[1] != 'X')) {
+		say("%s: no HFS+ volume (%02x%02x)", path, h[0], h[1]);
+		return -1;
+	}
+	v->kind = h[1];
+	v->attributes = be32(h + 4);
+	v->block_bytes = be32(h + 40);
+	v->blocks = be32(h + 44);
+	v->free_blocks = be32(h + 48);
+	v->block_shift = shift_of(v->block_bytes);
+	if (v->block_shift < 9 || v->free_blocks > v->blocks) {
+		say("%s: header makes no sense (block %u)", path, v->block_bytes);
+		return -1;
+	}
+	v->bytes = (uint64_t)v->blocks << v->block_shift;
+	v->used_bytes = (uint64_t)(v->blocks - v->free_blocks) << v->block_shift;
+	return 0;
+}
+
+static void say_volume(const char *path, const struct volume *v)
+{
+	say("%s: H%c %u MB, %u MB used", path, v->kind, megabytes(v->bytes), megabytes(v->used_bytes));
+	say("  block %u, attributes %08x%s", v->block_bytes, v->attributes, (v->attributes & 0x2000) ? " journal" : " NO journal");
+}
+
+/* ---- The LwVM medium: only its size, for the chunk size ---- */
+
+static const uint8_t LWVM_MAGIC[16] = { 0x6a, 0x90, 0x88, 0xcf, 0x8a, 0xfd, 0x63, 0x0a, 0xe3, 0x51, 0xe2, 0x48, 0x87, 0xe0, 0xb9, 0x8b };
+
+/* The size of an LwVM chunk: the power of two that cuts the medium into at
+ * most 1024 chunks. 0 where the medium's header can't be read. */
+static uint64_t chunk_bytes(uint32_t *partitions)
+{
+	int fd = open(MEDIUM, O_RDONLY);
+	if (fd < 0) {
+		say("%s: open: %s", MEDIUM, strerror(errno));
+		return 0;
+	}
+	ssize_t got = pread(fd, scratch, sizeof scratch, 0);
+	close(fd);
+	if (got < 4096 || memcmp(scratch, LWVM_MAGIC, 16)) {
+		say("%s: no LwVM header (read %d)", MEDIUM, (int)got);
+		return 0;
+	}
+	uint64_t media = le64(scratch + 0x20);
+	if (partitions)
+		*partitions = le32(scratch + 0x28);
+	if (media < 8192)
+		return 0;
+	uint64_t shifted = (media - 1) >> 10, chunk = 1;
+	while (shifted) {
+		shifted >>= 1;
+		chunk <<= 1;
+	}
+	return chunk;
+}
+
+/* ---- The table the LwVM driver shows ---- */
+
+static const uint8_t HFS_TYPE[16] = { 0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac };
+static const uint8_t LINUX_TYPE[16] = { 0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 };
+
+#define MOST_ENTRIES_BYTES 65536
+struct table {
+	int fd;
+	uint32_t block_bytes;
+	int block_shift;
+	uint64_t blocks;
+	uint8_t header[MOST_BLOCK];
+	uint64_t entries_lba, backup_lba;
+	uint32_t entry_count, entry_bytes, entries_bytes;
+	uint8_t entries[MOST_ENTRIES_BYTES];
+};
+static struct table table;
+static uint8_t wide[MOST_ENTRIES_BYTES] __attribute__((aligned(MOST_BLOCK)));
+
+static int read_blocks(int fd, uint64_t lba, int shift, uint8_t *into, uint32_t bytes)
+{
+	ssize_t got = pread(fd, wide, bytes, (off_t)(lba << shift));
+	if (got != (ssize_t)bytes)
+		return -1;
+	memcpy(into, wide, bytes);
+	return 0;
+}
+
+static int write_blocks(int fd, uint64_t lba, int shift, const uint8_t *from, uint32_t bytes)
+{
+	memcpy(wide, from, bytes);
+	return pwrite(fd, wide, bytes, (off_t)(lba << shift)) == (ssize_t)bytes ? 0 : -1;
+}
+
+/* A header block's own checks; fills nothing. */
+static int header_holds(const uint8_t *h, uint32_t block_bytes)
+{
+	if (memcmp(h, "EFI PART", 8))
+		return 0;
+	uint32_t size = le32(h + 12);
+	if (size < 92 || size > block_bytes)
+		return 0;
+	uint8_t copy[MOST_BLOCK];
+	memcpy(copy, h, size);
+	memset(copy + 16, 0, 4);
+	return crc32(copy, size) == le32(h + 16);
+}
+
+static void seal_header(uint8_t *h)
+{
+	uint32_t size = le32(h + 12);
+	memset(h + 16, 0, 4);
+	put32(h + 16, crc32(h, size));
+}
+
+static int open_table(int flags)
+{
+	struct table *t = &table;
+	t->fd = open(VIEW, flags);
+	if (t->fd < 0) {
+		say("%s: open: %s", VIEW, strerror(errno));
+		return -1;
+	}
+#ifdef HOST_TEST
+	struct stat st;
+	fstat(t->fd, &st);
+	t->block_bytes = 4096;
+	t->blocks = (uint64_t)st.st_size >> 12;
+#else
+	if (ioctl(t->fd, DISK_BLOCK_SIZE, &t->block_bytes) || ioctl(t->fd, DISK_BLOCK_COUNT, &t->blocks)) {
+		say("%s: size: %s", VIEW, strerror(errno));
+		return -1;
+	}
+#endif
+	t->block_shift = shift_of(t->block_bytes);
+	if (t->block_shift < 9 || t->block_bytes > MOST_BLOCK) {
+		say("%s: block size %u", VIEW, t->block_bytes);
+		return -1;
+	}
+	if (read_blocks(t->fd, 1, t->block_shift, t->header, t->block_bytes)) {
+		say("%s: reading the header: %s", VIEW, strerror(errno));
+		return -1;
+	}
+	if (!header_holds(t->header, t->block_bytes)) {
+		say("%s: no table with a good checksum", VIEW);
+		return -1;
+	}
+	t->backup_lba = le64(t->header + 32);
+	t->entries_lba = le64(t->header + 72);
+	t->entry_count = le32(t->header + 80);
+	t->entry_bytes = le32(t->header + 84);
+	if (t->entry_bytes < 128 || t->entry_bytes > 4096 || !t->entry_count || t->entry_count > 512 ||
+	    t->entry_count * t->entry_bytes > MOST_ENTRIES_BYTES) {
+		say("%s: %u entries of %u bytes", VIEW, t->entry_count, t->entry_bytes);
+		return -1;
+	}
+	uint32_t bytes = t->entry_count * t->entry_bytes;
+	t->entries_bytes = (bytes + t->block_bytes - 1) & ~(t->block_bytes - 1);
+	if (read_blocks(t->fd, t->entries_lba, t->block_shift, t->entries, t->entries_bytes)) {
+		say("%s: reading the entries: %s", VIEW, strerror(errno));
+		return -1;
+	}
+	if (crc32(t->entries, bytes) != le32(t->header + 88)) {
+		say("%s: the entries' checksum differs", VIEW);
+		return -1;
+	}
+	return 0;
+}
+
+static uint8_t *entry(uint32_t index) { return table.entries + index * table.entry_bytes; }
+
+static int entry_used(uint32_t index)
+{
+	static const uint8_t none[16];
+	return memcmp(entry(index), none, 16) != 0;
+}
+
+static void say_table(void)
+{
+	struct table *t = &table;
+	say("%s: block %u, %u MB", VIEW, t->block_bytes, megabytes(t->blocks << t->block_shift));
+	say("  revision %08x, usable %llu..%llu, backup at %llu", le32(t->header + 8),
+	    (unsigned long long)le64(t->header + 40), (unsigned long long)le64(t->header + 48), (unsigned long long)t->backup_lba);
+	for (uint32_t i = 0; i < t->entry_count; i++) {
+		if (!entry_used(i))
+			continue;
+		const uint8_t *e = entry(i);
+		char name[37];
+		int n = 0;
+		for (; n < 36 && e[56 + 2 * n]; n++)
+			name[n] = e[56 + 2 * n] < 0x7f && !e[57 + 2 * n] ? e[56 + 2 * n] : '?';
+		name[n] = 0;
+		uint64_t first = le64(e + 32), last = le64(e + 40);
+		say("  %u %s: %llu..%llu, %u MB", i + 1, name, (unsigned long long)first, (unsigned long long)last,
+		    megabytes((last - first + 1) << t->block_shift));
+		say("    type %08x attributes %08x%08x", le32(e), le32(e + 52), le32(e + 48));
+	}
+}
+
+/* Data ends at `data_bytes` behind its start; one Linux entry takes what
+ * Data gives up, and never a block past Data's old end (a table that
+ * reaches further keeps iOS from starting, as Project Cascadia measured).
+ * 1 = written, 0 = it was like that already, -1 = refused or failed. */
+static int change_table(uint64_t data_bytes, uint64_t chunk)
+{
+	struct table *t = &table;
+	if (open_table(O_RDWR))
+		return -1;
+	uint32_t used = 0;
+	for (uint32_t i = 0; i < t->entry_count; i++)
+		used += entry_used(i);
+	uint8_t *data = entry(1), *linux_entry = entry(2);
+	if (used < 2 || !entry_used(0) || !entry_used(1) || memcmp(data, HFS_TYPE, 16)) {
+		say("table: not System and Data first; nothing written");
+		return -1;
+	}
+	uint64_t first = le64(data + 32), last = le64(data + 40);
+	uint64_t blocks = data_bytes >> t->block_shift, new_last = first + blocks - 1;
+	if (!blocks || (blocks << t->block_shift) != data_bytes || (data_bytes & (chunk - 1))) {
+		say("table: %llu bytes is no whole number of chunks", (unsigned long long)data_bytes);
+		return -1;
+	}
+	if (used == 3 && entry_used(2) && !memcmp(linux_entry, LINUX_TYPE, 16) && last == new_last && le64(linux_entry + 32) == last + 1) {
+		say("table: Data already ends there, with Linux behind it");
+		return 0;
+	}
+	if (used != 2) {
+		say("table: %u entries, expected System and Data only; nothing written", used);
+		return -1;
+	}
+	if (new_last >= last) {
+		say("table: Data's entry is no larger than that; nothing written");
+		return -1;
+	}
+	if (t->entry_count < 3) {
+		say("table: no room for a third entry; nothing written");
+		return -1;
+	}
+
+	put64(data + 40, new_last);
+	memset(linux_entry, 0, t->entry_bytes);
+	memcpy(linux_entry, LINUX_TYPE, 16);
+	arc4random_buf(linux_entry + 16, 16);
+	linux_entry[16 + 7] = (linux_entry[16 + 7] & 0x0f) | 0x40;
+	linux_entry[16 + 8] = (linux_entry[16 + 8] & 0x3f) | 0x80;
+	put64(linux_entry + 32, new_last + 1);
+	put64(linux_entry + 40, last);
+	static const char name[] = "Linux";
+	for (size_t i = 0; i < sizeof name - 1; i++)
+		linux_entry[56 + 2 * i] = name[i];
+	uint32_t checksum = crc32(t->entries, t->entry_count * t->entry_bytes);
+
+	/* gptfdisk's order: the copy at the end first, then the table itself. */
+	uint8_t backup[MOST_BLOCK];
+	if (t->backup_lba > 1 && t->backup_lba < t->blocks && !read_blocks(t->fd, t->backup_lba, t->block_shift, backup, t->block_bytes) &&
+	    header_holds(backup, t->block_bytes) && le32(backup + 80) == t->entry_count && le32(backup + 84) == t->entry_bytes) {
+		uint64_t backup_entries = le64(backup + 72);
+		put32(backup + 88, checksum);
+		seal_header(backup);
+		if (write_blocks(t->fd, backup_entries, t->block_shift, t->entries, t->entries_bytes) ||
+		    write_blocks(t->fd, t->backup_lba, t->block_shift, backup, t->block_bytes))
+			say("table: the copy at the end was not written: %s", strerror(errno));
+	} else {
+		say("table: no copy at the end to update");
+	}
+	put32(t->header + 88, checksum);
+	seal_header(t->header);
+	if (write_blocks(t->fd, t->entries_lba, t->block_shift, t->entries, t->entries_bytes)) {
+		say("table: writing the entries: %s", strerror(errno));
+		return -1;
+	}
+	if (write_blocks(t->fd, 1, t->block_shift, t->header, t->block_bytes)) {
+		say("table: writing the header: %s", strerror(errno));
+		return -1;
+	}
+	fsync(t->fd);
+#ifndef HOST_TEST
+	ioctl(t->fd, DISK_SYNCHRONIZE);
+#endif
+	close(t->fd);
+	say("table: Data ends at block %llu, Linux %llu..%llu", (unsigned long long)new_last, (unsigned long long)(new_last + 1), (unsigned long long)last);
+
+	/* The driver takes the change over on the next read inside a partition. */
+	int fd = open(SYSTEM, O_RDONLY);
+	if (fd >= 0) {
+		pread(fd, scratch, sizeof scratch, 0);
+		close(fd);
+	}
+	sync();
+	return 1;
+}
+
+/* What the driver made of it: the table read again, the new disk node, and
+ * the count of partitions in the medium's own header. */
+static int check_table(uint64_t data_bytes)
+{
+	if (open_table(O_RDONLY))
+		return -1;
+	close(table.fd);
+	say_table();
+	const uint8_t *data = entry(1), *linux_entry = entry(2);
+	uint64_t size = (le64(data + 40) - le64(data + 32) + 1) << table.block_shift;
+	if (size != data_bytes || !entry_used(2) || memcmp(linux_entry, LINUX_TYPE, 16)) {
+		say("table: reads back differently: NOT changed");
+		return -1;
+	}
+	int node = -1;
+	for (int i = 0; i < 10 && (node = access(LINUX_NODE, F_OK)); i++)
+		sleep(1);
+	say("%s: %s", LINUX_NODE, node ? "not there" : "there");
+	uint32_t partitions = 0;
+	if (chunk_bytes(&partitions))
+		say("%s: the LwVM header counts %u partitions", MEDIUM, partitions);
+	return 0;
+}
+
+/* ---- Programs of the ramdisk ---- */
+
+static int run(char *const argv[])
+{
+#ifdef HOST_TEST
+	(void)argv;
+	return 0;
+#else
+	char *const env[] = { 0 };
+	pid_t child;
+	int status = -1, failed = posix_spawn(&child, argv[0], 0, 0, argv, env);
+	if (failed) {
+		say("%s: %s", argv[0], strerror(failed));
+		return -1;
+	}
+	while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+		;
+	return status;
+#endif
+}
+
+static int mounted;
+
+static int mount_data(void)
+{
+	if (mounted)
+		return 0;
+	mkdir(MOUNTED, 0755);
+	char *const argv[] = { "/sbin/mount_hfs", (char *)DATA_BLOCK, MOUNTED, 0 };
+	int status = run(argv);
+	if (status) {
+		say("mounting Data: status %04x", status);
+		return -1;
+	}
+	mounted = 1;
+	return 0;
+}
+
+static int unmount_data(void)
+{
+	if (!mounted)
+		return 0;
+#ifndef HOST_TEST
+	sync();
+	for (int i = 0; i < 10; i++) {
+		if (!unmount(MOUNTED, 0)) {
+			mounted = 0;
+			return 0;
+		}
+		sleep(1);
+	}
+	say("unmounting Data: %s", strerror(errno));
+	return -1;
+#else
+	mounted = 0;
+	return 0;
+#endif
+}
+
+/* The report so far, where iOS hands it out over USB. Data is mounted. */
+static void keep_log(void)
+{
+#ifndef HOST_TEST
+	int fd = open(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		say("log file: %s", strerror(errno));
+		return;
+	}
+	write(fd, kept, kept_bytes);
+	fchown(fd, 501, 501);
+	fsync(fd);
+	close(fd);
+#endif
+}
+
+/* ---- The shrink ---- */
+
+/* Says how far the kernel's shrink is, until it is killed. */
+#ifndef HOST_TEST
+static pid_t watch_shrink(void)
+{
+	pid_t child = fork();
+	if (child)
+		return child;
+	uint32_t last = 0xffffffff;
+	for (;;) {
+		sleep(2);
+		uint32_t progress = 0;
+		if (!fsctl(MOUNTED, HFS_RESIZE_PROGRESS, &progress, 0) && progress != last) {
+			say("shrinking: %u%%", progress);
+			last = progress;
+		}
+	}
+}
+#endif
+
+/* 0 = Data's file system is `target` bytes now (or was already). */
+static int shrink(uint64_t target, const struct volume *before)
+{
+	if (before->bytes == target) {
+		say("Data is %u MB already", megabytes(target));
+		return 0;
+	}
+	if (target > before->bytes) {
+		say("Data is %u MB, smaller than asked: nothing done", megabytes(before->bytes));
+		return -1;
+	}
+	/* The kernel needs free room to move blocks into; an eighth of what is
+	 * used and 256 MB on top is this program's own caution. */
+	uint64_t least = before->used_bytes + (before->used_bytes >> 3) + (256u << 20);
+	if (target < least) {
+		say("Data needs %u MB at least: nothing done", megabytes(least));
+		return -1;
+	}
+	if (!(before->attributes & 0x2000)) {
+		say("Data has no journal: the kernel can't shrink it");
+		return -1;
+	}
+	if (target & (before->block_bytes - 1)) {
+		say("the size is no whole number of Data's blocks");
+		return -1;
+	}
+	if (mount_data())
+		return -1;
+	say("shrinking Data %u -> %u MB", megabytes(before->bytes), megabytes(target));
+	keep_log();
+#ifdef HOST_TEST
+	/* Stands in for the kernel: the test volume's block count. */
+	int fd = open(DATA, O_RDWR), failed = 0, why = 0;
+	uint32_t blocks = (uint32_t)(target >> before->block_shift), free_blocks = before->free_blocks - (before->blocks - blocks);
+	uint8_t counts[8] = { blocks >> 24, blocks >> 16, blocks >> 8, blocks, free_blocks >> 24, free_blocks >> 16, free_blocks >> 8, free_blocks };
+	pwrite(fd, counts, 8, 1024 + 44);
+	close(fd);
+#else
+	pid_t watcher = watch_shrink();
+	uint64_t size = target;
+	int failed = fsctl(MOUNTED, HFS_RESIZE_VOLUME, &size, 0), why = errno;
+	if (watcher > 0) {
+		kill(watcher, SIGKILL);
+		waitpid(watcher, 0, 0);
+	}
+#endif
+	if (failed)
+		say("the kernel refused the shrink: %s (%d)", strerror(why), why);
+	else
+		say("the kernel shrank Data");
+	keep_log();
+	if (unmount_data())
+		return -1;
+	if (failed)
+		return -1;
+	struct volume after;
+	if (read_volume(DATA, &after))
+		return -1;
+	say_volume(DATA, &after);
+	if (after.bytes != target) {
+		say("Data reads back as %llu bytes, not %llu", (unsigned long long)after.bytes, (unsigned long long)target);
+		return -1;
+	}
+#ifndef HOST_TEST
+	if (!access("/sbin/fsck_hfs", X_OK)) {
+		say("checking Data (fsck_hfs, reads only)");
+		char *const argv[] = { "/sbin/fsck_hfs", "-n", "-f", DATA, 0 };
+		int status = run(argv);
+		say("fsck_hfs: status %04x", status);
+		if (status)
+			return -1;
+	}
+#endif
+	return 0;
+}
+
+/* ---- */
+
+static void report(void)
+{
+	struct volume v;
+	if (!read_volume(SYSTEM, &v))
+		say_volume(SYSTEM, &v);
+	if (!read_volume(DATA, &v))
+		say_volume(DATA, &v);
+	uint32_t partitions = 0;
+	uint64_t chunk = chunk_bytes(&partitions);
+	if (chunk)
+		say("%s: LwVM, %u partitions, chunks of %u MB", MEDIUM, partitions, megabytes(chunk));
+	if (!open_table(O_RDONLY)) {
+		close(table.fd);
+		say_table();
+	}
+}
+
+static void leave(int restart)
+{
+#ifdef HOST_TEST
+	exit(restart ? 0 : 1);
+#else
+	if (restart) {
+		say("restarting into iOS in 20 s");
+		sleep(20);
+		sync();
+		reboot(0);
+	}
+	say("hold Home and Power to leave");
+	for (;;)
+		sleep(60);
+#endif
+}
+
+int main(void)
+{
+#ifndef HOST_TEST
+	int console = open("/dev/console", O_WRONLY);
+	if (console >= 0)
+		screen = console;
+	/* The flash driver publishes the disks after launchd has started us. */
+	for (int i = 0; i < 30 && access(DATA_BLOCK, F_OK); i++)
+		sleep(1);
+#endif
+	read_bootargs();
+	const char *asked = argument("orchard-data"), *with_table = argument("orchard-table");
+	say("32-bit resize; %s", asked ? "shrinking" : "report only, nothing is written");
+	report();
+	if (!asked)
+		leave(0);
+
+	uint64_t chunk = chunk_bytes(0);
+	struct volume before;
+	if (!chunk || read_volume(DATA, &before))
+		leave(0);
+	uint64_t target = strtoull(asked, 0, 10);
+	target = (target + chunk - 1) & ~(chunk - 1);
+	if (!target)
+		leave(0);
+
+	int done = shrink(target, &before);
+	if (!done && !(with_table && with_table[0] == '0')) {
+		done = change_table(target, chunk);
+		if (done >= 0)
+			done = check_table(target);
+	}
+	say(done ? "STOPPED: see above" : "DONE: Data is %u MB", megabytes(target));
+	if (!mount_data()) {
+		keep_log();
+		unmount_data();
+	}
+	leave(1);
+	return 0;
+}
