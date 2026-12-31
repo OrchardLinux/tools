@@ -360,6 +360,32 @@ impl Ssh {
         Ssh::wait(command, stdin, most)
     }
 
+    /// What `script` prints, byte for byte.
+    fn bytes(&self, script: &str, most: Duration) -> Result<Vec<u8>> {
+        let mut command = self.command();
+        command.arg(script);
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut out = child.stdout.take().expect("piped");
+        let reader = std::thread::spawn(move || {
+            let mut data = Vec::new();
+            out.read_to_end(&mut data).map(|_| data)
+        });
+        let until = Instant::now() + most;
+        let done = loop {
+            match child.try_wait()? {
+                Some(status) => break status.success(),
+                None if Instant::now() > until => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let data = reader.join().map_err(|_| fail("reading from the device ended early"))??;
+        done.then_some(data).ok_or_else(|| fail("the device could not send them"))
+    }
+
     fn must(&self, script: &str, what: &str, stdin: Option<&[u8]>) -> Result<()> {
         let ran = self.sh(script, stdin, Duration::from_secs(120))?;
         match ran.code {
@@ -491,7 +517,7 @@ fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
             if json_field(&verified.stdout, "matches").as_deref() != Some("true") {
                 return Err(fail(format!("iOS's shrunk Data does not check out: {}", verified.stdout.trim())));
             }
-            orchard_formats::lwvm::allow_n42_release(true);
+            confirmed(ssh)?;
             say("iOS's Data is 3 GiB already (iOS checked it)");
             return Ok(());
         }
@@ -514,8 +540,20 @@ fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
     if json_field(&verified.stdout, "matches").as_deref() != Some("true") {
         return Err(fail(format!("the shrunk Data filesystem does not check out: {}", verified.stdout.trim())));
     }
-    orchard_formats::lwvm::allow_n42_release(true);
+    confirmed(ssh)?;
     say("iOS's Data is 3 GiB");
+    Ok(())
+}
+
+/// Notes the partition table whose Data iOS has just checked: only that one
+/// may the install cut to 3 GiB.
+fn confirmed(ssh: &Ssh) -> Result<()> {
+    let read = ssh.bytes(&format!("{RESIZE_REMOTE} headers"), Duration::from_secs(120))?;
+    let (Some(table), Some(copy)) = (read.get(..4096), read.get(4096..8192)) else {
+        return Err(fail("the partition table could not be read"));
+    };
+    orchard_formats::lwvm::parse(table, copy, None).map_err(|e| fail(format!("the partition table: {e}")))?;
+    orchard_formats::lwvm::allow_n42_release(Some(table));
     Ok(())
 }
 
@@ -527,6 +565,8 @@ pub fn enter(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: 
 }
 
 fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate::ibss::ArmUse, password: Option<String>, say: &dyn Fn(&str)) -> Result<Outcome> {
+    // What iOS confirmed before was for that try.
+    orchard_formats::lwvm::allow_n42_release(None);
     say("Preparing the patched iBSS");
     let ibss = ibss(executor, board)?;
     // The m1n1 that follows kDFU, while the phone is still in iOS: without

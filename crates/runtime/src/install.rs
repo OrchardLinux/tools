@@ -136,7 +136,7 @@ fn may_take_whole(approval: Option<&Approval>, device: Option<&Device>, plain: &
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, approval: None, read: None, table: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, approval: None, read: None, said: None, table: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
     tx
 }
 
@@ -160,6 +160,10 @@ struct Worker {
     approval: Option<Approval>,
     /// The last reading sent to the flow, and the table it was made from.
     read: Option<Layout>,
+    /// What the open session said of the storage (its reading, or that it
+    /// can't be read): said again to a device that left USB for a moment
+    /// and is back as it was, whose session stays open.
+    said: Option<Event>,
     table: Option<Gpt>,
     /// A fresh session was already tried after a protocol error.
     protocol_retried: bool,
@@ -255,15 +259,18 @@ fn account_fits(release: &Release, account: &Account) -> bool {
 const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
 
 /// An install into a disk file (`--disk`) goes only into that file. The
-/// install system reports the disk it reads; the attached file is exactly
-/// the file's size (its Hello says so, `orchard_usb::disk`). Any other disk
+/// install system reports the disk it reads; the attached file is a network
+/// block device there (`orchard-disk-usb` attaches it as `/dev/nbdN`) of
+/// exactly the file's size (its Hello says so, `orchard_usb::disk`). A size
+/// alone could be the device's own storage by chance. Any other disk
 /// is the device's own storage, read by an install system that didn't
 /// attach the file (one from before installs into a disk file, tools#103):
 /// planning on it would ask for a split, or write into iPadOS's storage.
 fn check_disk_file(gpt: &Gpt, file: Option<&Path>) -> Result<()> {
     let Some(file) = file else { return Ok(()) };
     let bytes = std::fs::metadata(file).map_err(|e| Error::new(Code::Io, format!("{}: {e}", file.display())))?.len();
-    if gpt.disk.bytes == bytes {
+    let attached = gpt.disk.path.strip_prefix("/dev/nbd").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if attached && gpt.disk.bytes == bytes {
         return Ok(());
     }
     Err(Error::new(
@@ -498,7 +505,7 @@ impl Worker {
                     if !changed || self.session.is_none() {
                         continue;
                     }
-                    (self.read, self.gpt) = (None, None);
+                    (self.read, self.gpt, self.said) = (None, None, None);
                     self.current = None;
                     match self.session().and_then(|s| Ok(s.info()?.phase)) {
                         Ok(Phase::Ready) => self.inspect(),
@@ -547,14 +554,16 @@ impl Worker {
             return;
         };
         self.read = Some(layout.clone());
-        self.send(match whole {
+        let event = match whole {
             true => Event::EnvReadWhole { device, layout },
             // What it is of: the disk file this computer serves, or the
             // device's own storage. The flow takes only the one its
             // install is for.
             false if self.disk.is_some() => Event::DiskRead { device, layout },
             false => Event::EnvRead { device, layout },
-        });
+        };
+        self.said = Some(event.clone());
+        self.send(event);
     }
 
     /// Refuses unless the flow approved exactly the reading the worker
@@ -697,15 +706,24 @@ impl Worker {
         self.session.as_mut().ok_or(Fail::Other(Error::new(Code::NotFound, "the install system is not connected")))
     }
 
+    /// The flow forgot what was said of a device that left USB, if only for
+    /// a moment: said again, while nothing is approved yet.
+    fn say_again(&self) {
+        if let Some(said) = self.said.clone().filter(|_| self.approval.is_none() && !self.done()) {
+            self.send(said);
+        }
+    }
+
     /// Opens the session and reports by the device's phase.
     fn open(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<(), Fail> {
         // Selecting the receiver interface starts a new protocol session. A
         // repeated Attached event for this enumeration keeps its live owner.
         if self.session.is_some() && self.usb.as_ref().is_some_and(|current| same_enumeration(current, usb)) {
+            self.say_again();
             return Ok(());
         }
         // Another session: what the one before read is no reading of this one.
-        (self.read, self.table) = (None, None);
+        (self.read, self.table, self.said) = (None, None, None);
         let info = match self.connect(usb, device.clone()) {
             // Serving another disk: started again, it comes back by itself
             // (the stick in its boot ROM's download mode), and the flow
@@ -738,7 +756,9 @@ impl Worker {
                 // goes instead. (A disk file that can't be read is a failure.)
                 Err(Fail::Proto(Failure::Refused(refusal))) if refusal.code == "disk" && self.disk.is_none() => {
                     orchard_cache::note!("{} install: the storage can't be read: {}", stamp(), refusal.message);
-                    self.send(Event::StorageUnreadable { device: device.id.clone(), why: refusal.message });
+                    let said = Event::StorageUnreadable { device: device.id.clone(), why: refusal.message };
+                    self.said = Some(said.clone());
+                    self.send(said);
                     Ok(())
                 }
                 other => other,
@@ -1860,6 +1880,7 @@ mod tests {
             file_root: None,
             approval: None,
             read: None,
+            said: None,
             table: None,
             protocol_retried: false,
             silence_retried: false,
@@ -1936,6 +1957,24 @@ mod tests {
             kind: orchard_usb::Kind::Timeout,
             detail: "the install system went silent".into(),
         }))
+    }
+
+    /// A device back on USB as it was keeps its session, and what that
+    /// session read is said again, until something is approved on it.
+    #[test]
+    fn a_device_back_as_it_was_has_its_reading_said_again() {
+        let (mut worker, events, _cache) = worker(false);
+        worker.device = Some(test_device());
+        worker.say_again();
+        assert!(events.try_recv().is_err(), "nothing was read yet");
+        worker.send_reading(emmc_layout(8 << 30));
+        let first = events.try_recv().unwrap();
+        assert!(matches!(&first, Event::EnvRead { .. }), "{first:?}");
+        worker.say_again();
+        assert_eq!(events.try_recv().unwrap(), first);
+        worker.approval = Some(Approval { device: test_device().id, whole: None, place: None });
+        worker.say_again();
+        assert!(events.try_recv().is_err(), "an approval is for the reading it was given on");
     }
 
     #[test]
@@ -2203,6 +2242,10 @@ mod tests {
         assert!(text.contains("/dev/nvme0n1") && text.contains(&file.display().to_string()), "{text}");
         // An install system that doesn't say how large its disk is can't show it read the file.
         assert!(check_disk_file(&read_disk("/dev/nbd0", 0), Some(&file)).is_err());
+        // The device's own storage, of the file's very size.
+        for own in ["/dev/nvme0n1", "/dev/mmcblk0", "/dev/nbd", "/dev/nbd0p1"] {
+            assert!(check_disk_file(&read_disk(own, size), Some(&file)).is_err(), "{own}");
+        }
     }
 
     #[test]

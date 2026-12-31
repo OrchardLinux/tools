@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard exec` works on a running install system, over the USB cable. It
+  ended with "Host key verification failed".
+- Where a system's release can't be loaded, `orchard install` says so and
+  offers to try again, instead of standing at "Reading the release".
+- A cable that loses contact for a moment while you choose a system no longer
+  leaves the install at "Starting your iPad".
 - `orchard install` goes step by step in the look of `orchard resize`, on
   every device and with every option: the device, the system, the storage,
   DFU mode and the account, answered while the device starts. On 64-bit
@@ -141,6 +147,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard install` can erase iOS and give the system the whole storage, also
   where there is no room beside iOS. It takes one round into DFU mode and
   asks for `erase` after naming what goes.
+- iPhone 5: a storage shrink that iOS confirmed on one phone no longer lets
+  the install release the storage of another phone in the same run.
 - What an install lists as erased is now only what it replaces, in scripts
   and in the app too. Other systems were listed although they always stayed.
 - On the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s) `orchard resize` and the
@@ -321,6 +329,7 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `--device BOARD` works on every command that works on one device
   (`orchard shell --device j71b`): only devices of that board, beside
   `--location` and `--ecid`.
+- `--device` now matches a device that is running iOS: `orchard install` and `orchard launch` no longer wait for an iPhone that is already connected.
 - `orchard shell` and `orchard exec` keep a reinstalled system's new SSH
   host key apart from other devices': a Fire TV Stick installed with this
   orchard has its own name for its key, as an iPad has, and a system
@@ -470,9 +479,17 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   product, and leaves out the CPID, BDID and ECID columns where no listed
   device has them. Ctrl-C at one of `orchard install`'s questions says
   "Stopped by Ctrl-C." instead of ending without a word.
+- Linux: `--busy-cpu` (`ORCHARD_BUSY_CPU=1`, and the installer's "Keep CPU
+  cores busy") keeps the other cores busy at the lowest priority, so they
+  only take time nothing else wants. udev, which gives your account the
+  device's new USB node when it comes back after checkm8's DFU abort, is no
+  longer competing with them while checkra1n 0.12.4 opens that node
+  (tools#458).
 
 ### Installer and launcher
 
+- "Use the whole iPad instead" also stands where the storage isn't prepared
+  yet, for an iPad whose storage can't be split.
 - The installer's run log no longer contains your Apple ID, its password or
   the code Apple sends, nor the system's password and PIN or iOS's root
   password: a log can be shared as it is.

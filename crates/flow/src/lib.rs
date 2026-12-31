@@ -2560,6 +2560,10 @@ impl Flow {
                 vec![Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage]
             }
             State::Launching { .. } => vec![Asset::Palera1n, Asset::Chain],
+            // The system's release is read with its root: what these ask
+            // (its name, the space it needs) waits for that, not for the
+            // root itself.
+            State::Found { .. } | State::DownloadSteps { .. } if self.release.is_none() => vec![Asset::RootImage],
             _ => Vec::new(),
         };
         // A start or a write held back until its files are here.
@@ -2874,7 +2878,8 @@ impl Flow {
 
     /// The install system runs with nothing written, on a board that starts
     /// without iPadOS: the whole disk can still be chosen there, with no
-    /// second round into DFU mode. The terminal's storage step offers it.
+    /// second round into DFU mode. The terminal's storage step offers it, and
+    /// the window's "not prepared" screen.
     pub fn whole_ipad_from_here(&self) -> bool {
         matches!(&self.state, State::CreateAccount { device, env: Some(layout), .. } | State::NotPrepared { device, env: Some(layout) }
             if rules::whole_ipad(device) && !device.whole_device && !self.disk_install && layout.total_gb > 0 && layout.ipados_gb > 0)

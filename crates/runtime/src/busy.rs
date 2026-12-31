@@ -13,6 +13,13 @@
 //! within 1 to 8 seconds. Keeping the CPU out of its sleep states or at its
 //! highest clock did not do it, and a busy loop on the tool's own core made
 //! it worse.
+//!
+//! The busy threads run at the lowest priority there is (Linux's
+//! SCHED_IDLE): a core runs one only when nothing else on it wants to run.
+//! They keep every core busy all the same, but never hold up other work,
+//! such as udev giving the user's account the device's new node when it
+//! comes back after checkm8's DFU abort: checkra1n 0.12.4 opens that node
+//! at once and gives up when it is refused (tools#458).
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -102,6 +109,23 @@ fn stay_on_all(cores: &[usize]) {
 #[cfg(not(target_os = "linux"))]
 fn stay_on_all(_cores: &[usize]) {}
 
+/// Puts the calling thread below every other (SCHED_IDLE): it runs only
+/// when nothing else on its core wants to. Any account may do this.
+#[cfg(target_os = "linux")]
+fn give_way() -> bool {
+    // SAFETY: a zeroed sched_param is priority 0, the only one SCHED_IDLE
+    // takes; pid 0 is the calling thread.
+    unsafe {
+        let param: libc::sched_param = std::mem::zeroed();
+        libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn give_way() -> bool {
+    false
+}
+
 /// Runs `work`, which starts `tool` from this thread, the `--busy-cpu` way:
 /// this thread, and so the tool it starts, on one core, and every other
 /// core busy until `work` is done. Without the switch, `work` alone.
@@ -153,7 +177,8 @@ pub struct Busy {
 }
 
 impl Busy {
-    /// One busy thread on each of `cores`, until `finish`.
+    /// One busy thread on each of `cores`, at the lowest priority, until
+    /// `finish`.
     pub fn start(cores: &[usize]) -> Busy {
         let stop = Arc::new(AtomicBool::new(false));
         let threads = cores
@@ -162,6 +187,9 @@ impl Busy {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
                     stay_on(core);
+                    if cfg!(target_os = "linux") && !give_way() {
+                        orchard_cache::note!("busy CPU: core {core} could not be set to the lowest priority: {}", std::io::Error::last_os_error());
+                    }
                     let mut n = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         for _ in 0..1 << 16 {
@@ -193,5 +221,18 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(busy.threads.iter().all(|t| !t.is_finished()));
         busy.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_thread_gives_way_to_every_other() {
+        let policy = std::thread::spawn(|| {
+            assert!(give_way(), "{}", std::io::Error::last_os_error());
+            // SAFETY: only a system call about the calling thread.
+            unsafe { libc::sched_getscheduler(0) }
+        });
+        assert_eq!(policy.join().unwrap(), libc::SCHED_IDLE);
+        // SAFETY: as above, for the test's own thread, which stays as it was.
+        assert_ne!(unsafe { libc::sched_getscheduler(0) }, libc::SCHED_IDLE);
     }
 }

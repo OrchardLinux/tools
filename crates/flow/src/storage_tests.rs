@@ -553,6 +553,21 @@ fn a_kept_failure_is_never_given_to_another_device() {
     assert!(flow.after_system.is_none() && flow.install_problem.is_none());
 }
 
+/// A blink of the cable while the list is up: what the install system said
+/// is dropped with the device, and what its worker says again as it is back
+/// goes on from there.
+#[test]
+fn a_reading_said_again_after_a_blink_goes_on() {
+    let a = phone32();
+    let read = || Event::EnvRead { device: phone32().id, layout: Layout { total_gb: 32, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] } };
+    let attached = || Event::Attached { device: phone32(), mode: UsbMode::Install };
+    let flow = Flow { options: terminal(), asks_system: true, ..Flow::new() };
+    let (flow, _) = steps(flow, vec![Event::Started, attached(), Event::Systems(listed()), read()]);
+    assert!(flow.after_system.is_some(), "{:?}", flow.state);
+    let (flow, _) = steps(flow, vec![Event::Detached { id: a.id.clone() }, attached(), read(), Event::Continue, Event::Release(release())]);
+    assert!(matches!(&flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
+}
+
 /// Review 3: a storage that is read after all is no longer unreadable,
 /// and one said unreadable in a state that asks nothing greys nothing.
 #[test]

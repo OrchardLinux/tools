@@ -465,6 +465,12 @@ impl Watcher {
         self.told.get(usb.identity.udid.as_deref()?)?.product.clone()
     }
 
+    /// A listed device's board, as far as it tells: what USB shows, else the
+    /// board of the model it told while running iOS.
+    pub fn board_of(&self, catalog: &Catalog, usb: &orchard_usb::Device) -> Option<String> {
+        board_of(catalog, usb).or_else(|| catalog.board_for_product(&self.told_product(usb)?).ok().map(|b| b.name))
+    }
+
     /// Whether this UDID has been asked about.
     pub fn knows(&self, udid: &str) -> bool {
         self.told.contains_key(&udid.to_ascii_lowercase())
@@ -869,6 +875,17 @@ mod tests {
         assert!(!only.board_is(Some("j71b")));
         assert!(!only.board_is(None), "a device that has not told its board is not it yet");
         assert!(Only::default().board_is(None), "no board named: any");
+    }
+
+    #[test]
+    fn a_device_running_ios_has_the_board_of_the_model_it_told() {
+        let Ok(catalog) = Catalog::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join("orchard").as_path()) else { return };
+        let mut watcher = Watcher::default();
+        let udid = "0123456789abcdef0123456789abcdef01234567";
+        let ios = usb_at(orchard_usb::Mode::Normal, udid, "2-1");
+        assert_eq!(watcher.board_of(&catalog, &ios), None);
+        watcher.learn(udid, lockdown::Answers { product: Some("iPhone5,1".into()), ..Default::default() });
+        assert_eq!(watcher.board_of(&catalog, &ios).as_deref(), Some("n41"));
     }
 
     #[test]
