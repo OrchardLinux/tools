@@ -13,6 +13,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- An installed system's `ssh` name is its device's model: `ssh iphone-6s`,
+  and `iphone-6s-2` for a second one, in place of `iphone` and `iphone-2`.
+  A device that has a name keeps it until the next install on it.
+- How long a step took is always said in seconds ("Installed Omarchy A in 104
+  seconds"), no longer in rounded minutes.
+- A terminal window made narrower while a question is open no longer leaves
+  a part of the question standing above it.
 - `orchard exec` works on a running install system, over the USB cable. It
   ended with "Host key verification failed".
 - Where a system's release can't be loaded, `orchard install` says so and

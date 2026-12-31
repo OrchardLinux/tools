@@ -314,6 +314,8 @@ pub struct Term {
     prompt: Option<Prompt>,
     /// The question asked is answered with a secret shown as typed.
     private: bool,
+    /// The columns each row of the last draw takes ([`Term::high`]).
+    widths: Vec<usize>,
     input: Input,
 }
 
@@ -423,7 +425,7 @@ impl Term {
                 }
             }
         }
-        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
+        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None, private: false, widths: Vec::new(), input: Input::default() }
     }
 
     /// The terminal as it is, for a command that prints its own lines and
@@ -431,7 +433,7 @@ impl Term {
     pub fn beside() -> Term {
         let tty = interactive();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
-        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
+        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, widths: Vec::new(), input: Input::default() }
     }
 
     /// A terminal that writes to OUT, plain, as a terminal (tests). Its
@@ -444,7 +446,7 @@ impl Term {
     /// As [`Term::to`], COLUMNS wide.
     #[cfg(test)]
     pub fn wide(out: Box<dyn Write + Send>, columns: Option<usize>) -> Term {
-        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
+        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, widths: Vec::new(), input: Input::default() }
     }
 
     fn paint(&self, spans: &[Span]) -> String {
@@ -475,12 +477,23 @@ impl Term {
         let _ = write!(self.out, "{}", if show { SHOW } else { HIDE });
     }
 
+    /// The rows the last ROWS drawn stand on now: a window made narrower
+    /// since breaks each one that no longer fits, so it takes more. (xterm
+    /// cuts them off instead.)
+    fn high(&self, rows: usize) -> usize {
+        let Some(columns) = self.columns().filter(|&columns| columns > 0 && std::env::var_os("XTERM_VERSION").is_none()) else { return rows };
+        let last = &self.widths[self.widths.len().saturating_sub(rows)..];
+        rows - last.len() + last.iter().map(|width| width.div_ceil(columns).max(1)).sum::<usize>()
+    }
+
     /// Draws ROWS over the last DRAWN ones, each in its place: nothing is
     /// cleared before the new text is there, so nothing flickers.
     fn redraw(&mut self, drawn: usize, rows: &[String]) {
-        if drawn > 0 {
-            let _ = write!(self.out, "\x1b[{drawn}A");
+        let up = self.high(drawn);
+        if up > 0 {
+            let _ = write!(self.out, "\x1b[{up}A");
         }
+        self.widths = rows.iter().map(|row| console::measure_text_width(row)).collect();
         for row in rows {
             let _ = writeln!(self.out, "\r{row}\x1b[K");
         }
@@ -519,6 +532,7 @@ impl Term {
     /// Hides the cursor again, back on the line under what was drawn.
     pub fn unpoint(&mut self, up: usize) {
         self.cursor(false);
+        let up = self.high(up);
         let _ = write!(self.out, "\x1b[{up}B\r");
         let _ = self.out.flush();
     }
@@ -1199,6 +1213,42 @@ mod tests {
             libc::close(master);
             libc::close(slave);
         }
+    }
+
+    /// A window made narrower while a question stands breaks its long rows:
+    /// the next draw starts at its first row, with nothing of it left above.
+    #[test]
+    fn a_narrower_window_leaves_nothing_of_the_last_draw() {
+        #[derive(Clone, Default)]
+        struct Screen(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Screen {
+            fn take(&self) -> String {
+                String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+            }
+        }
+        impl Write for Screen {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let screen = Screen::default();
+        let mut term = Term::wide(Box::new(screen.clone()), Some(100));
+        let bar = format!("\x1b[38;2;1;2;3m{}\x1b[0m", "x".repeat(96));
+        let rows = ["◆  Storage".to_owned(), bar.clone(), bar.clone(), bar, "│".to_owned(), String::new()];
+        term.draw(0, &rows);
+        screen.take();
+        term.draw(rows.len(), &rows);
+        assert!(screen.take().starts_with("\x1b[6A"), "as wide as it was");
+        term.fixed = Some(Some(78));
+        assert_eq!((term.high(6), term.high(3), term.high(0)), (9, 4, 0), "only the last rows, where only they are drawn again");
+        term.draw(rows.len(), &["◆  Storage".to_owned()]);
+        assert!(screen.take().starts_with("\x1b[9A"), "three rows were broken in two");
+        term.draw(1, &rows[..1]);
+        assert!(screen.take().starts_with("\x1b[1A"));
     }
 
     #[test]
