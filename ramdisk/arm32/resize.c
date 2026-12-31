@@ -1051,12 +1051,16 @@ static void serve(int fd)
 		const char *name = strchr(line, '"');
 		name = name ? name + 1 : "";
 		size_t n = 0;
-		if (!strncmp(name, "status\"", 7)) {
+		int hello = !strncmp(name, "hello\"", 6);
+		if (hello || !strncmp(name, "status\"", 7)) {
+			/* The computer says hello first. Its token is not checked yet:
+			 * nothing asked over the cable changes the storage. */
 			char id[32], machine[32] = "unknown";
 			size_t room = sizeof machine;
 			ecid_text(id, sizeof id);
 			sysctlbyname("hw.machine", machine, &room, 0, 0);
-			n = snprintf(out, sizeof out, "{\"ok\":{\"ramdisk\":true,\"ecid\":\"%s\",\"machine\":\"%s\",\"operation\":{}}}\n", id, machine);
+			n = snprintf(out, sizeof out, "{\"ok\":{%s\"ramdisk\":true,\"ecid\":\"%s\",\"machine\":\"%s\",\"operation\":{}}}\n",
+			             hello ? "\"protocol\":1," : "", id, machine);
 		} else if (!strncmp(name, "ping\"", 5)) {
 			n = snprintf(out, sizeof out, "{\"ok\":{}}\n");
 		} else if (!strncmp(name, "log\"", 4)) {
