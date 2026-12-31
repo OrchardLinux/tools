@@ -4,6 +4,7 @@ targets:         [ armv7-ios ]
 install-name:    '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
 exports:
   - targets:         [ armv7-ios ]
-    symbols:         [ _CFBooleanGetTypeID, _CFBooleanGetValue, _CFGetTypeID, _CFNumberGetTypeID,
+    symbols:         [ _CFBooleanGetTypeID, _CFBooleanGetValue, _CFDataGetBytePtr, _CFDataGetLength,
+                       _CFDataGetTypeID, _CFGetTypeID, _CFNumberGetTypeID,
                        _CFNumberGetValue, _CFRelease, _CFStringCreateWithCString ]
 ...

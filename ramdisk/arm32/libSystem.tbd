@@ -5,9 +5,9 @@ install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1198
 exports:
   - targets:         [ armv7-ios ]
-    symbols:         [ ___error, ___memcpy_chk, ___stack_chk_fail, ___stack_chk_guard, _access, _arc4random_buf,
-                       _close, _closedir, _fchown, _fork, _fsctl, _fsync, _ioctl, _kill, _memcmp, _memcpy, _memset,
-                       _mkdir, _open, _opendir, _posix_spawn, _pread, _pwrite, _readdir, _reboot, _sleep, _snprintf,
+    symbols:         [ ___error, ___memcpy_chk, ___memmove_chk, ___stack_chk_fail, ___stack_chk_guard, _accept, _access, _arc4random_buf, _bind,
+                       _close, _closedir, _fchown, _fork, _fsctl, _fsync, _ioctl, _kill, _listen, _memchr, _memcmp, _memcpy, _memmove, _memset,
+                       _mkdir, _open, _opendir, _posix_spawn, _pread, _pwrite, _read, _readdir, _reboot, _setsockopt, _sleep, _snprintf, _socket, _strchr,
                        _strerror, _strlen, _strncmp, _strtoull, _sync, _sysctlbyname, _unmount, _vsnprintf, _waitpid,
                        _write, dyld_stub_binder ]
 ...

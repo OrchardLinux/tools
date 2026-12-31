@@ -4,6 +4,8 @@ targets:         [ armv7-ios ]
 install-name:    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
 exports:
   - targets:         [ armv7-ios ]
-    symbols:         [ _IOObjectRelease, _IORegistryEntryCreateCFProperty, _IOServiceGetMatchingService,
-                       _IOServiceMatching ]
+    symbols:         [ _IOObjectRelease, _IORegistryEntryCreateCFProperty, _IORegistryEntryFromPath,
+                       _IOServiceGetMatchingService, _IOServiceMatching, _IOUSBDeviceControllerCreate,
+                       _IOUSBDeviceControllerSetDescription, _IOUSBDeviceDescriptionCreateFromControllerWithType,
+                       _IOUSBDeviceDescriptionCreateFromDefaults ]
 ...

@@ -35,6 +35,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -936,6 +939,181 @@ static void try_mount(void)
 	unmount_data();
 }
 
+/* ---- The computer, over the cable ----
+ * As the 64-bit ramdisk program does it (ramdisk/orchard-ramdisk.c): 127.0.0.1
+ * on lo0, the USB multiplexer's interface from the system's own
+ * configuration, and one line of JSON per request on port 1082. For now
+ * only what reads: status, ping, log; and restart. Never returns. */
+#ifndef HOST_TEST
+extern int IOUSBDeviceControllerCreate(void *allocator, void **controller) WEAK;
+extern void *IOUSBDeviceDescriptionCreateFromControllerWithType(void *allocator, void *controller, void *type) WEAK;
+extern void *IOUSBDeviceDescriptionCreateFromDefaults(void *allocator) WEAK;
+extern int IOUSBDeviceControllerSetDescription(void *controller, void *description) WEAK;
+extern unsigned int IORegistryEntryFromPath(unsigned int port, const char *path) WEAK;
+extern unsigned long CFDataGetTypeID(void) WEAK;
+extern long CFDataGetLength(void *data) WEAK;
+extern const uint8_t *CFDataGetBytePtr(void *data) WEAK;
+int reboot(int how);
+
+static void loopback_up(void)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	struct ifreq r;
+	memset(&r, 0, sizeof r);
+	memcpy(r.ifr_name, "lo0", 4);
+	int got = ioctl(s, SIOCGIFFLAGS, &r);
+	r.ifr_flags |= IFF_UP | IFF_RUNNING;
+	int up = ioctl(s, SIOCSIFFLAGS, &r);
+	struct ifaliasreq a;
+	memset(&a, 0, sizeof a);
+	memcpy(a.ifra_name, "lo0", 4);
+	struct sockaddr_in *address = (struct sockaddr_in *)&a.ifra_addr, *mask = (struct sockaddr_in *)&a.ifra_mask;
+	address->sin_len = mask->sin_len = sizeof *address;
+	address->sin_family = mask->sin_family = AF_INET;
+	address->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	mask->sin_addr.s_addr = htonl(0xff000000);
+	int set = ioctl(s, SIOCAIFADDR, &a);
+	say("lo0: flags read %d, up %d, 127.0.0.1 %d", got, up, set);
+	close(s);
+}
+
+static void usb_up(void)
+{
+	if (!IOUSBDeviceControllerCreate || !IOUSBDeviceControllerSetDescription || !CFStringCreateWithCString) {
+		say("USB: this system has no controller calls");
+		return;
+	}
+	void *controller = 0;
+	int status = -1;
+	for (int i = 0; !controller && i < 20 && (status = IOUSBDeviceControllerCreate(0, &controller)); i++)
+		sleep(1);
+	say("USB device controller: 0x%x", status);
+	if (!controller)
+		return;
+	void *description = 0;
+	if (IOUSBDeviceDescriptionCreateFromControllerWithType) {
+		void *type = CFStringCreateWithCString(0, "standardMuxOnly", 0x0600);
+		description = IOUSBDeviceDescriptionCreateFromControllerWithType(0, controller, type);
+		say("USB description standardMuxOnly: %s", description ? "made" : "none");
+	}
+	if (!description && IOUSBDeviceDescriptionCreateFromDefaults) {
+		description = IOUSBDeviceDescriptionCreateFromDefaults(0);
+		say("USB description from the system's defaults: %s", description ? "made" : "none");
+	}
+	if (description)
+		say("USB description set: 0x%x", IOUSBDeviceControllerSetDescription(controller, description));
+}
+
+static void ecid_text(char *out, size_t most)
+{
+	out[0] = 0;
+	if (!IORegistryEntryFromPath || !CFDataGetTypeID || !CFDataGetLength || !CFDataGetBytePtr || !CFStringCreateWithCString)
+		return;
+	unsigned int chosen = IORegistryEntryFromPath(0, "IODeviceTree:/chosen");
+	if (!chosen)
+		return;
+	void *key = CFStringCreateWithCString(0, "unique-chip-id", 0x0600);
+	void *value = key ? IORegistryEntryCreateCFProperty(chosen, key, 0, 0) : 0;
+	if (value && CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength(value) >= 8)
+		snprintf(out, most, "%llx", (unsigned long long)le64(CFDataGetBytePtr(value)));
+	if (value)
+		CFRelease(value);
+	if (key)
+		CFRelease(key);
+	IOObjectRelease(chosen);
+}
+
+static void send_all(int fd, const char *text, size_t count)
+{
+	while (count) {
+		ssize_t wrote = write(fd, text, count);
+		if (wrote <= 0)
+			return;
+		text += wrote;
+		count -= wrote;
+	}
+}
+
+static void serve(int fd)
+{
+	static char line[4096], out[2 * sizeof kept + 256];
+	size_t length = 0;
+	for (;;) {
+		char *end = memchr(line, '\n', length);
+		if (!end) {
+			ssize_t got = length < sizeof line ? read(fd, line + length, sizeof line - length) : 0;
+			if (got <= 0)
+				return;
+			length += got;
+			continue;
+		}
+		*end = 0;
+		const char *name = strchr(line, '"');
+		name = name ? name + 1 : "";
+		size_t n = 0;
+		if (!strncmp(name, "status\"", 7)) {
+			char id[32], machine[32] = "unknown";
+			size_t room = sizeof machine;
+			ecid_text(id, sizeof id);
+			sysctlbyname("hw.machine", machine, &room, 0, 0);
+			n = snprintf(out, sizeof out, "{\"ok\":{\"ramdisk\":true,\"ecid\":\"%s\",\"machine\":\"%s\",\"operation\":{}}}\n", id, machine);
+		} else if (!strncmp(name, "ping\"", 5)) {
+			n = snprintf(out, sizeof out, "{\"ok\":{}}\n");
+		} else if (!strncmp(name, "log\"", 4)) {
+			n = snprintf(out, sizeof out, "{\"ok\":{\"text\":\"");
+			for (size_t i = 0; i < kept_bytes; i++) {
+				unsigned char c = kept[i];
+				if (c == '\n') {
+					out[n++] = '\\';
+					out[n++] = 'n';
+				} else if (c == '"' || c == '\\') {
+					out[n++] = '\\';
+					out[n++] = c;
+				} else if (c >= 0x20 && c < 0x7f) {
+					out[n++] = c;
+				}
+			}
+			n += snprintf(out + n, sizeof out - n, "\"}}\n");
+		} else if (!strncmp(name, "restart\"", 8)) {
+			send_all(fd, "{\"ok\":{}}\n", 10);
+			say("restarting (asked over the cable)");
+			sync();
+			reboot(0);
+		} else {
+			n = snprintf(out, sizeof out, "{\"error\":{\"message\":\"This ramdisk does not know that request.\"}}\n");
+		}
+		send_all(fd, out, n);
+		length -= end + 1 - line;
+		memmove(line, end + 1, length);
+	}
+}
+
+static void serve_computer(void)
+{
+	loopback_up();
+	usb_up();
+	int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	struct sockaddr_in a;
+	memset(&a, 0, sizeof a);
+	a.sin_len = sizeof a;
+	a.sin_family = AF_INET;
+	a.sin_port = htons(1082);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int bound = bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1);
+	say("port 1082 for the computer: %s", bound ? strerror(errno) : "listening");
+	for (;;) {
+		int c = bound ? -1 : accept(s, 0, 0);
+		if (c < 0) {
+			sleep(60);
+			continue;
+		}
+		serve(c);
+		close(c);
+	}
+}
+#endif
+
 static void leave(int ran)
 {
 #ifdef HOST_TEST
@@ -946,8 +1124,7 @@ static void leave(int ran)
 	if (ran)
 		sync();
 	say("hold Home and Power to leave");
-	for (;;)
-		sleep(60);
+	serve_computer();
 #endif
 }
 
