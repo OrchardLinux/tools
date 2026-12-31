@@ -58,6 +58,14 @@ const BORROWED_MANIFESTS: &[(&str, &str)] = &[
     ("0x8027", "0x8015"),
     ("0x8030", "0x8015"),
 ];
+/// The chips whose manifest in that set names no trust cache (`rtsc`), and
+/// the chip whose manifest a restore ramdisk's trust cache goes with instead.
+/// The A7's iBEC otherwise skips the trust cache without a word and `bootx`
+/// loads the installed system's from the storage, with which the kernel
+/// refuses the ramdisk's libSystem. The iBEC takes a second manifest only
+/// with [`iboot::manifest_lock`] patched, the step [`ANY_MANIFEST`].
+const TRUST_CACHE_MANIFESTS: &[(u32, u32)] = &[(0x8960, 0x7000)];
+const ANY_MANIFEST: &str = "ibec-any-manifest";
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The number of the build code, part of what a built set is cached under.
@@ -82,6 +90,15 @@ pub type Images = Vec<(String, Vec<u8>)>;
 #[derive(Serialize, Deserialize)]
 struct Index {
     files: Vec<(String, String)>,
+}
+
+/// The manifest to wrap a restore ramdisk's trust cache with on a chip whose
+/// own names none; `None` where the chip's own does.
+pub fn trust_cache_manifest(chip: u32, store: &Store) -> Result<Option<Vec<u8>>> {
+    match TRUST_CACHE_MANIFESTS.iter().find(|(c, _)| *c == chip) {
+        Some((_, from)) => pinned_manifest(*from, store).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// The files cached for `key`, when all of them are there and intact.
@@ -296,7 +313,17 @@ impl Plan {
                 let step = crate::catalog::BootStep { name: patcher.into(), params };
                 Some(crate::catalog::ChainRecipe {
                     firmware: build.clone(),
-                    patch: chip.stages.iter().map(|stage| (stage.clone(), vec![step.clone()])).collect(),
+                    patch: chip
+                        .stages
+                        .iter()
+                        .map(|stage| {
+                            let mut steps = vec![step.clone()];
+                            if stage == "iBEC" && TRUST_CACHE_MANIFESTS.iter().any(|(c, _)| *c == board.chip) {
+                                steps.push(crate::catalog::BootStep { name: ANY_MANIFEST.into(), params: Default::default() });
+                            }
+                            (stage.clone(), steps)
+                        })
+                        .collect(),
                     outputs: Default::default(),
                     source: "the open patcher on each stage of the chip".into(),
                 })
@@ -460,6 +487,46 @@ impl Plan {
         self.prepare(board, store, boot)?.finish(store)
     }
 
+    /// The firmware's files [`Plan::prepare`] reads, by input name, in its
+    /// order: the chip's stages, and for IMG4 the device tree and what
+    /// iBoot loads as firmware.
+    fn input_names(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self.stages.iter().map(|s| s.name.as_str()).collect();
+        if self.flow == Flow::Img4 {
+            names.push("DeviceTree");
+            names.extend(self.loaded_by_iboot.iter().map(String::as_str));
+        }
+        names
+    }
+
+    /// Fetches what [`Plan::prepare`] reads over the network, and nothing
+    /// else: the IM4M manifest (`im4m`: the one given, as in [`Boot`]) and,
+    /// where the chain isn't in the cache as built, Apple's files for it.
+    /// They are kept in the store, where a `prepare` after it finds them.
+    /// Nothing is decoded, patched, built or asked of a device here: a
+    /// start is fetched ahead with it and does what it did.
+    /// `go`: whether it is still needed; a fetch another choice replaced
+    /// ends within a moment (`orchard_cache::http::stopped` knows its
+    /// error), and the files that were whole by then stay in the store.
+    pub fn fetch(&self, board: &Board, store: &Store, im4m: Option<&std::path::Path>, go: &orchard_cache::http::Go) -> Result<()> {
+        orchard_cache::http::while_needed(go.clone(), || self.fetch_all(board, store, im4m))
+    }
+
+    fn fetch_all(&self, board: &Board, store: &Store, im4m: Option<&std::path::Path>) -> Result<()> {
+        let manifest = match self.flow {
+            Flow::Img4 => Some(self.manifest(board, im4m, store)?),
+            Flow::Img3 => None,
+        };
+        if cached(store, &CacheKey::Origin(self.made_from(manifest.as_deref())))?.is_some() {
+            return Ok(());
+        }
+        let mut source = Inputs::new(store, board, &self.recipe);
+        for name in self.input_names() {
+            source.get(name, MAX_IMAGE)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare(&self, board: &Board, store: &Store, boot: &Boot<'_>) -> Result<Prepared> {
         let manifest = match self.flow {
             Flow::Img4 => {
@@ -493,12 +560,7 @@ impl Plan {
             return Ok(prepared);
         }
         let mut source = Inputs::new(store, board, &self.recipe);
-        let mut names: Vec<_> = self.stages.iter().map(|s| s.name.as_str()).collect();
-        if self.flow == Flow::Img4 {
-            names.push("DeviceTree");
-            names.extend(self.loaded_by_iboot.iter().map(String::as_str));
-        }
-        for name in names {
+        for name in self.input_names() {
             let bytes = source.get(name, MAX_IMAGE)?.bytes;
             let (encrypted, kind) = match self.flow {
                 Flow::Img3 => (img3::Image::parse(&bytes)?.encrypted, "img3"),
@@ -744,6 +806,7 @@ fn apply_step(
 ) -> Result<Vec<u8>> {
     match name {
         "hbootpatcher" => Ok(iboot::reset_check::patch(&Patcher::Arm64.patch(data, "")?)?),
+        ANY_MANIFEST => Ok(iboot::manifest_lock::patch(data)?),
         "iboot32patcher" => Patcher::Arm32.patch(data, bootargs),
         "bytes" => bytes_patch(params, data),
         "cascadia-anchor" => {
@@ -757,7 +820,7 @@ fn apply_step(
 /// The steps this version can run; others are reported before any work starts.
 fn known_step(name: &str) -> Result<()> {
     match name {
-        "hbootpatcher" | "iboot32patcher" | "bytes" | "cascadia-anchor" => Ok(()),
+        "hbootpatcher" | ANY_MANIFEST | "iboot32patcher" | "bytes" | "cascadia-anchor" => Ok(()),
         _ => Err(unsupported_step(name)),
     }
 }
@@ -870,6 +933,22 @@ mod tests {
         chips.dedup();
         assert_eq!(chips.len(), MANIFESTS.len());
         assert!(MANIFESTS.iter().all(|(c, s)| c.starts_with("0x") && s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
+
+    /// The A7's trust cache goes with the A8's manifest; every other chip's
+    /// with its own.
+    #[test]
+    fn only_the_a7_borrows_a_manifest_for_the_trust_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        for (chip, _) in MANIFESTS {
+            let chip = u32::from_str_radix(&chip[2..], 16).unwrap();
+            if chip != 0x8960 {
+                assert_eq!(trust_cache_manifest(chip, &store).unwrap(), None);
+            }
+        }
+        assert_eq!(TRUST_CACHE_MANIFESTS, [(0x8960, 0x7000)]);
+        assert!(known_step(ANY_MANIFEST).is_ok());
     }
 
     /// Every pinned manifest downloads and matches its hash (network; run with
@@ -1077,6 +1156,35 @@ mod tests {
             .insert("ibss.raw".into(), store::sha256(b"wrong"));
         assert!(pending.finish(&store).is_err());
         assert!(!store.dir().join("firmware-keys").exists());
+    }
+
+    /// What is fetched ahead is what `prepare` reads: the same names, from
+    /// the store without the network once they are there.
+    #[test]
+    fn a_fetch_ahead_reads_what_prepare_reads() {
+        let (dir, catalog, board) = catalog(r#"["iBSS", "iBEC"]"#, "im4p");
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let mut plan = Plan::new(&catalog, &board, Some("iboot")).unwrap();
+        encrypted_inputs(&mut plan, &store);
+        let manifest = im4m(dir.path(), b"test");
+        assert_eq!(plan.input_names(), ["iBSS", "iBEC", "DeviceTree"]);
+        // Everything is in the store: nothing is asked of the network.
+        let always: orchard_cache::http::Go = std::sync::Arc::new(|| true);
+        let never: orchard_cache::http::Go = std::sync::Arc::new(|| false);
+        plan.fetch(&board, &store, Some(&manifest), &always).unwrap();
+        plan.fetch(&board, &store, Some(&manifest), &never).unwrap();
+        let pending = plan.prepare(&board, &store, &Boot { im4m: Some(&manifest), ..Boot::default() }).unwrap();
+        let read: Vec<&str> = pending.inputs.keys().map(String::as_str).collect();
+        let mut named = plan.input_names();
+        named.sort_unstable();
+        assert_eq!(read, named);
+        // Not in the store, and nobody needs them: no server is asked, and
+        // the fetch says it was stopped, not that the network failed.
+        let empty = Store::open(Some(&dir.path().join("empty"))).unwrap();
+        let ended = plan.fetch(&board, &empty, Some(&manifest), &never).unwrap_err();
+        assert!(orchard_cache::http::stopped(&ended), "{ended}");
+        let ended = crate::ramdisk::fetch_url_while(&empty, &board, "https://example.invalid/restore.ipsw", &mut |_, _| {}, &never).unwrap_err();
+        assert!(orchard_cache::http::stopped(&ended), "{ended}");
     }
 
     #[test]

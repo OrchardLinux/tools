@@ -4,11 +4,11 @@
 //! runtime's own messages go to the log file, not between these lines.
 //! Without a terminal (an agent, a pipe) lines are plain and nothing is live.
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A question is waiting for its line (Ctrl-C then quits at once).
@@ -16,12 +16,49 @@ pub static ASKING: AtomicBool = AtomicBool::new(false);
 /// The terminal's fd, for the Ctrl-C handler.
 pub static TTY_FD: AtomicI32 = AtomicI32::new(2);
 static mut ORIGINAL: Option<libc::termios> = None;
+/// The cursor is hidden: it shows only where something is typed.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+const HIDE: &str = "\x1b[?25l";
+const SHOW: &str = "\x1b[?25h";
+
+/// A signal that ends orchard while no command handles it itself: the
+/// terminal is put back first.
+extern "C" fn end_by_signal(signal: libc::c_int) {
+    restore_on_signal();
+    // SAFETY: signal and raise are async-signal-safe.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Puts [`end_by_signal`] where a signal would end orchard at once.
+fn show_after_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: reads the signal's handler, and replaces only the default.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_DFL {
+                libc::signal(signal, end_by_signal as *const () as libc::sighandler_t);
+            }
+        }
+    }
+}
+
+/// What is drawn goes to the terminal in one write, once it is whole: a
+/// screen never shows a row that is half there.
+fn whole(out: impl Write + Send + 'static) -> Box<dyn Write + Send> {
+    Box::new(std::io::BufWriter::with_capacity(1 << 16, out))
+}
 
 /// Puts the terminal back as it was at the start (from the signal handler).
 pub fn restore_on_signal() {
     // SAFETY: ORIGINAL is written once in Term::new before the handler is
-    // installed; tcsetattr is async-signal-safe.
+    // installed; tcsetattr and write are async-signal-safe.
     unsafe {
+        if HIDDEN.swap(false, Ordering::SeqCst) {
+            libc::write(TTY_FD.load(Ordering::SeqCst), SHOW.as_ptr().cast(), SHOW.len());
+        }
         if let Some(t) = *std::ptr::addr_of!(ORIGINAL) {
             libc::tcsetattr(0, libc::TCSANOW, &t);
         }
@@ -259,6 +296,8 @@ pub struct Term {
     pub tty: bool,
     color: bool,
     live: Option<(Vec<Span>, Instant)>,
+    /// This terminal's cursor is hidden ([`HIDDEN`]).
+    hidden: bool,
     /// What is shown also goes into the run log.
     log: bool,
     /// Where the log goes (--log, else the cache's logs/<date>-<time>-cli.log).
@@ -268,11 +307,81 @@ pub struct Term {
     counting: Option<usize>,
     /// Rows of the last block, while nothing was printed after it.
     block: Option<usize>,
+    /// What prints now goes over a block taken back ([`Term::take_block`]).
+    over: bool,
     /// The question being typed into while the run goes on (see
     /// `open_prompt`): lines print above it, and it is drawn again below.
     prompt: Option<Prompt>,
     /// The question asked is answered with a secret shown as typed.
     private: bool,
+    input: Input,
+}
+
+/// Where the keys come from: the terminal, or bytes that are given (tests).
+/// A copy reads the same keys, so they are waited for without the terminal
+/// being held.
+#[derive(Clone, Default)]
+pub struct Input(Option<Arc<Mutex<Given>>>);
+
+#[derive(Default)]
+struct Given {
+    bytes: std::collections::VecDeque<u8>,
+    gone: bool,
+}
+
+impl Input {
+    /// Keys that are given with [`Input::give`].
+    #[cfg(test)]
+    pub fn given() -> Input {
+        Input(Some(Default::default()))
+    }
+
+    #[cfg(test)]
+    pub fn give(&self, bytes: &[u8]) {
+        self.0.as_ref().expect("given").lock().unwrap().bytes.extend(bytes);
+    }
+
+    /// The terminal goes away once what was given is read.
+    #[cfg(test)]
+    pub fn end(&self) {
+        self.0.as_ref().expect("given").lock().unwrap().gone = true;
+    }
+
+    /// Whether nothing that was given is left to read.
+    #[cfg(test)]
+    pub fn read(&self) -> bool {
+        self.0.as_ref().expect("given").lock().unwrap().bytes.is_empty()
+    }
+
+    /// Forgets what was typed and not read yet ([`forget_typed`]).
+    pub fn forget(&self) {
+        match &self.0 {
+            Some(given) => given.lock().unwrap_or_else(|e| e.into_inner()).bytes.clear(),
+            None => forget_typed(),
+        }
+    }
+
+    /// A byte typed within WAIT, in key mode ([`Term::keys`]).
+    pub fn typed(&self, wait: Duration) -> Typed {
+        if let Some(given) = &self.0 {
+            let mut given = given.lock().unwrap_or_else(|e| e.into_inner());
+            return match given.bytes.pop_front() {
+                Some(byte) => Typed::Byte(byte),
+                None if given.gone => Typed::Gone,
+                None => {
+                    drop(given);
+                    std::thread::sleep(wait.min(Duration::from_millis(1)));
+                    Typed::Nothing
+                }
+            };
+        }
+        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll on stdin with one descriptor.
+        match unsafe { libc::poll(&mut fd, 1, wait.as_millis().min(i32::MAX as u128) as i32) } {
+            1.. => terminal_byte().map_or(Typed::Gone, Typed::Byte),
+            _ => Typed::Nothing,
+        }
+    }
 }
 
 impl Term {
@@ -314,7 +423,7 @@ impl Term {
                 }
             }
         }
-        Term { out: Box::new(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, prompt: None, private: false }
+        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
     }
 
     /// The terminal as it is, for a command that prints its own lines and
@@ -322,7 +431,7 @@ impl Term {
     pub fn beside() -> Term {
         let tty = interactive();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
-        Term { out: Box::new(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None, private: false }
+        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
     }
 
     /// A terminal that writes to OUT, plain, as a terminal (tests). Its
@@ -335,7 +444,7 @@ impl Term {
     /// As [`Term::to`], COLUMNS wide.
     #[cfg(test)]
     pub fn wide(out: Box<dyn Write + Send>, columns: Option<usize>) -> Term {
-        Term { out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None, private: false }
+        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None, private: false, input: Input::default() }
     }
 
     fn paint(&self, spans: &[Span]) -> String {
@@ -351,6 +460,91 @@ impl Term {
             line.push_str("\x1b[0m");
         }
         line
+    }
+
+    /// Hides the cursor, or shows it where something is typed.
+    fn cursor(&mut self, show: bool) {
+        if !self.tty || self.fd < 0 || self.hidden != show {
+            return;
+        }
+        if !show {
+            show_after_signals();
+        }
+        self.hidden = !show;
+        HIDDEN.store(!show, Ordering::SeqCst);
+        let _ = write!(self.out, "{}", if show { SHOW } else { HIDE });
+    }
+
+    /// Draws ROWS over the last DRAWN ones, each in its place: nothing is
+    /// cleared before the new text is there, so nothing flickers.
+    fn redraw(&mut self, drawn: usize, rows: &[String]) {
+        if drawn > 0 {
+            let _ = write!(self.out, "\x1b[{drawn}A");
+        }
+        for row in rows {
+            let _ = writeln!(self.out, "\r{row}\x1b[K");
+        }
+        let _ = write!(self.out, "\x1b[J");
+        let _ = self.out.flush();
+    }
+
+    /// Draws ROWS over the last DRAWN ones ([`super::prompts`]), without a cursor.
+    pub fn draw(&mut self, drawn: usize, rows: &[String]) {
+        self.cursor(false);
+        self.redraw(drawn, rows);
+    }
+
+    /// Where this terminal's keys come from.
+    pub fn input(&self) -> Input {
+        self.input.clone()
+    }
+
+    /// As [`Term::wide`], with the keys that are given to what is returned
+    /// with it.
+    #[cfg(test)]
+    pub fn given(out: Box<dyn Write + Send>, columns: Option<usize>) -> (Term, Input) {
+        let (mut term, input) = (Term::wide(out, columns), Input::given());
+        term.input = input.clone();
+        (term, input)
+    }
+
+    /// Shows the terminal's own cursor in COLUMN (from 1), UP rows above the
+    /// line under what was drawn, where it stays until [`Term::unpoint`].
+    pub fn point(&mut self, up: usize, column: usize) {
+        let _ = write!(self.out, "\x1b[{up}A\x1b[{column}G");
+        self.cursor(true);
+        let _ = self.out.flush();
+    }
+
+    /// Hides the cursor again, back on the line under what was drawn.
+    pub fn unpoint(&mut self, up: usize) {
+        self.cursor(false);
+        let _ = write!(self.out, "\x1b[{up}B\r");
+        let _ = self.out.flush();
+    }
+
+    /// Whether Ctrl-C ends the run by its signal (as ever), or is a key of
+    /// the question that is open.
+    pub fn signals(&mut self, on: bool) {
+        if !self.tty || self.raw.is_none() {
+            return;
+        }
+        // SAFETY: termios on stdin; `keys(false)` puts back what was there.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) == 0 {
+                match on {
+                    true => t.c_lflag |= libc::ISIG,
+                    false => t.c_lflag &= !libc::ISIG,
+                }
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
+    }
+
+    /// Whether this terminal shows colours.
+    pub fn coloured(&self) -> bool {
+        self.color
     }
 
     fn clear_live(&mut self) {
@@ -373,6 +567,10 @@ impl Term {
             match &self.prompt {
                 // Above the question, which is drawn again below it as it was.
                 Some(prompt) if self.tty => prompt.above(&mut self.out, &text),
+                // Over the block that was there: what was longer goes.
+                _ if self.over => {
+                    let _ = writeln!(self.out, "\r{text}\x1b[K");
+                }
                 _ => {
                     let _ = writeln!(self.out, "{text}");
                 }
@@ -383,15 +581,20 @@ impl Term {
             orchard_cache::runlog::line("shown", &plain);
         }
         self.draw_live();
+        // A block goes out whole, at its end.
+        if self.counting.is_none() {
+            let _ = self.out.flush();
+        }
     }
 
     /// Takes the last block back when it is still the last thing printed,
-    /// so the next one is drawn in its place (true).
+    /// so the next one, printed right after, is drawn over it (true).
     pub fn take_block(&mut self) -> bool {
         match self.block.take() {
             Some(rows) if self.tty && rows > 0 => {
                 self.clear_live();
-                let _ = write!(self.out, "\x1b[{rows}A\r\x1b[J");
+                let _ = write!(self.out, "\x1b[{rows}A\r");
+                self.over = true;
                 true
             }
             _ => false,
@@ -400,11 +603,18 @@ impl Term {
 
     /// Starts a block; whatever prints after `end_block` leaves it standing.
     pub fn begin_block(&mut self) {
+        self.cursor(false);
         self.counting = Some(0);
     }
 
     pub fn end_block(&mut self) {
         self.block = self.counting.take();
+        if std::mem::take(&mut self.over) {
+            self.clear_live();
+            let _ = write!(self.out, "\x1b[J");
+            self.draw_live();
+        }
+        let _ = self.out.flush();
     }
 
     /// The terminal's width now (asked each time, so a resized window is
@@ -458,14 +668,16 @@ impl Term {
 
     /// The live line (a spinner turns in front of it); None ends it.
     pub fn live(&mut self, spans: Option<Vec<Span>>) {
-        self.clear_live();
+        if spans.is_none() {
+            self.clear_live();
+        }
         let started = self.live.as_ref().map(|(_, t)| *t).unwrap_or_else(Instant::now);
         self.live = spans.map(|sp| (sp, started));
         self.draw_live();
+        let _ = self.out.flush();
     }
 
     pub fn live_restart(&mut self, spans: Vec<Span>) {
-        self.clear_live();
         self.live = Some((spans, Instant::now()));
         self.draw_live();
     }
@@ -476,10 +688,7 @@ impl Term {
     }
 
     pub fn tick(&mut self) {
-        if self.live.is_some() {
-            self.clear_live();
-            self.draw_live();
-        }
+        self.draw_live();
     }
 
     fn draw_live(&mut self) {
@@ -494,8 +703,12 @@ impl Term {
             // Drawn again in place: a wrapped one would stay behind.
             all.extend(fit_live(spans.clone(), elapsed, self.room().map(|room| room.saturating_sub(SPINNER))));
             let text = self.paint(&all);
-            let _ = write!(self.out, "{text}");
-            let _ = self.out.flush();
+            self.cursor(false);
+            // Over the one that is there.
+            let _ = write!(self.out, "\r{text}\x1b[K");
+            if self.counting.is_none() {
+                let _ = self.out.flush();
+            }
         }
     }
 
@@ -509,6 +722,7 @@ impl Term {
         }
         // Key mode off first: the reader puts back the mode it found.
         self.keys(false);
+        forget_typed();
         let Some(keys) = KeyReader::start() else {
             return self.ask_line(prompt);
         };
@@ -549,6 +763,7 @@ impl Term {
             let _ = writeln!(self.out, "{text}");
         }
         let text = self.paint(&last);
+        self.cursor(true);
         let _ = write!(self.out, "{text}");
         let _ = self.out.flush();
         let mut line = String::new();
@@ -574,6 +789,7 @@ impl Term {
             let _ = writeln!(self.out, "{text}");
         }
         let open = Prompt::new(self.paint(&last), prompt.iter().map(|(t, _)| t.as_str()).collect(), secret, self.paint(&[s("•", BLUE)]), live);
+        self.cursor(true);
         open.draw(&mut self.out);
         self.prompt = Some(open);
         ASKING.store(true, Ordering::SeqCst);
@@ -647,29 +863,24 @@ impl Term {
         self.block = None;
         let live = self.live.take();
         let saved = cbreak()?;
+        forget_typed();
         let mut at = selected.min(rows.len() - 1);
         // The rows on the terminal, the hint's with them: a row that doesn't
         // fit the width takes more than one.
         let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
+        self.cursor(false);
         let chosen = loop {
-            if drawn > 0 {
-                let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
-            }
             let room = self.room();
-            drawn = 1;
+            let mut screen: Vec<String> = Vec::new();
             for (i, row) in rows.iter().enumerate() {
-                for shown in pick_rows(row, i == at, room) {
-                    drawn += 1;
-                    let text = self.paint(&shown);
-                    let _ = writeln!(self.out, "\r\x1b[2K{text}");
-                }
+                screen.extend(pick_rows(row, i == at, room).iter().map(|shown| self.paint(shown)));
             }
             let under = why_not(at).map_or_else(|| format!("  {hint}"), |why| format!("  {why}"));
             let under = room.map_or(under.clone(), |room| one_line(&under, room + 1));
-            let text = self.paint(&[s(under, MUTED)]);
-            let _ = writeln!(self.out, "\r\x1b[2K{text}");
-            let _ = self.out.flush();
+            screen.push(self.paint(&[s(under, MUTED)]));
+            self.redraw(drawn, &screen);
+            drawn = screen.len();
             // Read from the terminal itself: Rust's stdin keeps what follows a
             // byte to itself, and an arrow key is Esc, [ and a letter at once.
             let key = match terminal_byte() {
@@ -712,7 +923,7 @@ impl Term {
     /// GB for the system, or None when the person left (or this is no
     /// terminal with colours to draw it on: the caller asks in words then).
     pub fn choose_split(&mut self, view: &super::split_bar::View, start: u32) -> Option<u32> {
-        use super::split_bar::{apply, bar_width, chooser, press, Chosen, Ends};
+        use super::split_bar::{apply, chooser, press, Chosen, Ends, GB};
         if !self.tty || !self.color {
             return None;
         }
@@ -721,24 +932,20 @@ impl Term {
         self.block = None;
         let live = self.live.take();
         let saved = cbreak()?;
-        let mut at = Chosen { gb: start.clamp(view.least, view.most), ..Default::default() };
+        forget_typed();
+        let mut at = Chosen { bytes: u64::from(start.clamp(view.least, view.most)) * GB, ..Default::default() };
         let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
-        let _ = write!(self.out, "\x1b[?25l");
+        self.cursor(false);
         let ended = loop {
             let room = self.room().unwrap_or(79);
-            let lines = chooser(view, at.gb, &at.typed, at.note.as_deref(), room);
-            if drawn > 0 {
-                let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
-            }
-            drawn = lines.len();
-            for line in &lines {
-                let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
-            }
-            let _ = self.out.flush();
+            let lines = chooser(view, at.gb(), &at.typed, at.note.as_deref(), room);
+            let screen: Vec<String> = lines.into_iter().map(|line| line.painted).collect();
+            self.redraw(drawn, &screen);
+            drawn = screen.len();
             let Some(first) = terminal_byte() else { break Ends::Left };
             let key = press(first, &mut || if waiting_byte() { terminal_byte() } else { None });
-            let (next, ends) = apply(view, &at, key, bar_width(room));
+            let (next, ends) = apply(view, &at, key);
             at = next;
             if let Some(ends) = ends {
                 break ends;
@@ -746,14 +953,10 @@ impl Term {
         };
         // What was chosen stays; the message's line and the keys go.
         let room = self.room().unwrap_or(79);
-        let last = chooser(view, at.gb, "", None, room);
+        let last = chooser(view, at.gb(), "", None, room);
         let keep = last.len() - 2;
-        let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
-        for line in &last[..keep] {
-            let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
-        }
-        let _ = write!(self.out, "\x1b[?25h");
-        let _ = self.out.flush();
+        let screen: Vec<String> = last[..keep].iter().map(|line| line.painted.clone()).collect();
+        self.redraw(drawn, &screen);
         ASKING.store(false, Ordering::SeqCst);
         restore(saved);
         if self.log {
@@ -763,7 +966,7 @@ impl Term {
         }
         self.live = live;
         match ended {
-            Ends::Taken(gb) => Some(gb),
+            Ends::Taken(_) => Some(at.gb()),
             Ends::Left => None,
         }
     }
@@ -780,6 +983,7 @@ impl Term {
             }
         }
         self.draw_live();
+        let _ = self.out.flush();
     }
 
     /// Single keys without Enter (while waiting for DFU mode), or back to lines.
@@ -797,7 +1001,8 @@ impl Term {
                         t.c_lflag &= !(libc::ICANON | libc::ECHO);
                         t.c_cc[libc::VMIN] = 0;
                         t.c_cc[libc::VTIME] = 0;
-                        libc::tcsetattr(0, libc::TCSANOW, &t);
+                        // What was typed before it is no answer to it.
+                        libc::tcsetattr(0, libc::TCSAFLUSH, &t);
                         self.raw = Some(saved);
                     }
                 }
@@ -810,11 +1015,9 @@ impl Term {
     /// A key pressed since the last call, in key mode.
     pub fn key(&mut self) -> Option<char> {
         self.raw?;
-        let mut b = [0u8; 1];
-        match std::io::stdin().read(&mut b) {
-            Ok(1) => Some(b[0] as char),
-            _ => None,
-        }
+        // From the terminal itself: Rust's stdin would keep the keys after
+        // this one to itself, out of forget_typed's reach.
+        terminal_byte().map(char::from)
     }
 }
 
@@ -883,6 +1086,20 @@ fn moved(at: usize, count: usize, key: Key) -> Move {
     }
 }
 
+/// Forgets what was typed before a question showed: a key pressed earlier
+/// must never answer it (an Enter too many in recovery mode chose a split
+/// three minutes later). Nothing without a terminal: a pipe keeps its lines.
+pub fn forget_typed() {
+    forget_typed_at(0);
+}
+
+fn forget_typed_at(terminal: i32) {
+    // SAFETY: drops the input waiting there; fails harmlessly on a pipe.
+    unsafe {
+        libc::tcflush(terminal, libc::TCIFLUSH);
+    }
+}
+
 /// The next byte typed, waited for; None when the terminal is gone.
 fn terminal_byte() -> Option<u8> {
     let mut byte = 0u8;
@@ -906,9 +1123,19 @@ fn waiting_byte() -> bool {
 
 impl Drop for Term {
     fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+impl Term {
+    /// Leaves the terminal as it was found: no question, no live line, and
+    /// its cursor. What is drawn after it takes it over again.
+    pub fn leave(&mut self) {
         self.close_prompt(false);
         self.keys(false);
         self.clear_live();
+        self.cursor(true);
+        let _ = self.out.flush();
     }
 }
 
@@ -951,6 +1178,54 @@ fn one_line(text: &str, columns: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_typed_before_a_question_never_answer_it() {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: a terminal of the test's own; both ends are closed below.
+        unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            let type_in = |keys: &str| assert_eq!(libc::write(master, keys.as_ptr().cast(), keys.len()), keys.len() as isize);
+            let waiting = |ms| libc::poll(&mut libc::pollfd { fd: slave, events: libc::POLLIN, revents: 0 }, 1, ms) == 1;
+            type_in("\n\n9\n");
+            assert!(waiting(2000), "the early keys are there");
+            forget_typed_at(slave);
+            assert!(!waiting(100), "and are forgotten");
+            type_in("3\n");
+            assert!(waiting(2000));
+            let mut line = [0u8; 16];
+            assert_eq!(libc::read(slave, line.as_mut_ptr().cast(), line.len()), 2);
+            assert_eq!(&line[..2], b"3\n", "only what is typed after the question counts");
+            libc::close(master);
+            libc::close(slave);
+        }
+    }
+
+    #[test]
+    fn a_list_is_drawn_over_itself_in_one_write() {
+        #[derive(Clone, Default)]
+        struct Writes(Arc<std::sync::Mutex<Vec<String>>>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push(String::from_utf8_lossy(bytes).into_owned());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let writes = Writes::default();
+        let mut term = Term::to(whole(writes.clone()));
+        term.redraw(0, &["one".into(), "two".into()]);
+        term.redraw(2, &["1".into()]);
+        term.live(Some(vec![s("Starting", FG)]));
+        term.tick();
+        let seen = writes.0.lock().unwrap().clone();
+        assert_eq!(seen[..2], ["\rone\x1b[K\n\rtwo\x1b[K\n\x1b[J", "\x1b[2A\r1\x1b[K\n\x1b[J"]);
+        // The live line too: never cleared before the next one is there.
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen[2..].iter().all(|line| line.starts_with('\r') && line.ends_with("Starting\x1b[K")), "{seen:?}");
+    }
 
     #[test]
     fn a_reason_stays_on_one_line() {

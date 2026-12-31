@@ -17,15 +17,12 @@ use orchard_cache::{Code, Error, Result};
 use orchard_flow::Device;
 use serde_json::json;
 use std::path::Path;
-use orchard_usb::Mode;
 use std::time::{Duration, Instant};
 
 /// The chips whose ramdisk boot goes through Pongo. The A10, A10X and A11:
 /// their Secure Enclave refuses a start from DFU mode, and Pongo brings it up
-/// first. The A7: started by the patched iBSS and iBEC, Apple's restore
-/// kernel panics at launchd (libSystem.B.dylib's code signature is refused:
-/// j86m and j71, iOS 12.5.x, #393); through Pongo it runs (j71).
-const THROUGH_PONGO: [&str; 4] = ["s5l8960x", "t8010", "t8011", A11];
+/// first.
+const THROUGH_PONGO: [&str; 3] = ["t8010", "t8011", A11];
 
 /// The A11: taken only once its owner has answered for the passcode
 /// ([`confirm_a11`]), and only through Pongo.
@@ -43,25 +40,13 @@ pub fn confirm_a11() {
 /// Where the starter looks for the full program (ramdisk/orchard-ramdisk.c).
 const FULL: &str = "/mnt10/bin/orchard-ramdisk";
 
-/// What the device said of its iOS while it ran: the restore firmware is
-/// that version's.
-#[derive(Debug, Clone, Default)]
-pub struct Installed {
-    pub product: Option<String>,
-    pub build: Option<String>,
-    pub version: Option<String>,
-}
-
-impl From<&lockdown::Answers> for Installed {
-    fn from(a: &lockdown::Answers) -> Installed {
-        Installed { product: a.product.clone(), build: a.build.clone(), version: a.version.clone() }
-    }
-}
-
 /// The running ramdisk: its UDID on usbmux and the token its program takes.
 pub struct Started {
     pub udid: String,
     pub token: String,
+    /// The installed version is another than the ramdisk's: what to try
+    /// should it fail.
+    pub hint: Option<String>,
 }
 
 /// Whether the board's chip can take the route at all.
@@ -88,72 +73,32 @@ pub fn fits(chip: &str) -> bool {
         || (chip == A11 && A11_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
-/// The restore firmware of the device's installed iOS and true; where
-/// nothing told which iOS that is, the model's newest and false: its ramdisk
-/// is started to ask the device ([`start`]).
-pub fn firmware(catalog: &Catalog, device: &Device, installed: &Installed) -> Result<(restore_firmware::Restore, bool)> {
+/// Names another ramdisk than the newest, by its iOS version (15.3.1).
+const VERSION: &str = "ORCHARD_RAMDISK_VERSION";
+
+/// The restore firmware whose ramdisk is started: the model's newest,
+/// whatever iOS is installed, or the version [`VERSION`] names.
+pub fn firmware(catalog: &Catalog, device: &Device) -> Result<restore_firmware::Restore> {
     let board = catalog.board(&device.board)?;
-    let product = installed.product.clone().or_else(|| board.products.first().cloned()).ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
-    if installed.build.is_none() && installed.version.is_none() {
-        return Ok((restore_firmware::newest(&product)?, false));
+    let product = board.products.first().ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
+    match std::env::var(VERSION).ok().filter(|version| !version.is_empty()) {
+        Some(version) => restore_firmware::find(product, None, Some(&version)),
+        None => restore_firmware::newest(product),
     }
-    Ok((restore_firmware::find(&product, installed.build.as_deref(), installed.version.as_deref())?, true))
 }
 
-/// How long the person has to put the device into DFU mode once more.
-const AGAIN: Duration = Duration::from_secs(600);
-
-/// Starts the ramdisk of the installed iOS on the device in DFU mode
-/// ([`start_once`]). Where nothing told which iOS is installed (the device
-/// was not seen running it, or did not answer), the model's newest ramdisk
-/// is started first and our program reads the build from the system volume,
-/// read-only and before anything else: the same build goes on as it is,
-/// another one is started in its place once the device is in DFU mode again.
-pub fn start(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
-    let (started, restore, known) = start_once(executor, device, installed, files, most, say)?;
-    if known {
-        return Ok(started);
-    }
-    let socket = Path::new(usbmux::SOCKET);
-    let (mut client, _) = Client::connect_port(socket, &started.udid, orchard_boards::ramdisk::PROBE_PORT, &started.token)?;
-    let asked = client.answer_within(Duration::from_secs(120)).and_then(|()| client.call(json!({"installed": {}})));
-    let has = match asked {
-        Ok(has) => has,
-        Err(why) => {
-            let why = Error::new(why.code, format!("which iOS the device has could not be read from Apple's restore ramdisk ({why}); name its build with --ios-build"));
-            return Err(give_up(executor.cache(), socket, &started.udid, client, why, say));
-        }
-    };
-    drop(client);
-    let (build, version) = (has["build"].as_str().unwrap_or_default().to_owned(), has["version"].as_str().unwrap_or_default().to_owned());
-    if build.eq_ignore_ascii_case(&restore.build) {
-        say(&format!("It has iOS {version} ({build}): this is its own restore ramdisk"));
-        return Ok(started);
-    }
-    say(&format!("It has iOS {version} ({build}): the resize runs from that version's own restore ramdisk"));
-    let installed = Installed { product: installed.product.clone(), build: Some(build), version: Some(version).filter(|v| !v.is_empty()) };
-    // Found before the person is asked: a version without a firmware ends here.
-    let catalog = Catalog::open(&executor.data()?)?;
-    firmware(&catalog, device, &installed)?;
-    say("Put it into DFU mode once more");
-    let until = Instant::now() + AGAIN;
-    loop {
-        let there = chain::session(device).is_ok_and(|mut session| session.wait_for(Mode::Dfu, Duration::from_millis(1)).is_ok() || chain::in_pongo(&mut session));
-        if there {
-            break;
-        }
-        if Instant::now() > until {
-            return Err(Error::new(Code::Timeout, "the device did not come back in DFU mode").hint("nothing was written; restart it by holding its buttons"));
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    start_once(executor, device, &installed, files, most, say).map(|(started, _, _)| started)
+/// What to try should the ramdisk of version `ramdisk` fail on a device with
+/// `installed`; None where they are the same.
+fn mismatch(ramdisk: &str, installed: &str) -> Option<String> {
+    (!installed.is_empty() && installed != ramdisk).then(|| {
+        let system = orchard_flow::for_device("iPadOS");
+        format!("The ramdisk is {system} {ramdisk}, installed is {installed}. If this fails, try:\n{VERSION}={installed} orchard resize")
+    })
 }
 
 /// Starts the ramdisk on the device in DFU mode, waits for it on USB and
-/// puts the full program there. `say` gets each step. With the firmware it
-/// is of, and whether that is known to be the installed iOS's.
-fn start_once(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<(Started, restore_firmware::Restore, bool)> {
+/// puts the full program there. `say` gets each step.
+pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
     let (starter, full) = executor.ramdisk_programs(files)?;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
@@ -166,11 +111,8 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
             false => refused,
         });
     }
-    let (restore, known) = firmware(&catalog, device, installed)?;
-    match known {
-        true => say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build)),
-        false => say(&format!("Which iOS it has is not known: Apple's newest restore ramdisk for it ({}) reads that first", restore.version)),
-    }
+    let restore = firmware(&catalog, device)?;
+    say(&format!("Apple's restore ramdisk of iOS {} ({})", restore.version, restore.build));
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
     let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted, whole: Some(&full) };
@@ -178,16 +120,14 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     // next one can still talk to.
     save_token(executor.cache(), &device.id.0, &token)?;
     let mut session = chain::session(device)?;
+    // Before the start, and said: it can take a minute the first time.
+    let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
+    orchard_boards::ramdisk::fetch_url_heard(&store, &board, &restore.url, &mut orchard_boards::ramdisk::download_lines(format!("Apple's restore system for iOS {}", restore.version), say))?;
     say("Starting Apple's restore ramdisk");
     // For a test: ORCHARD_RAMDISK_THROUGH=pongo starts any chip's ramdisk
     // through Pongo (as the A10's), =ibss through the patched iBSS.
-    let through_pongo = match std::env::var("ORCHARD_RAMDISK_THROUGH").as_deref() {
-        Ok("pongo") => true,
-        // Never the A11: started that way, an iPhone 8's iOS was lost (fits()).
-        Ok("ibss") if chip.soc != A11 => false,
-        _ => THROUGH_PONGO.contains(&chip.soc.as_str()),
     // A device that already runs Pongo starts from there, whatever the chip.
-    } || chain::in_pongo(&mut session);
+    let through_pongo = through_pongo(&chip.soc) || chain::in_pongo(&mut session);
     if through_pongo {
         let kpf = match files.map(|dir| dir.join("kpf.bin")).filter(|path| path.exists()) {
             Some(path) => std::fs::read(&path).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", path.display())))?,
@@ -206,11 +146,14 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     let socket = Path::new(usbmux::SOCKET);
     let until = Instant::now() + most;
     let (udid, mut client, ram_error, whole) = loop {
-        let restored = usbmux::devices(socket)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|d| d.usb)
-            .find(|d| is_ramdisk(socket, &d.udid));
+        let there: Vec<_> = usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).collect();
+        // The ramdisk's kernel stopped, and the device started its own
+        // system: no ramdisk comes any more. Nothing was written yet.
+        if there.iter().any(|d| lockdown::query_type(socket, &d.udid).is_ok_and(|kind| runs_ios(&kind, &device.id.0, || lockdown::ask(socket, &d.udid).ok()?.ecid))) {
+            orchard_cache::note!("ramdisk: the device answers as iOS again");
+            return Err(Error::new(Code::DeviceChanged, orchard_flow::for_device("Your iPad restarted into iPadOS")).hint("Nothing was changed."));
+        }
+        let restored = there.into_iter().find(|d| is_ramdisk(socket, &d.udid));
         let tried = restored.map(|d| (Client::connect_port(socket, &d.udid, orchard_boards::ramdisk::PROBE_PORT, &token), d.udid));
         match tried {
             Some((Ok((client, hello)), udid)) => {
@@ -228,7 +171,8 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     // An older ramdisk has the whole program in it already (its root takes
     // no files, and the program keeps what it must in memory).
     if whole {
-        return Ok((Started { udid, token }, restore, known));
+        let hint = compare(&mut client, &restore.version, say);
+        return Ok(Started { udid, token, hint });
     }
     say("Sending the split's program");
     let sent = match ram_error {
@@ -236,9 +180,41 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
         None => client.answer_within(Duration::from_secs(120)).and_then(|()| client.put(&full, FULL, 0o755)),
     };
     match sent {
-        Ok(()) => Ok((Started { udid, token }, restore, known)),
+        Ok(()) => {
+            let hint = compare(&mut client, &restore.version, say);
+            Ok(Started { udid, token, hint })
+        }
         Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
     }
+}
+
+/// Whether the ramdisk starts through Pongo on this chip. What brings a
+/// device there takes the first one it finds: no other may be connected.
+pub fn through_pongo(soc: &str) -> bool {
+    match std::env::var("ORCHARD_RAMDISK_THROUGH").as_deref() {
+        Ok("pongo") => true,
+        // Never the A11: started that way, an iPhone 8's iOS was lost (fits()).
+        Ok("ibss") if soc != A11 => false,
+        _ => THROUGH_PONGO.contains(&soc),
+    }
+}
+
+/// The installed version, read in the ramdisk from the system volume
+/// (read-only), against the ramdisk's own. One that can't be read stops
+/// nothing.
+fn compare(client: &mut Client, ramdisk: &str, say: &dyn Fn(&str)) -> Option<String> {
+    let read = client.answer_within(Duration::from_secs(60)).and_then(|()| client.call(json!({"installed": {}})));
+    let hint = match read {
+        Ok(has) => mismatch(ramdisk, has["version"].as_str().unwrap_or_default()),
+        Err(why) => {
+            say(&format!("The installed version was not read: {why}"));
+            None
+        }
+    };
+    if let Some(hint) = &hint {
+        say(hint);
+    }
+    hint
 }
 
 /// A start that failed once the ramdisk answered: the program's log is
@@ -359,14 +335,23 @@ fn token_file(cache: &Path, ecid: &str) -> std::path::PathBuf {
 
 /// Keeps `token` for the device (readable by this user only).
 pub fn save_token(cache: &Path, ecid: &str, token: &str) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let file = token_file(cache, ecid);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    write_token(&file, token)
+}
+
+/// `token` in `file`, readable by this user only, also where the file was
+/// there before with wider rights.
+pub fn write_token(file: &Path, token: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut open = std::fs::OpenOptions::new();
-    std::io::Write::write_all(&mut open.write(true).create(true).truncate(true).mode(0o600).open(&file)?, token.as_bytes())?;
+    let mut out = open.write(true).create(true).truncate(true).mode(0o600).open(file)?;
+    out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    std::io::Write::write_all(&mut out, token.as_bytes())?;
     Ok(())
 }
 
@@ -379,7 +364,14 @@ pub fn saved_token(cache: &Path, ecid: &str) -> Option<String> {
 
 /// Whether the device with this UDID runs Apple's restore ramdisk, not iOS.
 pub fn is_ramdisk(socket: &Path, udid: &str) -> bool {
-    lockdown::query_type(socket, udid).is_ok_and(|kind| kind == "com.apple.mobile.restored")
+    // Apple's restore daemon ends after a while; our program still answers.
+    lockdown::query_type(socket, udid).is_ok_and(|kind| kind == "com.apple.mobile.restored") || status(socket, udid).is_ok()
+}
+
+/// Whether what answers on usbmux as `kind` is iOS on the device `wanted`:
+/// another device's iOS, or Apple's restore ramdisk, is not.
+fn runs_ios(kind: &str, wanted: &str, ecid: impl FnOnce() -> Option<String>) -> bool {
+    kind == "com.apple.mobile.lockdown" && ecid().is_some_and(|ecid| crate::ecid_key(&ecid) == crate::ecid_key(wanted))
 }
 
 impl Client {
@@ -411,9 +403,24 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_a7_goes_through_pongo_and_the_a8_and_a9_through_the_patched_ibss() {
-        assert!(super::fits("s5l8960x") && super::THROUGH_PONGO.contains(&"s5l8960x"));
-        for soc in ["t7000", "t7001", "s8000", "s8001", "s8003"] {
+    fn only_this_devices_own_ios_ends_the_wait() {
+        let says = |ecid: &str| Some(ecid.to_owned());
+        assert!(super::runs_ios("com.apple.mobile.lockdown", "000000000000abcd", || says("abcd")));
+        assert!(!super::runs_ios("com.apple.mobile.lockdown", "000000000000abcd", || says("abce")));
+        assert!(!super::runs_ios("com.apple.mobile.lockdown", "000000000000abcd", || None));
+        assert!(!super::runs_ios("com.apple.mobile.restored", "000000000000abcd", || says("abcd")));
+    }
+
+    #[test]
+    fn another_installed_version_is_named_with_what_to_try() {
+        let hint = super::mismatch("15.8.8", "15.3.1").unwrap();
+        assert!(hint.contains("15.8.8, installed is 15.3.1") && hint.ends_with("\nORCHARD_RAMDISK_VERSION=15.3.1 orchard resize"), "{hint}");
+        assert_eq!((super::mismatch("15.8.8", "15.8.8"), super::mismatch("15.8.8", "")), (None, None));
+    }
+
+    #[test]
+    fn the_a7_to_a9_go_through_the_patched_ibss() {
+        for soc in ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003"] {
             assert!(super::fits(soc) && !super::THROUGH_PONGO.contains(&soc));
         }
     }
@@ -447,6 +454,24 @@ mod tests {
         std::fs::write(super::token_file(&cache, "a45d0"), "not a token").unwrap();
         assert_eq!(super::saved_token(&cache, "a45d0"), None);
         std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    /// The token `orchard ramdisk-shell` reads is this user's alone, also
+    /// where the file was there before with wider rights; a run that names
+    /// no file for it has none, and waits 300 s for its ramdisk as before.
+    #[test]
+    fn a_boots_token_for_the_shell_is_written_for_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("orchard-shell-token-{}", std::process::id()));
+        std::fs::write(&file, "an older boot's token, longer than the new one").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::write_token(&file, "0123abcd").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "0123abcd");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(&file).unwrap();
+        let options = crate::driver::Options::new(orchard_flow::App::Installer);
+        assert_eq!((options.ramdisk_start, options.ramdisk_token), (crate::driver::RAMDISK_START, None));
+        assert_eq!(crate::driver::RAMDISK_START, std::time::Duration::from_secs(300));
     }
 
     #[test]

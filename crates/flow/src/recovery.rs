@@ -233,6 +233,80 @@ pub fn by_hand_rows(sequence: Sequence) -> Vec<(Vec<Part>, Option<&'static str>)
     }
 }
 
+/// A run with the buttons alone ([`by_hand_rows`]), counted down for a
+/// program that asks for a key before it begins (the command line): which
+/// row of [`hand_rows`] is lit. Row 0 waits for Start; `again`: the last
+/// try ended without DFU mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hand {
+    pub row: usize,
+    pub again: bool,
+}
+
+/// How long the last row ("Let go when this changes") waits for DFU mode
+/// before the try counts as failed.
+pub const LATE: Duration = Duration::from_secs(6);
+
+/// The rows of a run with the buttons alone, each with the time it is lit
+/// for (zero: none of its own): Start and a moment to get ready, as the
+/// guided way has them, then [`by_hand_rows`], each for as long as it says
+/// (at least 3 s) but the last, which waits for DFU mode. The power cord's
+/// steps have nothing to start: they are the list as it is, without times.
+pub fn hand_rows(sequence: Sequence) -> Vec<(Vec<Part>, Duration)> {
+    let steps = by_hand_rows(sequence);
+    if sequence == Sequence::Cable {
+        return steps.into_iter().map(|(parts, _)| (parts, Duration::ZERO)).collect();
+    }
+    let last = steps.len() - 1;
+    // "~10 s": the seconds a row names.
+    let seconds = |time: Option<&str>| time.map_or(0, |t| t.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap_or(0));
+    let start = [(vec![Part::Start], Duration::ZERO), (vec![Part::Text("Get ready")], GET_READY)];
+    let steps = steps.into_iter().enumerate().map(|(i, (parts, time))| (parts, if i < last { Duration::from_secs(seconds(time).max(3)) } else { Duration::ZERO }));
+    start.into_iter().chain(steps).collect()
+}
+
+/// The names of a by-hand run's timers, one per row, so that each row's
+/// timer starts anew.
+const HAND_TIMERS: [&str; 8] = ["hand-1", "hand-2", "hand-3", "hand-4", "hand-5", "hand-6", "hand-7", "hand-8"];
+
+impl Hand {
+    /// Whether the run counts down (Start was pressed).
+    pub fn running(&self) -> bool {
+        self.row > 0
+    }
+
+    /// The lit row's timer: its name and how long it runs. The last row's
+    /// is how long DFU mode may still take ([`LATE`]).
+    pub fn timer(&self, sequence: Sequence) -> Option<(&'static str, Duration)> {
+        if !self.running() {
+            return None;
+        }
+        let rows = hand_rows(sequence);
+        let (_, time) = rows.get(self.row)?;
+        let name = HAND_TIMERS.get(self.row - 1)?;
+        Some((name, if self.row + 1 == rows.len() { LATE } else { *time }))
+    }
+
+    /// The run after the lit row's time is over: the next row, or (the last
+    /// one waited in vain) back at Start, a try that didn't work.
+    pub fn next(&self, sequence: Sequence) -> Hand {
+        match self.row + 1 < hand_rows(sequence).len() {
+            true => Hand { row: self.row + 1, again: false },
+            false => Hand { row: 0, again: true },
+        }
+    }
+
+    /// The lit row's countdown `seconds` into it: how many seconds are left
+    /// and how far it is (0 to 1). None for a row without a time of its own
+    /// (Start, and the last, which waits).
+    pub fn countdown(&self, sequence: Sequence, seconds: f32) -> Option<(f32, f32)> {
+        let rows = hand_rows(sequence);
+        let (_, time) = rows.get(self.row).filter(|_| self.running() && self.row + 1 < rows.len())?;
+        let total = time.as_secs_f32();
+        Some(((total - seconds).max(0.), (seconds / total).clamp(0., 1.)))
+    }
+}
+
 /// The power cord steps (5.22): where tvOS can't be reached, the cable
 /// stays connected and the power cord goes out and back in.
 pub fn power_cord_rows() -> Vec<(Vec<Part>, Option<&'static str>)> {

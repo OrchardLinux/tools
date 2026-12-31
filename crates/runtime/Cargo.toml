@@ -30,6 +30,8 @@ ruzstd = "0.8"
 orchard-usbmux-direct.workspace = true
 # Pair records' RSA keys: ring (the TLS's) can't make RSA keys.
 rsa = { version = "0.9", features = ["getrandom", "sha2"] }
+# The adb key is written under a temporary name, never over another's.
+tempfile.workspace = true
 
 # sha2 0.10 only builds its ARMv8 SHA-2 instruction backend with `asm` (x86
 # SHA-NI is detected at runtime without it). Features unify across the build,
@@ -38,6 +40,5 @@ rsa = { version = "0.9", features = ["getrandom", "sha2"] }
 sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 # Checks the pair records' certificates parse as X.509.
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }

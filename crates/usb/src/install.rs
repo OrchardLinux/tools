@@ -607,7 +607,9 @@ mod usb_link {
         }
     }
 
+    #[track_caller]
     pub fn open(device: &Device) -> Result<(UsbOut, UsbIn), Fault> {
+        crate::guard::fault("opening a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|i| i.vendor_id() == VENDOR && i.product_id() == PRODUCT && location(i) == device.location)

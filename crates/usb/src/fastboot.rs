@@ -214,6 +214,7 @@ pub(crate) mod bulk {
         what: &str,
         wanted: impl Fn(&nusb::InterfaceInfo) -> bool,
     ) -> Result<Stream, Fault> {
+        crate::guard::fault("opening a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|info| {

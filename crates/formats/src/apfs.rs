@@ -136,20 +136,25 @@ pub struct Mapping {
     pub oid: u64,
     pub xid: u64,
     pub deleted: bool,
+    /// The object is stored with its header left empty, as the nodes of a
+    /// sealed volume are: no checksum, id or type of its own.
+    pub headerless: bool,
     pub block: u64,
 }
 
 pub fn mapping(key: &[u8], value: &[u8], block_size: usize) -> Result<Mapping> {
     let flags = le32(value, 0)?;
     let deleted = flags & 1 != 0;
-    // Bit 1 (salted checksum) is harmless; encryption and the rest are not.
-    if flags & !3 != 0 || (!deleted && le32(value, 4)? as usize != block_size) {
+    // Bit 1 (salted checksum) is harmless and bit 3 is an empty header;
+    // encryption and the rest are not read.
+    if flags & !0b1011 != 0 || (!deleted && le32(value, 4)? as usize != block_size) {
         return Err(Error("APFS object map entry uses unsupported features"));
     }
     Ok(Mapping {
         oid: le64(key, 0)?,
         xid: le64(key, 8)?,
         deleted,
+        headerless: flags & 8 != 0,
         block: le64(value, 8)?,
     })
 }
@@ -253,10 +258,28 @@ impl<'a> Node<'a> {
         if !matches!(header.kind, BTREE | BTREE_NODE) {
             return Err(Error("APFS object is not a B-tree node"));
         }
+        if le16(block, 32)? & !7 != 0 {
+            return Err(Error("bad APFS B-tree node flags"));
+        }
+        Node::rows(block, header)
+    }
+
+    /// A node of a sealed volume, stored without its header: `oid` and `xid`
+    /// are the object map's word for it.
+    pub fn parse_headerless(block: &'a [u8], oid: u64, xid: u64) -> Result<Node<'a>> {
+        // Hashed (8) and without a header (16), besides the usual three.
+        if le16(block, 32)? & !0x1f != 0 {
+            return Err(Error("bad APFS B-tree node flags"));
+        }
+        let kind = BTREE_NODE;
+        Node::rows(block, Header { oid, xid, kind })
+    }
+
+    fn rows(block: &'a [u8], header: Header) -> Result<Node<'a>> {
         let flags = le16(block, 32)?;
         let (root, leaf, fixed) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
         let level = le16(block, 34)?;
-        if flags & !7 != 0 || leaf != (level == 0) {
+        if leaf != (level == 0) {
             return Err(Error("bad APFS B-tree node flags"));
         }
         // Root nodes end with 40 bytes of tree information.
@@ -507,6 +530,25 @@ mod tests {
         assert!(object(&block).is_ok());
         block[40] = 1;
         assert!(object(&block).is_err());
+    }
+
+    #[test]
+    fn sealed_nodes_are_known_by_their_map_entry() {
+        // As an iPhone 8 with iOS 16.7.16 has it for its system volume.
+        let mut value = [0u8; 16];
+        value[0] = 8;
+        value[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        value[8..12].copy_from_slice(&0xfed6u32.to_le_bytes());
+        let m = mapping(&[0; 16], &value, 4096).unwrap();
+        assert!(m.headerless && !m.deleted && m.block == 0xfed6);
+        value[0] = 4; // encrypted
+        assert!(mapping(&[0; 16], &value, 4096).is_err());
+
+        let mut node = vec![0u8; 4096];
+        node[32] = 0x1a; // a leaf, hashed, without a header
+        assert!(Node::parse(&node).is_err());
+        let node = Node::parse_headerless(&node, 7, 9).unwrap();
+        assert!(node.leaf() && node.is_empty() && (node.oid, node.xid) == (7, 9));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::apfs::DirEntry;
 use orchard_formats::build_manifest::{Identity, Manifest};
 use orchard_formats::{encrcdsa, img3, kernelcache, udif};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -98,6 +98,9 @@ pub struct Inputs<'a> {
     /// The recipe's Samsung firmware, once opened.
     samsung: Option<Archive<Cached<FusFile>>>,
 }
+
+/// A firmware and the system files wanted from it, with their input names.
+type SystemInputs<'a> = (&'a Ipsw, Vec<(&'a str, &'a Input)>);
 
 /// An input's bytes, and whether they came from the cache.
 pub struct Fetched {
@@ -280,6 +283,67 @@ impl<'a> Inputs<'a> {
             cached: false,
         })
     }
+
+    /// Brings the system files among `names` that the cache lacks into it,
+    /// all of one firmware's through its image opened once: opening it over
+    /// the network and finding the way to a file takes seconds, whatever the
+    /// file's size. `heard` is told after each. Other inputs are left to
+    /// [`Inputs::get`], which reads what is here from the cache.
+    pub fn prefetch(
+        &mut self,
+        names: &[&str],
+        limit: u64,
+        heard: &mut dyn FnMut(),
+    ) -> Result<()> {
+        for (ipsw, inputs) in self.missing_system_files(names)? {
+            let (store, board) = (self.store, self.board);
+            let keys: HashMap<&str, Key> = inputs
+                .iter()
+                .map(|(name, input)| (*name, self.key(input)))
+                .collect();
+            self.firmware(ipsw)?
+                .system_inputs(&inputs, board, limit, &mut |name, bytes| {
+                    store.put(&keys[name], bytes)?;
+                    heard();
+                    Ok(())
+                })?;
+        }
+        Ok(())
+    }
+
+    /// How many files [`Inputs::prefetch`] would fetch of `names`.
+    pub fn to_prefetch(&self, names: &[&str]) -> Result<usize> {
+        let missing = self.missing_system_files(names)?;
+        Ok(missing.iter().map(|(_, inputs)| inputs.len()).sum())
+    }
+
+    /// The system files among `names` that the cache lacks, each content
+    /// once, by the firmware they come from.
+    fn missing_system_files(&self, names: &[&str]) -> Result<Vec<SystemInputs<'a>>> {
+        let mut seen = HashSet::new();
+        let mut missing: Vec<SystemInputs<'a>> = Vec::new();
+        for name in names {
+            let (name, input) = self.recipe.inputs.get_key_value(*name).ok_or_else(|| {
+                Error::new(Code::NotFound, "not in the recipe").context(format!("input {name}"))
+            })?;
+            if !matches!(
+                input.location,
+                Location::System(_) | Location::SystemRange { .. }
+            ) {
+                continue;
+            }
+            let key = self.key(input);
+            if self.store.get(&key)?.is_some() || !seen.insert(format!("{key:?}")) {
+                continue;
+            }
+            let ipsw = self.ipsw(input);
+            match missing.iter_mut().find(|(known, _)| known.url == ipsw.url) {
+                Some((_, inputs)) => inputs.push((name.as_str(), input)),
+                None => missing.push((ipsw, vec![(name.as_str(), input)])),
+            }
+        }
+        Ok(missing)
+    }
 }
 
 /// The keys published for the encrypted members of `ipsw`: the recipe's
@@ -362,6 +426,24 @@ pub struct Firmware {
     /// The cache a compressed disk image is inflated into; the default
     /// cache when not set, opened only when an inflation is needed.
     cache: Option<PathBuf>,
+}
+
+/// Keeps what is written and says how much came.
+struct Heard<'a> {
+    bytes: Vec<u8>,
+    heard: &'a mut dyn FnMut(u64),
+}
+
+impl std::io::Write for Heard<'_> {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(piece);
+        (self.heard)(piece.len() as u64);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Firmware {
@@ -475,17 +557,69 @@ impl Firmware {
                     .context(&member)?
             }
         };
-        if let Some(expected) = &input.sha256 {
-            let actual = sha256(&bytes);
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(Error::new(
-                    Code::Format,
-                    format!("SHA-256 is {actual}, the recipe expects {expected}"),
-                )
-                .context(format!("input {name}")));
-            }
-        }
+        check(name, input, &bytes)?;
         Ok(bytes)
+    }
+
+    /// Reads system files for a board like [`Firmware::input`], all through
+    /// the system image opened once: what is read of its trees on the way to
+    /// one file is there for the next. `each` takes them as they come.
+    fn system_inputs(
+        &mut self,
+        inputs: &[(&str, &Input)],
+        board: &Board,
+        limit: u64,
+        each: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let class = self
+            .manifest
+            .identity_for(board.chip, board.board)?
+            .device_class
+            .clone();
+        let mut image = self.filesystem(&ImagePath {
+            board: Some(&class),
+            component: "OS",
+            volume: None,
+            path: "/",
+        })?;
+        for (name, input) in inputs {
+            let (path, range) = match &input.location {
+                Location::System(path) => (path, None),
+                Location::SystemRange {
+                    path,
+                    offset,
+                    bytes,
+                    ..
+                } => (path, Some((*offset, *bytes))),
+                other => {
+                    return Err(Error::new(
+                        Code::InvalidInput,
+                        format!("not a system file: {other}"),
+                    )
+                    .context(format!("input {name}")))
+                }
+            };
+            let path = &format!("/{path}");
+            let bytes = match range {
+                Some((_, bytes)) if bytes > limit => {
+                    Err(Error::new(Code::TooLarge, "file range exceeds size limit"))
+                }
+                Some((offset, bytes)) => image.volume(
+                    None,
+                    |volume| volume.read_range(path, offset, bytes),
+                    |volume| volume.read_range(path, offset, bytes),
+                ),
+                None => image.volume(
+                    None,
+                    |volume| volume.read(path, limit),
+                    |volume| volume.read(path, limit),
+                ),
+            }
+            .context(format!("input {name}"))?;
+            check(name, input, &bytes)?;
+            each(name, &bytes)?;
+        }
+        Ok(())
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -500,6 +634,22 @@ impl Firmware {
     /// A member of the archive, refusing members larger than `limit`.
     pub fn member(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
         self.archive.read(name, limit)
+    }
+
+    /// The size of an archive member once it is read.
+    pub fn member_size(&self, name: &str) -> Result<u64> {
+        Ok(self.archive.entry(name)?.size)
+    }
+
+    /// As [`Firmware::member`]; `heard` gets the size of each piece as it
+    /// is in.
+    pub fn member_heard(&mut self, name: &str, limit: u64, heard: &mut dyn FnMut(u64)) -> Result<Vec<u8>> {
+        if self.member_size(name)? > limit {
+            return self.archive.read(name, limit);
+        }
+        let mut out = Heard { bytes: Vec::new(), heard };
+        self.archive.copy(name, &mut out)?;
+        Ok(out.bytes)
     }
 
     /// A file inside a disk image, refusing files larger than `limit`.
@@ -622,6 +772,22 @@ impl Firmware {
         let partition = Slice::new(image, start, partition.sectors * udif::SECTOR)?;
         Ok(Filesystem::Apfs(Container::open(partition).context(&name)?))
     }
+}
+
+/// Checks an input's bytes against the recipe's SHA-256, where it has one.
+fn check(name: &str, input: &Input, bytes: &[u8]) -> Result<()> {
+    let Some(expected) = &input.sha256 else {
+        return Ok(());
+    };
+    let actual = sha256(bytes);
+    if actual.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    Err(Error::new(
+        Code::Format,
+        format!("SHA-256 is {actual}, the recipe expects {expected}"),
+    )
+    .context(format!("input {name}")))
 }
 
 /// A public IMG3 key belongs to a particular restore member. Match the

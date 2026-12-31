@@ -148,11 +148,15 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         }
         (apple, _) => apple,
     };
+    let trust_im4m = match apple {
+        Some(_) => boot_firmware::trust_cache_manifest(board.chip, &store)?,
+        None => None,
+    };
     let sent = |images: &boot_firmware::Images| -> Result<Payload> {
         match (&m1n1, &apple) {
             (Some(m1n1), _) => Ok(Payload::M1n1(pack::restore(&chip, images, m1n1, &stub)?)),
             (None, Some(apple)) => {
-                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, program)?;
+                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, trust_im4m.as_deref(), program)?;
                 // The firmware iBoot loads on iOS goes along, as with m1n1.
                 // What a restore's own manifest names where it names any;
                 // else the board data's, as with m1n1.
@@ -204,6 +208,9 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         (Some(other), _) => return Err(fail(format!("the boot ROM was entered by {other}; put the device in DFU mode again"))),
     };
     let needs_keys = firmware.needs_device();
+    // Our iBSS runs already, left by a start whose USB connection was lost
+    // after it: it takes the iBEC.
+    let running = two_stage && !board_entered && !needs_keys && ibss_runs(&session.device().identity);
     if board_entered {
         if needs_keys {
             return Err(fail("the firmware's keys are not in the board data, and no tool of ours reads them from this chip").hint("give them with --keys FILE"));
@@ -227,12 +234,12 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         }
         return send_kernel(session, &restore, &mut say);
     }
-    let worker = (!pwned || needs_keys).then(|| Host.gaster_worker(&store)).transpose()?;
+    let worker = (!running && (!pwned || needs_keys)).then(|| Host.gaster_worker(&store)).transpose()?;
     let worker = || worker.as_ref().expect("the worker is fetched when it is needed");
 
     // The session runs gaster with its lock and finds the boot ROM again,
     // with gaster's mark.
-    if !pwned {
+    if !pwned && !running {
         say("Entering the boot ROM with gaster");
         // The USB port reset (Linux), by gaster's lines in the run log:
         // each time it looks for the device and does not find it again.
@@ -255,33 +262,24 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     let images = firmware.finish(&store)?;
     let restore = sent(&images)?;
 
-    fresh_dfu_after_gaster(session, &mut say)?;
-
-    say("Sending the patched iBSS");
-    let mut dfu = session.dfu()?;
-    let sent = dfu.send(pack::file(&images, "ibss.img4")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error);
-    drop(dfu);
-    // The boot ROM can have taken the iBSS while the answer to the upload's
-    // end got lost (a Mac's "not responding", 0xe00002ed): then the iBSS
-    // runs, and only what shows up on USB says so. The error stands when it
-    // does not show up.
-    let unconfirmed = match sent {
-        Ok(()) => false,
-        Err(e) => {
-            say(&format!("The upload's end was not confirmed ({}); looking whether the iBSS runs", e.message));
-            if !runs_after_unconfirmed(session, two_stage) {
-                return Err(e);
-            }
-            say("The iBSS runs: going on");
-            true
+    let unconfirmed = match running {
+        true => {
+            say("The iBSS runs already: going on with it");
+            false
         }
+        false => send_ibss(session, pack::file(&images, "ibss.img4")?, two_stage, &mut say)?,
     };
 
     if two_stage {
         // The iBSS shows up in DFU mode again, without the boot ROM's mark,
         // and takes the iBEC as an ordinary upload.
-        say("Waiting for the iBSS");
-        let back = if unconfirmed { session.wait_for(Mode::Dfu, Duration::from_secs(30))? } else { session.wait_again(Duration::from_secs(30))? };
+        let back = match running {
+            true => session.device(),
+            false => {
+                say("Waiting for the iBSS");
+                back_or_replugged(executor, session, unconfirmed)?
+            }
+        };
         if let Some(mark) = &back.identity.pwned {
             return Err(fail(format!("the boot ROM is back (marked {mark}); the iBSS did not start")));
         }
@@ -308,6 +306,59 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     }
 
     send_kernel(session, &restore, &mut say)
+}
+
+/// The device in DFU mode again after the iBSS's upload. It can stay off USB
+/// until its cable is plugged in again (j71, 2026-12-30): said after a while,
+/// with the time to do it.
+fn back_or_replugged<'a>(executor: &Executor, session: &'a mut Session<Host>, unconfirmed: bool) -> Result<&'a orchard_usb::Device> {
+    use orchard_flow::Event;
+    let first = match unconfirmed {
+        true => session.wait_for(Mode::Dfu, crate::chain::STALLED).map(drop),
+        false => session.wait_again(crate::chain::STALLED).map(drop),
+    };
+    match first {
+        Err(e) if e.code == Code::Timeout => {
+            let _ = executor.events().send(Event::BootStalled);
+            let back = session.wait_for(Mode::Dfu, crate::chain::REPLUG_WAIT).map(drop);
+            let _ = executor.events().send(Event::BootResumed);
+            back?;
+        }
+        other => other?,
+    }
+    Ok(session.device())
+}
+
+/// Whether the device in DFU mode is a running iBSS: it names neither its
+/// version (`SRTG`), as the boot ROM does, nor a tool's mark.
+fn ibss_runs(identity: &orchard_usb::Identity) -> bool {
+    identity.chip.is_some() && identity.iboot.is_none() && identity.pwned.is_none()
+}
+
+/// Sends the iBSS to the entered boot ROM. True when the upload's end was not
+/// confirmed but the iBSS runs.
+fn send_ibss(session: &mut Session<Host>, ibss: &[u8], two_stage: bool, say: &mut dyn FnMut(&str)) -> Result<bool> {
+    fresh_dfu_after_gaster(session, say)?;
+
+    say("Sending the patched iBSS");
+    let mut dfu = session.dfu()?;
+    let sent = dfu.send(ibss, session.timeout(Duration::from_secs(60))?).map_err(usb::error);
+    drop(dfu);
+    // The boot ROM can have taken the iBSS while the answer to the upload's
+    // end got lost (a Mac's "not responding", 0xe00002ed): then the iBSS
+    // runs, and only what shows up on USB says so. The error stands when it
+    // does not show up.
+    match sent {
+        Ok(()) => Ok(false),
+        Err(e) => {
+            say(&format!("The upload's end was not confirmed ({}); looking whether the iBSS runs", e.message));
+            if !runs_after_unconfirmed(session, two_stage) {
+                return Err(e);
+            }
+            say("The iBSS runs: going on");
+            Ok(true)
+        }
+    }
 }
 
 /// The chips before A9, whose storage is writable only when the kernel is
@@ -347,14 +398,15 @@ fn send_kernel(session: &mut Session<Host>, sent: &Payload, say: &mut dyn FnMut(
 }
 
 /// After an iBSS upload whose end was not confirmed: whether the iBSS shows
-/// up anyway within half a minute, as it does when it runs: in DFU mode
-/// without the boot ROM's mark where an iBEC follows, else in recovery mode
-/// (the patched iBoot).
+/// up anyway within half a minute, as it does when it runs: in DFU mode as
+/// an iBSS where an iBEC follows (`two_stage`; [`ibss_runs`]: a boot ROM
+/// that came back, with a tool's mark or without one, is none), else in
+/// recovery mode (the patched iBoot).
 fn runs_after_unconfirmed(session: &mut Session<Host>, two_stage: bool) -> bool {
     let until = Instant::now() + Duration::from_secs(30);
     let wanted = if two_stage { Mode::Dfu } else { Mode::Recovery };
     while Instant::now() < until {
-        if session.wait_for(wanted, Duration::from_secs(1)).is_ok_and(|d| !two_stage || d.identity.pwned.is_none()) {
+        if session.wait_for(wanted, Duration::from_secs(1)).is_ok_and(|d| !two_stage || ibss_runs(&d.identity)) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -661,6 +713,40 @@ fn checkm8_ibec(images: &boot_firmware::Images) -> Result<&[u8]> {
     pack::file(images, "ibec.encrypted.img3").or_else(|_| pack::file(images, "ibec.plain.img3"))
 }
 
+/// How the start of the iBSS on a boot ROM entered by checkm8 ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Started {
+    /// The request went through: the iBSS is waited for as usual.
+    Confirmed,
+    /// The request's end was lost, and the iBSS was then seen running.
+    Runs,
+}
+
+/// What follows the request that starts the iBSS: where it failed, `runs`
+/// says whether the iBSS shows up all the same; if not, the request's own
+/// error is the answer.
+fn after_start(started: Result<()>, runs: impl FnOnce() -> bool) -> Result<Started> {
+    match started {
+        Ok(()) => Ok(Started::Confirmed),
+        Err(_) if runs() => Ok(Started::Runs),
+        Err(e) => Err(e),
+    }
+}
+
+/// The patched iBEC for the iBSS as it was started. After a confirmed
+/// start, as this route has always sent it ([`checkm8_ibec`]). After a
+/// start whose reply was lost, the plain image: it has nothing to decrypt,
+/// so a running iBSS takes it whatever the state of the device's key (the
+/// kDFU branch sends it for that reason), and it is the image the iPhone
+/// 4s took in exactly this state, an iBSS started on a boot ROM that
+/// checkm8 entered (2026-12-30, both runs).
+fn ibec_after(images: &boot_firmware::Images, started: Started) -> Result<&[u8]> {
+    match started {
+        Started::Confirmed => checkm8_ibec(images),
+        Started::Runs => pack::file(images, "ibec.plain.img3"),
+    }
+}
+
 /// What a 32-bit m1n1 is sent for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArmUse {
@@ -827,16 +913,33 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
     match session.device().identity.pwned.clone().as_deref() {
         Some("checkm8") => {
             // Found before the iBSS starts: nothing is sent without it.
-            let ibec = checkm8_ibec(images)?;
+            let (confirmed, seen_running) = (ibec_after(images, Started::Confirmed)?, ibec_after(images, Started::Runs)?);
             say("Starting the patched iBSS on the entered boot ROM");
             let mut dfu = session.dfu()?;
-            dfu.start_pwned(Pwned::Checkm8, pack::file(images, "ibss.raw")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+            let started = dfu.start_pwned(Pwned::Checkm8, pack::file(images, "ibss.raw")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error);
             drop(dfu);
-            std::thread::sleep(Duration::from_secs(2));
-            say("Waiting for the iBSS");
-            if let Some(mark) = &session.wait_again(Duration::from_secs(30))?.identity.pwned {
-                return Err(fail(format!("the boot ROM is back (marked {mark}); the iBSS did not start")));
+            // As on the usbliter8 route: the iBSS can start while the
+            // request that starts it goes unanswered (a Mac's 0xe00002ed,
+            // on an iPhone 4s 2026-12-30). Only what shows up on USB says
+            // so; the error stands when no iBSS does.
+            if let Err(e) = &started {
+                say(&format!("The start was not confirmed ({}); looking whether the iBSS runs", e.message));
             }
+            let ibec = match after_start(started.map(drop), || runs_after_unconfirmed(session, true))? {
+                Started::Confirmed => {
+                    std::thread::sleep(Duration::from_secs(2));
+                    say("Waiting for the iBSS");
+                    if let Some(mark) = &session.wait_again(Duration::from_secs(30))?.identity.pwned {
+                        return Err(fail(format!("the boot ROM is back (marked {mark}); the iBSS did not start")));
+                    }
+                    confirmed
+                }
+                // Seen running already: no second wait for it.
+                Started::Runs => {
+                    say("The iBSS runs: going on");
+                    seen_running
+                }
+            };
             say("Sending the patched iBEC");
             let mut dfu = session.dfu()?;
             dfu.send(ibec, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
@@ -876,6 +979,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_running_ibss_is_told_from_the_boot_rom() {
+        let id = |serial| orchard_usb::Identity::parse(serial);
+        assert!(ibss_runs(&id("CPID:8960 CPRV:11 CPFM:03 SCEP:01 BDID:10 ECID:0011223344556677 IBFL:1D")));
+        assert!(!ibss_runs(&id("CPID:8960 BDID:10 ECID:0011223344556677 SRTG:[iBoot-1704.10]")));
+        assert!(!ibss_runs(&id("CPID:8960 BDID:10 ECID:0011223344556677 SRTG:[iBoot-1704.10] PWND:[gaster]")));
+    }
+
+    #[test]
     fn a_wrapped_ibecs_restore_boot_arguments_are_replaced_in_place() {
         let im4m = orchard_formats::der::write(orchard_formats::der::SEQUENCE, &orchard_formats::der::write(orchard_formats::der::IA5_STRING, b"IM4M"));
         let ibec = b"code rd=md0\0 -progress\0 -restore\0 more".to_vec();
@@ -886,6 +997,37 @@ mod tests {
         // Before A9 the kernel keeps its restore mode: the storage is read-only without it.
         let with = ramdisk_boot_args(&wrapped, true);
         assert_eq!(with, orchard_formats::img4::wrap(b"ibec", b"code rd=md0\0 serial=3\0\0 -restore\0 more", &im4m).unwrap());
+    }
+
+    /// The reply to the iBSS's start can get lost on a Mac while the iBSS
+    /// runs (an iPhone 4s, 2026-12-30: 0xe00002ed, and the run gave up on a
+    /// start that had worked).
+    #[test]
+    fn a_start_whose_reply_was_lost_goes_on_only_where_the_ibss_runs() {
+        let lost = || Err(usb::error(usb_error(orchard_usb::Kind::Other)));
+        let both = images(&["ibss.raw", "ibec.plain.img3", "ibec.encrypted.img3"]);
+        // Normal: confirmed, nothing is looked for, and the iBEC as ever.
+        let started = after_start(Ok(()), || panic!("a confirmed start is not looked at")).unwrap();
+        assert_eq!(started, Started::Confirmed);
+        assert_eq!(ibec_after(&both, started).unwrap(), b"ibec.encrypted.img3");
+        // The reply lost and the iBSS runs: on, with the plain iBEC.
+        let started = after_start(lost(), || true).unwrap();
+        assert_eq!(started, Started::Runs);
+        assert_eq!(ibec_after(&both, started).unwrap(), b"ibec.plain.img3");
+        // The reply lost and no iBSS shows up (the boot ROM is back): the
+        // request's own error.
+        let error = after_start(lost(), || false).unwrap_err();
+        assert_eq!(error.to_string(), usb::error(usb_error(orchard_usb::Kind::Other)).to_string());
+    }
+
+    /// What counts as the iBSS running after such a start: never a boot
+    /// ROM that came back, with the tool's mark or without it.
+    #[test]
+    fn a_boot_rom_that_came_back_is_no_running_ibss() {
+        let id = |serial| orchard_usb::Identity::parse(serial);
+        assert!(ibss_runs(&id("CPID:8940 CPRV:21 CPFM:03 SCEP:01 BDID:0A ECID:0011223344556677 IBFL:1B")));
+        assert!(!ibss_runs(&id("CPID:8940 BDID:0A ECID:0011223344556677 SRTG:[iBoot-1145.3] PWND:[checkm8]")));
+        assert!(!ibss_runs(&id("CPID:8940 BDID:0A ECID:0011223344556677 SRTG:[iBoot-1145.3]")));
     }
 
     fn images(names: &[&str]) -> boot_firmware::Images {

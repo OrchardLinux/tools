@@ -21,7 +21,7 @@ pub struct Cli {
 }
 
 /// Options every command takes.
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Global {
     /// Print one JSON document instead of text
     #[arg(long, global = true)]
@@ -54,7 +54,7 @@ pub struct ReachArgs {
 
 /// Which device to work on. Every command uses these same flags, and
 /// chooses its device with [`Global::selector`].
-#[derive(Args, Default)]
+#[derive(Args, Default, Clone)]
 pub struct DeviceArgs {
     /// Only devices of this board, as `orchard devices` names them (e.g.
     /// j71b, tank); for build, run and install also the board to build for
@@ -380,6 +380,10 @@ pub enum DfuCommand {
         /// Seconds to wait for the device; 0 waits for ever
         #[arg(long, default_value = "0")]
         wait: u64,
+        /// Go through it with a pretend device: linux (its password; "wrong"
+        /// is refused), no-answer, ios or again; touches nothing on USB
+        #[arg(long, value_enum, value_name = "CASE", num_args = 0..=1, require_equals = true, default_missing_value = "linux", conflicts_with = "wait")]
+        demo: Option<DemoDfu>,
     },
     /// Read the DFU status and state
     Status,
@@ -394,6 +398,98 @@ pub enum DfuCommand {
     },
     /// Reset the device's USB port
     Reset,
+}
+
+/// What the pretend device of `orchard dfu enter --demo` does.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoDfu {
+    /// Runs a system that wants its password
+    Linux,
+    /// Runs one that doesn't answer over USB at first
+    NoAnswer,
+    /// Runs its own system
+    Ios,
+    /// Comes back in recovery mode after the first try
+    Again,
+    /// Starts its own system again after the first try
+    Back,
+    /// Runs its own system and is locked
+    Locked,
+}
+
+/// What the pretend device of `orchard resize --demo` has on its storage.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoResize {
+    /// Its own system has all of it: the ramdisk through DFU mode
+    Ramdisk,
+    /// A system snapshot holds space (iOS 12 to 14)
+    Snapshot,
+    /// An earlier system after it, which a resize erases
+    Linux,
+    /// Hardly any room: its own system can't get much smaller
+    Full,
+    /// It restarts while its storage is resized: the resize is continued
+    Interrupted,
+    /// The first try to enter DFU mode ends in its own system again
+    Missed,
+    /// The first start of the ramdisk doesn't work
+    Retry,
+}
+
+/// What the pretend device of `orchard launch --demo` has installed.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoLaunch {
+    /// One system: it starts
+    Start,
+    /// Several systems: which one is asked
+    Choose,
+    /// Nothing: an install is offered in the same run
+    Nothing,
+    /// One system, and the first start doesn't get into DFU mode
+    Again,
+    /// One system, and the first try to enter DFU mode ends in its own system again
+    Missed,
+    /// One system, and its first start doesn't work
+    Retry,
+}
+
+/// What the pretend device of `orchard install --demo` has on its storage.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoInstall {
+    /// Room beside its own system
+    Fresh,
+    /// A running Debian, which is replaced
+    Existing,
+    /// Two installed systems, of which one stays
+    Several,
+    /// No room: its own system has to get smaller first
+    Shrink,
+    /// No room, and its own system is erased instead
+    Erase,
+    /// The first start doesn't work
+    Retry,
+    /// The first start fails with the device still in DFU mode
+    RetryDfu,
+    /// The first try to enter DFU mode ends in iPadOS again
+    Missed,
+    /// It doesn't come back on USB until its plug is put in again
+    Lost,
+    /// An iPhone 5: 32-bit, started from its own iOS
+    Phone32,
+    /// Two devices connected, the second known three seconds later
+    Devices,
+    /// An iPhone 4s whose storage can't be read: a disk file instead
+    Unreadable,
+    /// A Fire TV Stick: all of its storage
+    Firetv,
+    /// The system sets no account: nothing is asked
+    NoAccount,
+    /// The system lets this computer in by USB debugging
+    UsbDebugging,
+    /// The system brings its own kernel: installed, not started
+    OwnKernel,
+    /// All three, as an Android image has them
+    Android,
 }
 
 #[derive(Subcommand)]

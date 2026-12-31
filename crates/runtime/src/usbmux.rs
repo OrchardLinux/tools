@@ -93,10 +93,20 @@ fn own() -> std::io::Result<PathBuf> {
 /// The argument that makes an orchard program orchard's own usbmux server.
 pub const OWN_COMMAND: &str = orchard_usbmux_direct::COMMAND;
 
+/// Refuses while a demo is on (`orchard_usb::guard`), naming the caller.
+#[track_caller]
+fn sealed(what: &str) -> Result<()> {
+    match orchard_usb::guard::sealed() {
+        true => Err(Error::new(Code::Refused, orchard_usb::guard::refusal(what, std::panic::Location::caller()))),
+        false => Ok(()),
+    }
+}
+
 /// `orchard usbmuxd`: orchard's own usbmux server, started detached by the
 /// first orchard process that needs it; it ends after a minute with no
 /// client and no device, or once the system's usbmuxd answers.
 pub fn serve_own() -> Result<()> {
+    sealed("serving usbmuxd")?;
     orchard_usbmux_direct::run(|| answers(Path::new(SOCKET))).map_err(Error::from)
 }
 
@@ -160,6 +170,10 @@ pub fn unresponsive_text_for(usbmux_problem: bool) -> &'static str {
 /// Whether usbmuxd answers at `socket`: a socket file that refuses is a
 /// usbmuxd that stopped (it leaves the file behind).
 pub fn answers(socket: &Path) -> bool {
+    // In a demo the system's usbmuxd is not asked (a test's own socket is).
+    if orchard_usb::guard::sealed() && socket == Path::new(SOCKET) {
+        return false;
+    }
     UnixStream::connect(socket).is_ok()
 }
 
@@ -179,6 +193,9 @@ pub struct Problem {
 /// system and always answers), or where it isn't installed and orchard's
 /// own answers instead. Asks, starts nothing.
 pub fn problem() -> Option<Problem> {
+    if orchard_usb::guard::sealed() {
+        return None;
+    }
     let root = Path::new("/");
     let own_answers = || cfg!(target_os = "linux") && orchard_usbmux_direct::answers();
     let on_path = |name: &str| ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().any(|d| Path::new(d).join(name).is_file());
@@ -264,7 +281,13 @@ fn request(kind: &str) -> Dictionary {
     d
 }
 
+#[track_caller]
 fn open(socket: &Path) -> Result<UnixStream> {
+    // The system's usbmuxd, and orchard's own: never in a demo. A socket
+    // given elsewhere is a file of this computer's (a test's server).
+    if socket == Path::new(SOCKET) {
+        sealed("asking usbmuxd")?;
+    }
     let stream = match routed(socket) {
         Target::Given(path) => UnixStream::connect(path),
         // Checked to be this user's server.
@@ -280,6 +303,7 @@ fn open(socket: &Path) -> Result<UnixStream> {
 }
 
 /// The devices usbmuxd knows.
+#[track_caller]
 pub fn devices(socket: &Path) -> Result<Vec<Device>> {
     let mut stream = open(socket)?;
     send(&mut stream, 1, request("ListDevices"))?;
@@ -329,6 +353,7 @@ pub fn proxy(port: u16, udid: &str) -> Result<()> {
 /// What this computer and the device agreed on when the user tapped Trust:
 /// usbmuxd keeps it, by the device's UDID. Without one the device has not
 /// trusted this computer.
+#[track_caller]
 pub fn pair_record(socket: &Path, udid: &str) -> Result<Dictionary> {
     // The record is named as the device writes its UDID: the old 40-digit
     // ones in lower case, the newer ones in upper case.
@@ -349,6 +374,7 @@ pub fn pair_record(socket: &Path, udid: &str) -> Result<Dictionary> {
 
 /// Keeps `record` as the pair record of the device `udid` (usbmuxd's
 /// SavePairRecord): after this computer paired with it itself.
+#[track_caller]
 pub fn save_pair_record(socket: &Path, udid: &str, record: &Dictionary) -> Result<()> {
     let mut data = Vec::new();
     Value::Dictionary(record.clone()).to_writer_xml(&mut data).map_err(|e| fail(e.to_string()))?;
@@ -365,6 +391,7 @@ pub fn save_pair_record(socket: &Path, udid: &str, record: &Dictionary) -> Resul
 
 /// Forgets the pair record of the device `udid` (usbmuxd's
 /// DeletePairRecord): the device took its trust back.
+#[track_caller]
 pub fn delete_pair_record(socket: &Path, udid: &str) -> Result<()> {
     let mut stream = open(socket)?;
     let mut message = request("DeletePairRecord");
@@ -374,6 +401,7 @@ pub fn delete_pair_record(socket: &Path, udid: &str) -> Result<()> {
 }
 
 /// This computer's SystemBUID, as usbmux keeps it (ReadBUID).
+#[track_caller]
 pub fn buid(socket: &Path) -> Result<String> {
     let mut stream = open(socket)?;
     send(&mut stream, 6, request("ReadBUID"))?;
@@ -381,6 +409,7 @@ pub fn buid(socket: &Path) -> Result<String> {
 }
 
 /// A stream to `port` on the device with this UDID, over USB.
+#[track_caller]
 pub fn connect(socket: &Path, udid: &str, port: u16) -> Result<UnixStream> {
     let udid = udid.to_ascii_lowercase();
     let device = devices(socket)?

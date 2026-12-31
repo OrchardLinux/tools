@@ -1,7 +1,7 @@
 # The ramdisk route
 
-Shrinks iOS without starting it: Apple's restore ramdisk of the installed
-iOS is started from DFU mode with a program of ours in it, which answers
+Makes iOS smaller or larger without starting it: Apple's newest restore
+ramdisk for the device is started from DFU mode with a program of ours in it, which answers
 the installer's split requests there. Nothing is restored or updated.
 
 The route taken when none is named on A7 to A10X with iOS 12 or later
@@ -12,19 +12,16 @@ The route taken when none is named on A7 to A10X with iOS 12 or later
 | Chips | Start | State |
 | --- | --- | --- |
 | A10, A10X | through Pongo | The parts ran by hand on an iPad 6 (iPadOS 17.7.11), with a shrink. This code as a whole has not run on a device. |
-| A7 | through Pongo (checkra1n) | An iPad Air (iPad4,1), freshly restored to iOS 12.5.8, was resized by `orchard resize --ramdisk` from a Mac, its system snapshot removed first; iOS started again. Through the patched iBSS and iBEC, Apple's restore kernel panics at launchd (#393). |
-| A8, A9 | patched iBSS and iBEC | Run with `orchard resize --ramdisk`, iOS starting again after the resize: iPhone 6s (A9), iPad Air 2 (A8X), and an iPhone 6 Plus (A8) on iOS 12 with snapshot removal. |
+| A7 | patched iBSS and iBEC | An iPad Air (iPad4,1) with iOS 12.5.5 was started this way and made larger by `orchard resize`; the shrinks on it, one with its system snapshot removed, ran through Pongo (checkra1n). The A7's manifest names no trust cache: it goes with the A8's, and the iBEC is patched to take a second manifest; without that the kernel gets the installed system's trust cache and panics at launchd (#393). The patch fits the iBEC of every A7 model (iOS 12.5.8). |
+| A8, A9 | patched iBSS and iBEC | Run with `orchard resize --ramdisk`, iOS starting again after the resize: iPhone 6s (A9; smaller, and larger again up to the whole disk), iPad Air 2 (A8X), and an iPhone 6 Plus (A8) on iOS 12 with snapshot removal. |
 | A11 | through Pongo | An iPhone 8 (iOS 16.7.16) was resized, with no passcode ever set since its restore. With one set once and removed, the data volume stays locked and iOS comes back unchanged. `orchard resize --ramdisk` asks first. Never started by the patched iBSS: that way one iPhone 8 lost its iOS. |
 | A12 and later | | Not offered. |
-
-Only iOS 16 and later: older restore ramdisks are HFS+, which the tool
-can't put the program into yet. It says so before the device is touched.
 
 ## What it writes
 
 The split shrinks the APFS container and writes the partition table (GPT),
-removing the Linux partitions after iOS, as the companion's split does.
-The GPT write has run on disk images only. **Back up the device first**: if
+removing the partitions after iOS, whatever the size. What Apple keeps at the
+end of an Apple TV's disk stays. **Back up the device first**: if
 it goes wrong, iOS may need a restore.
 
 A failure before the split writes nothing; the device restarts into iOS, or
@@ -35,6 +32,12 @@ APFS how far it is (a percent, `APFSContainerGetResizeProgress`; where APFS
 gives none, the disk's own checkpoints say it) and the installer shows
 that. Nothing waits between steps, because there are none. `cancel` asks
 APFS to give the shrink up; APFS then puts the container back as it was.
+
+To grow, the order is the other way round: the GPT with the larger partition
+is written first, the kernel reads it again, the program checks the size the
+kernel now gives the partition, and APFS then takes the space. Where the
+kernel still gives the old size, it stops there: iOS keeps its size, and the
+next run goes on. An iPhone 6s went from 27 to 32 GB in 10 seconds.
 
 ## The system snapshot (iOS 12 to 14)
 
@@ -65,14 +68,14 @@ the route runs, so a released `orchard` needs nothing else:
 orchard install --access ramdisk
 ```
 
-or, for the split alone (asks for the GB for Linux, then restarts into iOS):
+or, for the split alone (asks for the size of iOS, then restarts into it):
 
 ```
 orchard resize --ramdisk
 ```
 
-Connect the device running iOS and unlocked first: the tool reads its iOS
-build there, to fetch that version's restore ramdisk and kernel from Apple.
+The device may run iOS or be in DFU mode already: the newest restore ramdisk
+and kernel for the model are fetched from Apple either way.
 
 From a checkout, on a Mac with Xcode (the iOS SDK) and `ldid`:
 
@@ -90,17 +93,15 @@ A serial console's log, where there is one, says the most.
 
 ## Which iOS is installed
 
-The resize runs from the installed iOS's own restore ramdisk. While iOS
-runs, the device tells its build and the computer fetches that ramdisk
-before DFU mode is asked for. Where it doesn't (already in DFU mode, an iOS
-that doesn't start, a device that doesn't answer on USB), the model's
-newest ramdisk is started and asked: `{"installed": {}}` mounts the system
-volume read-only, reads `System/Library/CoreServices/SystemVersion.plist`
-(Preboot's copy as a fallback) and unmounts it again. It needs no key, so
-neither the Secure Enclave nor the data volume is touched from a ramdisk of
-another version. The same build goes on; another one asks for DFU mode once
-more and starts that build's ramdisk. `--ios-build` names the build and
-skips the question. Not run on a device yet.
+The resize always runs from the model's newest restore ramdisk, whatever iOS
+is installed and whatever mode the device was in. Once it runs, it is asked
+which iOS is installed: `{"installed": {}}` mounts the system volume
+read-only, reads `System/Library/CoreServices/SystemVersion.plist` (Preboot's
+copy as a fallback) and unmounts it again. It needs no key, so neither the
+Secure Enclave nor the data volume is touched. Another version only gets a
+hint, with the command that starts that version's own ramdisk should this one
+fail: `ORCHARD_RAMDISK_VERSION=15.3.1 orchard resize`. Run on an iPhone 6s:
+iOS 15.3.1 from the ramdisk of 15.8.8 (2026-12-27).
 
 ## Ramdisks that take no files
 

@@ -181,6 +181,9 @@ fn supervise(command: &mut Command, timeout: Duration) -> Result<()> {
 /// Writes the tool and its input files into `dir` and builds the command
 /// that runs it. Arguments are passed as they are, with no shell between.
 fn stage(tool: &Tool<'_>, dir: &Path) -> Result<Command> {
+    // Every tool a start runs on this computer (palera1n, gaster and the
+    // rest) is staged here: none in a demo.
+    super::refused_in_demo(tool.name)?;
     let executable = dir.join("tool");
     std::fs::write(&executable, tool.executable)?;
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;

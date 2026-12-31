@@ -81,8 +81,9 @@ fn approve_with(words: &'static str, approved: bool, cx: &mut Context<Installer>
     div().flex().flex_row().items_center().gap(px(10.)).child(boxed).child(label)
 }
 
-/// "Allow SSH from this computer", with its (i) (3.2).
-fn ssh_row(account: &Account, cx: &mut Context<Installer>) -> impl IntoElement {
+/// "Allow SSH from this computer", with its (i) (3.2). `adb`: for a system
+/// whose way in that is, "Allow USB debugging from this computer".
+fn ssh_row(account: &Account, adb: bool, cx: &mut Context<Installer>) -> impl IntoElement {
     let on = account.ssh;
     let toggled = {
         let mut a = account.clone();
@@ -99,7 +100,7 @@ fn ssh_row(account: &Account, cx: &mut Context<Installer>) -> impl IntoElement {
         .cursor_pointer()
         .text_size(px(14.))
         .text_color(c(TEXT))
-        .child("Allow SSH from this computer")
+        .child(if adb { "Allow USB debugging from this computer" } else { "Allow SSH from this computer" })
         .on_click(cx.listener(move |this, _, _, _| this.send(Event::EditAccount(toggled.clone()))));
     let info = div().id("ssh-info").cursor_pointer().child(icon("info", 15., c(MUTED))).on_click(cx.listener(|this, _, _, cx| {
         this.ssh_info = true;
@@ -110,6 +111,19 @@ fn ssh_row(account: &Account, cx: &mut Context<Installer>) -> impl IntoElement {
 
 /// 3.2i: what "Allow SSH from this computer" does.
 pub fn ssh_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    // The same for USB debugging: what it adds, and no command to show.
+    if installer.adb() {
+        return crate::screens::dialog(480.)
+            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("USB debugging from this computer"))
+            .child(crate::screens::paragraph(format!(
+                "Adds this computer's adb key to {}, so adb reaches it from here over the USB cable, without a question on its screen.",
+                sys()
+            )))
+            .child(div().w_full().flex().flex_row().justify_end().pt(px(4.)).child(crate::screens::dialog_button("ssh-ok", "OK", true, Some(focus), cx, |this, cx| {
+                this.ssh_info = false;
+                cx.notify();
+            })));
+    }
     crate::screens::dialog(480.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("SSH from this computer"))
         .child(crate::screens::paragraph(format!(
@@ -127,12 +141,12 @@ pub fn ssh_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
         })))
 }
 
-/// The red list of what the install erases (2.3, 3.6).
-fn erase_alert(layout: &Layout) -> Div {
-    let total: u32 = layout.outside.iter().map(|p| p.gb).sum();
-    let count = layout.outside.len();
+/// The red list of what a split (2.3) or the install (3.6) erases.
+fn erase_alert(erased: &[&orchard_flow::Partition]) -> Div {
+    let total: u32 = erased.iter().map(|p| p.gb).sum();
+    let count = erased.len();
     let mut rows = div().w_full().flex().flex_col().gap(px(3.)).pl(px(23.));
-    for p in &layout.outside {
+    for p in erased {
         rows = rows.child(
             div()
                 .w_full()
@@ -494,7 +508,7 @@ pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuc
     crate::screens::dialog(480.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Before splitting"))
         .child(crate::screens::paragraph(orchard_flow::for_device(&format!("The partitions after iPadOS are erased, and {} gets their space.", sys())).to_owned()))
-        .child(erase_alert(layout))
+        .child(erase_alert(&layout.outside.iter().collect::<Vec<_>>()))
         .child(approve(approved, cx))
         // The companion's connection dropped: its own line above the buttons;
         // Split storage waits for it.
@@ -1286,9 +1300,11 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
         .when(installer.pin, |form| {
             form.child(row("Lock screen PIN", secret(inputs, 2, cx), false)).child(row("Repeat PIN", secret(inputs, 3, cx), false))
         });
-    let valid = account.valid();
+    // A system without an account here: no form, and nothing typed counts.
+    let none = installer.no_account();
+    let valid = account.valid() || none;
     // The device is ready and a file of the system isn't: Install stays off.
-    let downloading = installer.flow.downloading().is_some();
+    let downloading = installer.flow.downloading();
     // What still keeps "Install" off, once the user has typed something.
     // Well past the usual time without the install system: the safety net
     // for anything that didn't report itself (draft copy).
@@ -1299,11 +1315,11 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
         Some(orchard_flow::for_device(&format!("Starting your iPad: attempt {}. The installer keeps trying while it stays in DFU mode.", installer.flow.start_attempt)))
     } else if valid && !ready {
         Some(orchard_flow::for_device("Your iPad is still getting ready."))
-    } else if valid && downloading {
+    } else if let Some(asset) = downloading.filter(|_| valid) {
         // With how far it is, while the download says.
         Some(orchard_flow::for_device(&match installer.download_percent {
-            Some(percent) => format!("Still downloading {}: {percent}%", sys()),
-            None => format!("Still downloading {}.", sys()),
+            Some(percent) => format!("{}: {percent}%", asset.downloading()),
+            None => format!("{}.", asset.downloading()),
         }))
     } else {
         None
@@ -1319,17 +1335,18 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(title("Create your account"))
+                .child(title(if none { format!("Install {}", sys()) } else { "Create your account".to_owned() }))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_start()
                         .gap(px(8.))
-                        .child(div().min_w(px(0.)).text_size(px(14.)).line_height(px(20.)).text_color(c(SUBTITLE)).child(if installer.flow.resuming {
-                            "The install continues where it stopped once you've entered your account again."
-                        } else {
-                            orchard_flow::for_device("Your iPad is getting ready in the meantime.")
+                        .child(div().min_w(px(0.)).text_size(px(14.)).line_height(px(20.)).text_color(c(SUBTITLE)).child(match (installer.flow.resuming, none) {
+                            (true, false) => "The install continues where it stopped once you've entered your account again.",
+                            (true, true) => "The install continues where it stopped.",
+                            (false, false) => orchard_flow::for_device("Your iPad is getting ready in the meantime."),
+                            (false, true) => orchard_flow::for_device("Your iPad is getting ready."),
                         }))
                         // 3.2d: the start's Details, in a dialog (3.2e).
                         .when(!installer.flow.resuming, |d| {
@@ -1345,8 +1362,9 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
                     d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::ALLOW_ACCESSORY))
                 }),
         )
-        .child(form)
-        .child(ssh_row(account, cx))
+        .when(!none, |d| d.child(form))
+        // This computer's way in: SSH for the account, or USB debugging.
+        .when(!none || installer.adb(), |d| d.child(ssh_row(account, installer.adb(), cx)))
         // The hint beside the button, well apart from it.
         .child(
             div()
@@ -1354,7 +1372,7 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
                 .flex_row()
                 .items_center()
                 .gap(px(28.))
-                .child(gated("install", "Install", valid && ready && !downloading, Event::Continue, cx))
+                .child(gated("install", "Install", valid && ready && downloading.is_none(), Event::Continue, cx))
                 .children(slow.then(|| secondary("start-over", "Start over", 16., 9., Event::Retry, cx)))
                 .children(hint),
         )
@@ -1426,7 +1444,7 @@ pub fn erase_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHandle, 
     crate::screens::dialog(480.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Before installing"))
         .child(crate::screens::paragraph(orchard_flow::erases_text()))
-        .child(erase_alert(layout))
+        .child(erase_alert(&layout.erased()))
         .child(approve(approved, cx))
         .child(
             div()
@@ -1496,7 +1514,9 @@ fn installing(percent: u8, shown: f32, streamed: bool, since: Instant, stage: Op
 /// 3.5: the system is starting.
 /// 12.3, and 12.3b once the system said it is ready: only the title changes.
 /// `whole_ipad`: iPadOS was erased for it, so none starts after a restart.
-fn starting(took: Option<std::time::Duration>, ready: bool, whole_ipad: bool, ssh: Option<String>, cx: &mut Context<Installer>) -> Div {
+/// `own_kernel`: the system brings its own kernel, so it is installed and
+/// not started: the device restarts, and nothing of the system runs yet.
+fn starting(took: Option<std::time::Duration>, ready: bool, whole_ipad: bool, ssh: Option<String>, own_kernel: bool, cx: &mut Context<Installer>) -> Div {
     // Tighter than column(): the title with its time, then two short sections.
     let section = || div().w(px(342.)).flex().flex_col().gap(px(10.));
     div()
@@ -1509,18 +1529,25 @@ fn starting(took: Option<std::time::Duration>, ready: bool, whole_ipad: bool, ss
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(title(format!("{} is {}", sys(), if ready { "ready" } else { "starting" })))
+                .child(title(format!("{} is {}", sys(), if own_kernel { "installed" } else if ready { "ready" } else { "starting" })))
                 // The install time (Omarchy's own installer shows it too), in the
                 // progress bar's gradient, one shade per character.
                 .children(took.map(|t| div().font_family(MONO).text_size(px(13.)).child(gradient_text(&format!("Installed {} in {:.1}s", sys(), t.as_secs_f64()))))),
         )
         .child(
             section()
-                .child(heading("Starting it again later"))
+                .child(heading(if own_kernel { "Starting it" } else { "Starting it again later" }))
                 .child({
                     // "Orchard" in the accent: the app to open.
-                    let restart = if whole_ipad { orchard_flow::RESTART_WITHOUT_IPADOS } else { "Your iPad starts iPadOS again after a restart." };
-                    let text_35 = orchard_flow::for_device(&format!("{restart} To get back to {}, open the new Orchard app on this computer and plug in your iPad.", sys())).to_owned();
+                    let restart = if whole_ipad {
+                        orchard_flow::RESTART_WITHOUT_IPADOS
+                    } else if own_kernel {
+                        "Your iPad restarts into iPadOS."
+                    } else {
+                        "Your iPad starts iPadOS again after a restart."
+                    };
+                    let back = if own_kernel { "start" } else { "get back to" };
+                    let text_35 = orchard_flow::for_device(&format!("{restart} To {back} {}, open the new Orchard app on this computer and plug in your iPad.", sys())).to_owned();
                     let at = text_35.find("Orchard").unwrap();
                     let blue = gpui::HighlightStyle { color: Some(c(BLUE)), ..Default::default() };
                     div()
@@ -1534,7 +1561,7 @@ fn starting(took: Option<std::time::Duration>, ready: bool, whole_ipad: bool, ss
         // The started system's USB network is a new accessory to macOS: it
         // asks while this screen shows. Under the sign-in, which needs it.
         .children({
-            let allow = cfg!(target_os = "macos").then(|| div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::ALLOW_ACCESSORY));
+            let allow = (cfg!(target_os = "macos") && !own_kernel).then(|| div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::ALLOW_ACCESSORY));
             match ssh {
                 Some(ssh) => Some(
                     section()
@@ -1907,8 +1934,11 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         }
         State::Starting { .. } => {
             let took = crate::install_took();
-            let ssh = installer.ssh_chosen.then(|| orchard_flow::ssh_command(&installer.username, installer.flow.ssh_name.as_deref()));
-            starting(took, installer.flow.system_ready, installer.flow.whole_ipad, ssh, cx).into_any_element()
+            // Nothing of a system with its own kernel runs yet: no sign-in to name.
+            let own_kernel = installer.own_kernel();
+            // (USB debugging has no sign-in to name: adb finds the device itself.)
+            let ssh = (installer.ssh_chosen && !own_kernel && !installer.adb()).then(|| orchard_flow::ssh_command(&installer.username, installer.flow.ssh_name.as_deref()));
+            starting(took, installer.flow.system_ready, installer.flow.whole_ipad, ssh, own_kernel, cx).into_any_element()
         }
         _ => return None,
     })

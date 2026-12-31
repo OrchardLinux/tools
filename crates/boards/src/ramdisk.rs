@@ -57,13 +57,42 @@ pub struct RamdiskBoot {
 /// The components as Apple ships them (IM4P), from the cache where they
 /// were fetched before, else from `ipsw` (only the members read).
 pub fn fetch(store: &Store, board: &Board, ipsw: &Ipsw) -> Result<Vec<Vec<u8>>> {
-    fetch_from(store, board, &ipsw.sha256, || Firmware::open_ipsw(ipsw))
+    fetch_from(store, board, &ipsw.sha256, || Firmware::open_ipsw(ipsw), &mut |_, _| {})
 }
 
 /// The same from another firmware, by URL (such as an older iOS's restore
 /// ramdisk and kernel, while the patched iBoot stays the board's).
 pub fn fetch_url(store: &Store, board: &Board, url: &str) -> Result<Vec<Vec<u8>>> {
-    fetch_from(store, board, url, || Firmware::open(url))
+    fetch_url_heard(store, board, url, &mut |_, _| {})
+}
+
+/// As [`fetch_url`]; `heard` gets the bytes in so far and all there are to
+/// download, from 0 on. Nothing where everything is on this computer.
+pub fn fetch_url_heard(store: &Store, board: &Board, url: &str, heard: &mut dyn FnMut(u64, u64)) -> Result<Vec<Vec<u8>>> {
+    fetch_from(store, board, url, || Firmware::open(url), heard)
+}
+
+/// As [`fetch_url_heard`], for as long as `go` says it is still needed: a
+/// fetch ahead that another choice replaced ends within a moment
+/// (`orchard_cache::http::stopped` knows its error). The components that
+/// were whole by then stay in the store; the one under way is read again.
+pub fn fetch_url_while(store: &Store, board: &Board, url: &str, heard: &mut dyn FnMut(u64, u64), go: &orchard_cache::http::Go) -> Result<Vec<Vec<u8>>> {
+    orchard_cache::http::while_needed(go.clone(), || fetch_url_heard(store, board, url, heard))
+}
+
+/// The lines of a download: its size, then each quarter that is in.
+pub fn download_lines<'a>(what: String, say: &'a dyn Fn(&str)) -> impl FnMut(u64, u64) + 'a {
+    let mut quarter = None;
+    move |done, total| {
+        let mb = |bytes: u64| (bytes + 500_000) / 1_000_000;
+        let now = (done * 4).checked_div(total).unwrap_or(4);
+        match quarter {
+            None => say(&format!("Downloading {what} ({} MB), kept on this computer for the next time", mb(total))),
+            Some(before) if now > before => say(&format!("Downloaded {} of {} MB", mb(done), mb(total))),
+            _ => return,
+        }
+        quarter = Some(now);
+    }
 }
 
 fn fetch_from(
@@ -71,7 +100,9 @@ fn fetch_from(
     board: &Board,
     origin: &str,
     open: impl FnOnce() -> Result<Firmware>,
+    heard: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<Vec<u8>>> {
+    let (mut done, mut total) = (0, 0);
     let mut open = Some(open);
     let mut firmware: Option<Firmware> = None;
     let mut paths = None;
@@ -94,6 +125,10 @@ fn fetch_from(
                 .update_identity_for(board.chip, board.board)
                 .map_err(Error::from)
                 .context(origin)?;
+            // What is still missing from here on.
+            let missing = COMPONENTS.iter().skip_while(|(known, _)| *known != name);
+            total = missing.filter_map(|(name, _)| identity.components.get(*name)).filter_map(|path| opened.member_size(path).ok()).sum();
+            heard(0, total);
             paths = Some(identity.components.clone());
             firmware = Some(opened);
         }
@@ -110,7 +145,10 @@ fn fetch_from(
         let bytes = firmware
             .as_mut()
             .expect("opened above")
-            .member(&path, MAX_COMPONENT)
+            .member_heard(&path, MAX_COMPONENT, &mut |more| {
+                done += more;
+                heard(done.min(total), total);
+            })
             .context(&path)?;
         store.put(&key, &bytes)?;
         out.push(bytes);
@@ -167,8 +205,10 @@ fn unpack(packed: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 /// decompressed (as the route sends its own), the kernel as Apple's IM4P
 /// with that field, under the restore kernel's type. With a `probe` (a
 /// signed arm64 Mach-O), the ramdisk carries it in place of
-/// [`PROBE_IN_PLACE_OF`] and its trust cache lists it.
-pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result<RamdiskBoot> {
+/// [`PROBE_IN_PLACE_OF`] and its trust cache lists it. The trust cache goes
+/// with `trust_im4m` where `im4m` names none
+/// ([`crate::boot_firmware::trust_cache_manifest`]).
+pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], trust_im4m: Option<&[u8]>, probe: Option<&Program>) -> Result<RamdiskBoot> {
     let (devicetree, ramdisk, trustcache, kernelcache, loaded) = match fetched {
         [d, r, t, k] => (d, r, t, k, Vec::new()),
         [d, r, t, k, packed] => (d, r, t, k, unpack(packed)?),
@@ -177,6 +217,7 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
     let plain = |name: &str, bytes: &[u8]| -> Result<Vec<u8>> {
         img4::decode(bytes, None, MAX_COMPONENT as usize).map_err(Error::from).context(name.to_owned())
     };
+    let trust_im4m = trust_im4m.filter(|_| !img4::names(im4m, COMPONENTS[2].1)).unwrap_or(im4m);
     let disk = disk(ramdisk, probe)?;
     let mut trusted = plain(COMPONENTS[2].0, trustcache)?;
     if let Some(program) = probe {
@@ -202,7 +243,7 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
         firmware,
         devicetree: wrap(COMPONENTS[0], &plain(COMPONENTS[0].0, devicetree)?)?,
         ramdisk: wrap(COMPONENTS[1], &disk)?,
-        trustcache: wrap(COMPONENTS[2], &trusted)?,
+        trustcache: img4::wrap(COMPONENTS[2].1, &trusted, trust_im4m).map_err(Error::from).context(COMPONENTS[2].0)?,
         // As Apple ships it, LZFSE with its compression field, typed as a
         // restore kernel. A complzss kernel is first copied into iBoot's
         // heap, which a kernel this size overflows (an iBoot panic at
@@ -341,6 +382,21 @@ mod tests {
     use super::*;
     use orchard_formats::der::{self, IA5_STRING, OCTET_STRING, SEQUENCE};
 
+    #[test]
+    fn a_download_says_its_size_and_each_quarter() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let mut heard = super::download_lines("Apple's restore system".into(), &say);
+        for done in [0, 10, 49, 50, 60, 100, 199, 200] {
+            heard(done * 1_000_000, 200_000_000);
+        }
+        drop(heard);
+        assert_eq!(
+            said.into_inner(),
+            ["Downloading Apple's restore system (200 MB), kept on this computer for the next time", "Downloaded 50 of 200 MB", "Downloaded 100 of 200 MB", "Downloaded 199 of 200 MB", "Downloaded 200 of 200 MB"]
+        );
+    }
+
     fn im4p(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut body = der::write(IA5_STRING, b"IM4P");
         body.extend(der::write(IA5_STRING, kind));
@@ -405,7 +461,7 @@ mod tests {
             let was = orchard_formats::hfs::Volume::open(&plain[..], 0).unwrap().file_size(PROBE_IN_PLACE_OF).unwrap();
             eprintln!("HFS+ ramdisk: {PROBE_IN_PLACE_OF} was {was} bytes, the program with its token is {}: {:?}", file.len(), hfs_edit::replace(&mut plain.clone(), PROBE_IN_PLACE_OF, &file));
         }
-        let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[], whole: None })).unwrap();
+        let boot = wrap(&fetched, &im4m, None, Some(&Program { binary: &binary, token: &token, trusted: &[], whole: None })).unwrap();
         eprintln!("device tree {} bytes, ramdisk {}, trust cache {}, kernel {}", boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len());
         for (name, image) in &boot.firmware {
             eprintln!("iBoot loads {name}: {} bytes, type {}", image.len(), String::from_utf8_lossy(&orchard_formats::im4p::kind(&fetched_kind(&fetched, name)).unwrap()));
@@ -469,7 +525,7 @@ mod tests {
             im4p(b"rtsc", b"trust"),
             im4p(b"krnl", &kernel),
         ];
-        let boot = wrap(&fetched, &im4m, None).unwrap();
+        let boot = wrap(&fetched, &im4m, None, None).unwrap();
         for (image, kind, payload) in [
             (&boot.devicetree, b"rdtr", &b"tree"[..]),
             (&boot.ramdisk, b"rdsk", b"disk"),
@@ -478,7 +534,16 @@ mod tests {
             assert_eq!(image, &img4::wrap(kind, payload, &im4m).unwrap());
         }
         assert_eq!(boot.kernelcache, img4::wrap_im4p(&fetched[3], b"rkrn", &im4m).unwrap());
-        assert!(wrap(&fetched[..3], &im4m, None).is_err());
+        // Another manifest is for the trust cache alone, and only where the
+        // board's own names none.
+        let manifest = |kind: &[u8]| der::write(SEQUENCE, &[der::write(IA5_STRING, b"IM4M"), der::write(IA5_STRING, kind)].concat());
+        let other = manifest(b"rtsc");
+        let lent = wrap(&fetched, &im4m, Some(&other), None).unwrap();
+        assert_eq!(lent.trustcache, img4::wrap(b"rtsc", b"trust", &other).unwrap());
+        assert_eq!((lent.devicetree, lent.ramdisk, lent.kernelcache), (boot.devicetree, boot.ramdisk, boot.kernelcache));
+        let own = wrap(&fetched, &other, Some(&im4m), None).unwrap();
+        assert_eq!(own.trustcache, lent.trustcache);
+        assert!(wrap(&fetched[..3], &im4m, None, None).is_err());
         // For a loader that hands the kernel its ramdisk itself: the ramdisk alone, unwrapped.
         assert_eq!(raw(&fetched, None).unwrap(), b"disk");
         assert!(raw(&fetched[..3], None).is_err());

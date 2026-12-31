@@ -21,7 +21,9 @@ pub(crate) type Function = [u8; 2];
 /// registry, Linux through /sys): a lookup that runs at once usually comes
 /// too early. Look again for a few seconds before giving up.
 #[cfg(unix)]
+#[track_caller]
 pub(crate) fn open(device: &Device, function: Function) -> Result<Tty, Fault> {
+    crate::guard::fault("opening a device's serial port")?;
     let mut path = None;
     for attempt in 0..PORT_ATTEMPTS {
         path = find(&device.location, Some(function))?;
