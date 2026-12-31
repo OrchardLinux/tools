@@ -327,6 +327,7 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `--device BOARD` works on every command that works on one device
   (`orchard shell --device j71b`): only devices of that board, beside
   `--location` and `--ecid`.
+- `--device` now matches a device that is running iOS: `orchard install` and `orchard launch` no longer wait for an iPhone that is already connected.
 - `orchard shell` and `orchard exec` keep a reinstalled system's new SSH
   host key apart from other devices': a Fire TV Stick installed with this
   orchard has its own name for its key, as an iPad has, and a system
