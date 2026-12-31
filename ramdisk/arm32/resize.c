@@ -14,9 +14,10 @@
  * /dev/rdisk0s1, the way gptfdisk does it under iOS: the driver writes the
  * real LwVM header itself.
  *
- * A 4s has no USB in this ramdisk, so the screen is the report; a shrink
- * also leaves its lines in Data's mobile/Media/orchard-resize.log, which iOS
- * hands out over USB afterwards.
+ * A 4s has no USB in this ramdisk, so the screen is the report: the program
+ * never restarts the device, it stays up until Home and Power are held. A
+ * shrink also tries to leave its lines in Data's
+ * mobile/Media/orchard-resize.log (refused on the 4s, cause unknown).
  *
  * No 64-bit division anywhere: there is no compiler runtime to link (sizes
  * are powers of two, so shifts do). */
@@ -42,7 +43,6 @@
 
 int fsctl(const char *path, unsigned long request, void *data, unsigned int options);
 int unmount(const char *dir, int flags);
-int reboot(int how);
 int sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, size_t newlen);
 void arc4random_buf(void *buf, size_t n);
 
@@ -704,17 +704,15 @@ static void try_mount(void)
 	unmount_data();
 }
 
-static void leave(int restart)
+static void leave(int ran)
 {
 #ifdef HOST_TEST
-	exit(restart ? 0 : 1);
+	exit(ran ? 0 : 1);
 #else
-	if (restart) {
-		say("restarting into iOS in 20 s");
-		sleep(20);
+	/* Never restart by itself: the screen is the only report on a device
+	 * without USB here, and it has to stay until it is read. */
+	if (ran)
 		sync();
-		reboot(0);
-	}
 	say("hold Home and Power to leave");
 	for (;;)
 		sleep(60);
