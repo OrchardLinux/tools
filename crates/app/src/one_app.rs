@@ -137,13 +137,13 @@ pub(crate) fn reveal_in(handle: &gpui::ScrollHandle, at: usize, count: usize) {
 /// The Segmented switch: one choice selected, the others muted; one that
 /// doesn't apply stays where it is, greyed and not clickable, so the row
 /// never changes size.
-fn segmented(choices: Vec<(&'static str, &'static str, bool, bool, Event)>, cx: &mut Context<Installer>) -> Div {
+fn segmented(choices: Vec<(SharedString, SharedString, bool, bool, Event)>, cx: &mut Context<Installer>) -> Div {
     let mut frame = div().flex().flex_row().border_1().border_color(c(0x3b4261));
     for (at, (id, label, selected, available, event)) in choices.into_iter().enumerate() {
         // As wide as its bold form, so choosing another moves nothing.
         let text = div()
             .relative()
-            .child(div().opacity(0.).font_weight(FontWeight::SEMIBOLD).child(label))
+            .child(div().opacity(0.).font_weight(FontWeight::SEMIBOLD).child(label.clone()))
             .child(div().absolute().left(px(0.)).top(px(0.)).size_full().flex().items_center().justify_center().child(label));
         // 6 + 18 + 6 inside the frame: 32 px, the Setting Row's height.
         let mut el = div().id(id).px(px(12.)).py(px(6.)).text_size(px(14.)).line_height(px(18.)).child(text);
@@ -198,14 +198,6 @@ fn info_row(label: &'static str, value: SharedString) -> Div {
         // Inset as the Setting Row's label, so labels line up row to row.
         .child(div().px(px(5.)).child(label))
         .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
-}
-
-fn ch_id(channel: Channel) -> &'static str {
-    match channel {
-        Channel::Stable => "channel-stable",
-        Channel::Dev => "channel-dev",
-        Channel::Edge => "channel-edge",
-    }
 }
 
 fn actions() -> Div {
@@ -272,9 +264,9 @@ pub fn choose_system(installer: &Installer, selected: usize, channel: Channel, c
         let at = selected.min(flow.systems.len() - 1);
         next.child(setting_row("System", div().child(crate::select::select_some("system", labels, off, at, true, |this, i| this.select(Event::SelectSystem(i)), installer, cx))))
     };
-    // The selected system's channels, in the switch: two where it has both,
-    // the one it has otherwise (every system has at least one).
-    let choices = system.channels.iter().map(|o| (ch_id(o.channel), o.channel.label(), o.channel == channel, true, Event::SetChannel(o.channel))).collect();
+    // The selected system's channels, in the switch, by its own names (every
+    // system has at least one).
+    let choices = system.channels.iter().map(|o| (format!("channel-{}", o.channel.name()).into(), o.title.clone().into(), o.channel == channel, true, Event::SetChannel(o.channel))).collect();
     next = next.child(setting_row("Version", segmented(choices, cx)));
     column()
         .child(title("Choose a system"))

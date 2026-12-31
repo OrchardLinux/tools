@@ -41,6 +41,9 @@ pub struct Session<D: Discovery> {
     lock: Lock,
 }
 
+/// How long someone has to click Allow on macOS's question about a device.
+const APPROVAL_WAIT: Duration = Duration::from_secs(300);
+
 /// The error for a step that the session's limit leaves no time for.
 fn limit_is_up(limit_ms: Option<u64>) -> Error {
     match limit_ms {
@@ -253,6 +256,30 @@ impl<D: Discovery> Session<D> {
     pub fn wait_for(&mut self, mode: Mode, most: Duration) -> Result<&Device> {
         let deadline = Deadline::after(self.timeout(most)?);
         self.arrive(mode, &deadline)
+    }
+
+    /// Waits while macOS holds the device back: it lists it in its new mode,
+    /// but no program can open it before Allow is clicked. The cable may be
+    /// plugged in again meanwhile, which brings the question back.
+    fn let_through(&mut self) -> Result<()> {
+        if !self.device.approval_pending {
+            return Ok(());
+        }
+        let mode = self.device.mode;
+        // A command with a run log says it in its own words.
+        if orchard_cache::runlog::path().is_none() {
+            eprintln!("Click Allow on this Mac's prompt for the device: it holds it back until then.");
+        }
+        orchard_cache::runlog::line("orchard", &format!("this Mac holds the device back ({}) until Allow is clicked", mode.as_str()));
+        let deadline = Deadline::after(self.timeout(APPROVAL_WAIT)?);
+        while self.arrive(mode, &deadline)?.approval_pending {
+            if deadline.sleep(select::POLL).is_err() {
+                return Err(Error::new(Code::Usb, "this Mac kept holding the device back: its question was not answered with Allow")
+                    .hint("unplug the cable and plug it in again to see the question again"));
+            }
+        }
+        orchard_cache::runlog::line("orchard", "the device was allowed");
+        Ok(())
     }
 
     /// Waits up to `most` for the device to leave its last USB enumeration:
@@ -535,21 +562,25 @@ impl<D: Connect> Session<D> {
 
     /// Opens the device for DFU.
     pub fn dfu(&mut self) -> Result<Box<dyn DfuMode>> {
+        self.let_through()?;
         self.discovery.dfu(&self.device).map_err(usb::error)
     }
 
     /// Opens the device for recovery mode.
     pub fn recovery(&mut self) -> Result<Box<dyn RecoveryMode>> {
+        self.let_through()?;
         self.discovery.recovery(&self.device).map_err(usb::error)
     }
 
     /// Opens the device for the Pongo shell.
     pub fn pongo(&mut self) -> Result<Box<dyn PongoShell>> {
+        self.let_through()?;
         self.discovery.pongo(&self.device).map_err(usb::error)
     }
 
     /// Opens the device's m1n1 proxy.
     pub fn m1n1(&mut self) -> Result<Box<dyn M1n1Proxy>> {
+        self.let_through()?;
         self.discovery.m1n1(&self.device).map_err(usb::error)
     }
 }
@@ -596,6 +627,19 @@ mod tests {
             ..Selector::default()
         };
         Session::start_in(dir.path(), Fake(lists.into()), &selector, Some(timeout))
+    }
+
+    /// macOS lists a device it holds back; the wait goes on through a replug.
+    #[test]
+    fn a_device_held_back_is_waited_for() {
+        let held = Device { approval_pending: true, ..device("held-back-test", Mode::Pongo, "CPID:8960 BDID:10 ECID:0000000000000077") };
+        let free = Device { approval_pending: false, ..held.clone() };
+        let listed = [vec![held.clone()], vec![held.clone()], vec![], vec![held], vec![free]];
+        let selector = Selector { location: Some("held-back-test".into()), ..Default::default() };
+        let mut session = Session::start(Fake(listed.into()), &selector, None).unwrap();
+        assert!(session.device().approval_pending);
+        session.let_through().unwrap();
+        assert!(!session.device().approval_pending);
     }
 
     #[test]

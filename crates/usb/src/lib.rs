@@ -7,11 +7,13 @@
 //! waiting for a device to come back and decisions belong to the layers
 //! above.
 mod discovery;
+pub mod guard;
 mod error;
 mod identity;
 mod m1n1_bulk;
 mod network;
 mod others;
+mod port;
 mod serial_port;
 mod holders;
 mod wire;
@@ -29,13 +31,14 @@ pub mod pongo;
 pub mod recovery;
 pub mod wsl;
 
-pub use discovery::{list, unavailable, Device, Discovery, Host};
+pub use discovery::{holds_back, list, unavailable, Device, Discovery, Host};
 pub use error::{Error, Kind};
 pub use identity::{classify, Identity, Mode, System};
 pub use network::{interface_name as network_interface_name, network_interfaces};
 pub use serial_port::serial_ports;
 pub use others::{apple_device, ecid_key, ecid_keys, ecid_named, others, Target};
 pub use holders::{all_holders, file_holders, holders, node as usbfs_node};
+pub use port::replug;
 pub use wire::reset_device;
 
 use serde::Serialize;

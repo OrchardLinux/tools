@@ -64,6 +64,13 @@ pub fn manifest(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the manifest `im4m` names the image type `kind`. iBoot takes no
+/// image of a type its manifest does not name, whatever its patches.
+pub fn names(im4m: &[u8], kind: &[u8; 4]) -> bool {
+    let name = der::write(IA5_STRING, kind);
+    im4m.windows(name.len()).any(|w| w == name)
+}
+
 /// Builds an IMG4 from a four-letter `kind` (such as `ibss`), a plaintext
 /// `data` payload, and an `im4m` manifest. The manifest is checked first.
 /// Apple's IM4P `im4p` as it is, every field kept (the payload stays
@@ -102,6 +109,14 @@ pub fn wrap(kind: &[u8; 4], data: &[u8], im4m: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manifest_names_its_image_types() {
+        let entry = der::write(SEQUENCE, &der::write(IA5_STRING, b"rdsk"));
+        let im4m = der::write(SEQUENCE, &[der::write(IA5_STRING, b"IM4M"), entry].concat());
+        assert!(names(&im4m, b"rdsk"));
+        assert!(!names(&im4m, b"rtsc"));
+    }
 
     #[test]
     fn a_shipped_im4p_keeps_its_fields_under_a_new_type() {

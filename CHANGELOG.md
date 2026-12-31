@@ -13,13 +13,203 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard install` goes step by step in the look of `orchard resize`, on
+  every device and with every option: the device, the system, the storage,
+  DFU mode and the account, answered while the device starts. On 64-bit
+  devices the storage comes first, so making room takes two rounds into DFU
+  mode instead of three. It shows the boot partition, the new system and what
+  stays or is erased, and asks for the password, the PIN and SSH one after
+  the other, with Esc to go back. Where more than one access method can make
+  room, it asks which, as `orchard resize` does. How to sign in and start the system again
+  stands below the finished steps.
+  Without a terminal and with `--json` it runs as before.
+- `orchard install` is one run of the installer from its start to the
+  running system. What a device needs to start (its kernel, its firmware, the
+  files and tools of the way in that is in effect) downloads from the moment
+  the device is known, and a system from the moment its row is lit in the
+  list, so the downloads run while you answer and hold the buttons. A start
+  that doesn't work is tried again in the same run, with what was downloaded
+  and what you typed. A device that is unplugged, comes back at another port
+  or in another mode is followed as the installer app follows it, and a
+  question the device has made pointless goes away by itself. What you need
+  to know meanwhile (Allow, the cable, another program on the device) stands
+  above the open question, which stays.
+- The storage question of `orchard install` has the same four rows on every
+  device and in every mode it is found in: Split the storage, Erase iPadOS,
+  A disk file on this computer (what `--disk` does, now also an answer at
+  the question) and Skip this step. A row that can't be taken on the device
+  is greyed, and the first that can is lit. A 32-bit iPhone, which was never
+  asked, is asked too. An iPad whose iPadOS the resize app doesn't cover can
+  choose Erase iPadOS from its iPadOS as well, where the run used to wait
+  for a restart.
+  A Fire TV Stick is asked before its case is opened. Where the storage is
+  shown as bars, the disk file is a key under it (`d`), beside install,
+  resize and erase, which always stand in the same order, greyed where they
+  can't be taken.
+- With more than one device connected, `orchard install`, `launch`, `dfu
+  enter` and `resize` ask once which one, in one list with what each runs
+  ("iPad Air  iPadOS 12.5.5", "iPhone 4s  Omarchy A"). The run no longer
+  takes the first device it identifies and throws its questions away when
+  the second one answers: it says "Reading the connected devices" until
+  each has said which one it is, for six seconds at most (one that stays
+  silent is listed greyed). After the pick the other device can stay
+  plugged in; only a start that takes any device (palera1n, checkra1n as
+  the start, the ramdisk through Pongo) asks to unplug it, by its name. A
+  device plugged in later never takes the run from the one it is for.
+- A start that didn't work is never tried again by itself, in `orchard
+  install`, `launch`, `dfu enter` and `resize`: "Try again / Leave" stays
+  until it is answered, also when the device shows up in DFU mode again
+  meanwhile. A device that is back in its own system while the ramdisk is
+  being started is asked about at once, not after the start's time limit.
+  The question names what was starting ("Starting the ramdisk didn't
+  work"), and says it once.
+- After a try at DFU mode that ended in the device's own system ("That
+  didn't work. Your iPad started iPadOS again."), "How to enter DFU mode"
+  is asked again right away, with the way taken last lit, and either answer
+  is the way that is taken: through recovery after the buttons, the buttons
+  after recovery. The same after a split and after a start that didn't
+  work.
+- Where the install system can't read the device's storage (an iPhone 4s),
+  the run no longer ends with "Something went wrong while writing it": the
+  storage question comes back with only the disk file to take, and the
+  install goes on into it in the same run, with the account you typed and
+  what was downloaded. A run that can't ask ends with "Nothing was written
+  to the iPhone."
+- `orchard install --disk` on a device whose install system is running
+  already no longer hangs on "Starting your iPhone": the device is taken
+  through DFU mode once more for an install system that takes the file, and
+  a failure of the install system while the system is chosen is shown
+  instead of lost.
+- On the 32-bit boards, a start of the patched iBSS from a boot ROM that
+  checkm8 entered is no longer taken for failed when a Mac loses the reply
+  to it ("DFU start on a pwned boot ROM: unknown (error 0xe00002ed)", then
+  "Put your iPhone in kDFU mode"): the run looks whether the iBSS runs and
+  goes on with the iBEC.
+- "Google Chrome is using your iPhone." is said once per program in a run,
+  not each time the device comes back on USB.
+- A download that was cut off by Ctrl-C, a failure or a kill goes on from
+  where it was the next time, instead of from the start: how far the file
+  is complete is recorded beside it as it goes, and checked against the
+  file before any of it is kept.
+- `orchard launch`, `orchard dfu enter` and `orchard resize` run the same
+  way for a person at the terminal, step by step in the look of `orchard
+  install`. Launch asks which system to start only where several are
+  installed, each with its kernel beside it; with nothing installed it
+  offers to install one in the same run. It ends with "Started Omarchy A."
+  and, where this computer installed the system, how to sign in (`orchard
+  shell`). Leaving its list restarts the device into its own system instead
+  of leaving it with a black screen. In a resize, Apple's restore system
+  downloads from the moment the ramdisk is the way, a device that restarts
+  in the middle is looked at again from its own record, and other devices
+  have to be unplugged only where the start would take any. The ways with
+  an app, a script, `--json`, `--list` and `--from-proxy` work as before.
+- The storage screen names a partition after iOS or iPadOS as the system it
+  holds (Omarchy A, with its boot partition counted in), and a resize says
+  when it removed the system snapshot.
+- `--yes` and `--erase-linux` no longer remove the system snapshot that
+  holds iOS or iPadOS at its size: only `--remove-snapshot` does, or the
+  typed word. A size from `--split` or `--size` that needs the snapshot gone
+  asks for the word first, with everything it erases named; without a
+  terminal it ends with what would be erased and changes nothing.
+- A download that fails while nothing waits for it is fetched again by
+  itself. One that a step waits for is said there, with "Try again"; it used
+  to end the run wherever it was.
+- With several devices connected, the one you pick is the run's: while it
+  is off USB the run waits for it by name, with `c` to choose another.
+- Ctrl-C tells the installer first, so a device it took into a temporary
+  system or into recovery mode is restarted into its own. At a question
+  with nothing running behind it, it is leaving, as Esc is: "Nothing was
+  changed" and status 8. "Stopped by Ctrl-C." and status 130 are for when
+  something runs. Esc leaves every step that only waits.
+- Leaving `orchard dfu enter` at a question ends with status 8, as leaving
+  `orchard install` does (it was 14). Leaving its steps before they start
+  restarts only the device the run is for; it used to take whatever device
+  was the only one on USB.
+- A password that wasn't taken starts empty: the account's, when it was too
+  short, and a running system's or iOS's, when it was wrong. More typed behind
+  the dots that stood there was wrong again. The Delete key works in what is
+  typed, and "Checking the password" shows while a running system checks it.
+- A system named on the command line has its step at once, above the question
+  for its version.
+- The log's path under a failure stays inside the frame where it is longer
+  than the row.
+- A list of systems or a release that takes more than half a second to come
+  says that it is being read.
+- A system names its channels as it likes: the installers show its own names
+  and descriptions, and `--channel` takes them. A name the system doesn't have
+  is refused with the ones it has.
+- `orchard install` can erase iOS and give the system the whole storage, also
+  where there is no room beside iOS. It takes one round into DFU mode and
+  asks for `erase` after naming what goes.
+- iPhone 5: a storage shrink that iOS confirmed on one phone no longer lets
+  the install release the storage of another phone in the same run.
+- What an install lists as erased is now only what it replaces, in scripts
+  and in the app too. Other systems were listed although they always stayed.
+- On the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s) `orchard resize` and the
+  resize in an install start Apple's restore system without checkra1n and
+  Pongo, as on the A8 and A9, and another connected device no longer stops
+  them. This start crashed on the A7 before (#393).
+- A start that lost the USB connection after the first bootloader goes on from
+  there after a replug and a new start, without DFU mode again.
+- `orchard dfu enter` goes step by step in the look of `orchard resize`. From
+  a running Linux it asks for the system's password and restarts it into
+  recovery mode, where it used to give up; when the system doesn't answer over
+  USB it says so and lets you replug the cable and try again.
+- `orchard dfu enter`, `resize` and `install` ask you to unlock a locked iPhone
+  or iPad and go on once it is, instead of waiting without a word. After some
+  minutes locked, a Mac stops talking to the device: orchard then reconnects
+  it by itself, and asks you to replug the cable only where that fails.
+- `orchard resize` and `install` say before the DFU steps when another iPhone or
+  iPad has to be unplugged, where the way in takes the first device it finds,
+  and go on once it is. They stopped after the DFU steps.
+- On a Mac, a start waits until you clicked Allow for the device in its new
+  mode; it ended with "no pongo device" when that took a moment. After 15
+  seconds it says to plug the cable in again. `orchard resize` now also says
+  so when the device doesn't come back by itself.
+- `orchard resize` and `install` say so when the device restarts into iOS
+  instead of the ramdisk; they waited for it until the time limit.
+- `orchard install` fetches the kernel while you take the device to DFU mode and
+  says when the start still waits for it; it no longer downloads an app that
+  only a running iOS needs. A device that stays off USB after the first
+  bootloader is asked for a replug, where the start used to give up.
+- After a failed try into DFU mode nothing restarts into recovery mode before
+  you press Enter.
+- A boot partition that lost its name shows by its partition's name, not as "NO NAME".
+- When an iPhone or iPad doesn't come back on USB after `orchard install`
+  started it, the install says so and asks you to unplug the cable at the
+  device and plug it back in, instead of waiting without a word.
+- The warning that another program, such as Brave or ChatGPT, is using your
+  iPhone or iPad now also appears when it is connected through a USB hub.
+  Orchard only looked at devices plugged straight into the computer (on a
+  Mac).
+- `orchard devices` shows the ECID and board of an iPhone or iPad that has
+  just been unlocked after a restart. It gave the device 0.3 seconds to
+  answer and showed a dash after that; now it waits until the device
+  answers, and says "still starting" if that takes longer than 5 seconds.
+  `--device` and `--ecid` find such a device too.
+- When a start stops while the device unwraps the firmware keys, `orchard`
+  says at which step, instead of "tool exited with exit status: 1".
+- Recovery-mode uploads (`DeviceTree`, `m1n1`, restore images) no longer
+  silently lose their first 512 bytes on Linux xHCI hosts when iBoot's DWC2
+  data toggle disagrees with the host's after `SET_CONFIGURATION(1)`:
+  `Recovery::send` checks iBoot's `filesize` and resends once without
+  reopening when it is short by 512 bytes.
 - `orchard build` in a Mesa tree no longer falls back to an old copy of
   Omarchy A or the package repository when one of their tags moved (the
   `dev` and `nightly` tags move with every dev build). It said it could not
   reach GitHub, although the network worked, and built from the copy it
   had fetched before; it now takes the newest `main`.
-- iPhone 5: a storage shrink that iOS confirmed on one phone no longer lets
-  the install release the storage of another phone in the same run.
+- `orchard install` installs systems that are not a Linux distribution, such
+  as an Android image built for one device. Such a release may be for some
+  boards only (on any other the install says it doesn't cover the board),
+  bring its own kernel (it is then installed, not started: the device
+  restarts, and `orchard launch` starts it), and have no account for the
+  installer to set, so nothing is asked. Where the system's way in is USB
+  debugging, `--usb-debugging` and the question in its place allow it from
+  this computer, with this computer's adb key. Such a release says
+  `schema = 3`, so installers from before this one end with "this installer
+  is out of date" instead of installing it as a Linux (with vgs499p, from
+  lineage-idevice).
 - Run logs and the logs of the tools Orchard runs no longer contain your
   Apple ID, its password or the code Apple sends, nor the password and PIN
   you choose for the installed system or iOS's root password. They are
@@ -41,6 +231,26 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   and 13, and `--access dopamine` on Linux or with `--xtool`) uses xtool
   2.0.0-beta.6, which ends Apple's -29004 "possible environment mismatch"
   and -20970 errors. If you signed in to xtool before, sign in again.
+- `orchard resize` is one guided command with a new look: it asks for the
+  device, the access method and the size, and shows the whole storage, with
+  what is erased, before anything is changed. The last question has a way
+  back, and leaving is asked once more.
+- `orchard resize` makes iOS larger again too, from the ramdisk: up to the
+  whole disk, in seconds. `--size` is now the space to free after iOS, and
+  `--size 0` gives iOS all of it.
+- A resize always erases the partitions after iOS, whatever the size, and
+  asks for the word `erase` first.
+- The ramdisk is the recommended way on every device before the A11. It is
+  always Apple's newest one, whichever iOS is installed.
+- `orchard resize` waits for a person without a time limit, and guides the
+  device into DFU mode through recovery mode or with the buttons only.
+- A key pressed before a question shows no longer answers it.
+- `orchard resize` and the installer let iOS go down to what it really needs
+  plus 0.5 GB, not rounded up by gigabytes: the leftmost size is that exact
+  minimum, the rightmost the whole disk, and between them the arrows go in
+  steps of 1 and 10 GB.
+- On iOS 12 to 14 a system snapshot that will be removed no longer holds the
+  smallest size at nearly the whole disk.
 - The ibss route no longer stops with "DFU clear status: unknown (error
   0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
   silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
@@ -80,6 +290,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard kernel update --kernel TREE` replaces an installed system's own
   kernel with one built from a kernel tree and keeps everything else. If the
   new one can't be put in place, the old one goes back.
+- The ramdisk resize asks the storage itself to write its cache out after the
+  partition table, and logs a refusal. On an iPad 7 iOS was shrunk but the
+  table was back at its old size after the restart, so the installer found no
+  room outside iPadOS.
 - Galaxy S5: `orchard run`, `orchard launch --disk` and `orchard install`
   refuse a kernel that is too large for lk2nd and say so. lk2nd puts the
   device tree 30 MiB above the kernel whatever the boot image asks for; a

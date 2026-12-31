@@ -744,15 +744,32 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
         let name = if with == Tool::Checkra1n { "checkra1n" } else { "palera1n" };
         let failed = match ran {
             Ok(log) => {
-                let deadline = Instant::now() + Duration::from_secs(PONGO_SECONDS);
+                let ended = Instant::now();
+                let mut deadline = ended + Duration::from_secs(PONGO_SECONDS);
+                let mut stalled = false;
+                let mut told = |lost: bool| {
+                    if lost != stalled {
+                        stalled = lost;
+                        let _ = executor.events().send(if lost { orchard_flow::Event::BootStalled } else { orchard_flow::Event::BootResumed });
+                    }
+                };
                 loop {
                     if now_in(session, Mode::Pongo)? {
+                        told(false);
                         return Ok(());
                     }
+                    // Not back by itself: the person replugs it, and has the
+                    // time to.
+                    if ended.elapsed() >= STALLED && deadline < ended + REPLUG_WAIT {
+                        told(true);
+                        deadline = ended + REPLUG_WAIT;
+                    }
                     if now_in(session, Mode::Normal)? {
+                        told(false);
                         return Err(fail(format!("{RESTARTED} of starting Pongo")));
                     }
                     if Instant::now() > deadline {
+                        told(false);
                         // The tool said it started Pongo: one refused open
                         // on the way is what went wrong.
                         break crate::usb_node::explain(name, &session.device().location.clone(), &log, fail("Pongo did not appear on USB"));
@@ -796,7 +813,9 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
 /// while Linux's port resets still run (a device that comes back by itself
 /// takes 7 to 8 s; a host that never brings it back needs the replug,
 /// orchard#686).
-const STALLED: Duration = Duration::from_secs(15);
+pub(crate) const STALLED: Duration = Duration::from_secs(15);
+/// How long Pongo is waited for once the person was asked to replug.
+pub(crate) const REPLUG_WAIT: Duration = Duration::from_secs(180);
 /// A stall this old belongs to an earlier start.
 const STALL_FORGOTTEN: Duration = Duration::from_secs(180);
 static STALLED_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);

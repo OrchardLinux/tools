@@ -8,6 +8,7 @@ use crate::release::Release;
 use orchard_boards::install_env;
 use orchard_boards::install_plan::{self, Layout as Gpt, Sizes, XBOOTLDR};
 use orchard_cache::{Code, Error, Result};
+use orchard_flow::agreed::Approval;
 use orchard_flow::{Account, Device, Event, Layout, Partition};
 use orchard_usb::install::{self as proto, Failure, Phase, Session};
 use serde_json::{json, Value};
@@ -91,6 +92,9 @@ fn same_enumeration(current: &orchard_usb::Device, next: &orchard_usb::Device) -
 pub enum Job {
     /// The install system of `device` showed up: open it and report.
     Open { usb: Box<orchard_usb::Device>, device: Device },
+    /// The same on a session of its own, whatever is open: what the install
+    /// goes into changed (a disk file chosen since).
+    Reopen { usb: Box<orchard_usb::Device>, device: Device },
     /// The CLI is waiting for iOS. Release the receiver so another session may open it.
     Close,
     /// Plan and stage everything but the account.
@@ -99,14 +103,40 @@ pub enum Job {
     Start(Account),
     /// Stream again from the start after a cut-off.
     Restart,
-    /// The user approved erasing iPadOS: the system gets the whole disk.
-    WholeDisk(bool),
+    /// What the install may do to the device's storage, as the flow has
+    /// it now (`Flow::approval`); None: nothing. The worker holds its own
+    /// readings against it ([`may_write`], [`may_take_whole`]).
+    Approval(Option<Approval>),
+}
+
+/// What the worker says when it refuses to write.
+pub const NOT_APPROVED: &str = "the storage isn't the one that was approved: nothing was written";
+
+/// Whether the worker may prepare or write on `read`, its own last reading
+/// of `device`'s storage: only with an approval for this device whose
+/// layout is exactly that reading.
+fn may_write(approval: Option<&Approval>, device: Option<&Device>, read: Option<&Layout>) -> bool {
+    match (approval, device, read) {
+        (Some(approval), Some(device), Some(read)) => approval.device == device.id && approval.place.as_ref() == Some(read),
+        _ => false,
+    }
+}
+
+/// Whether the worker may read `plain`, `device`'s storage with its own
+/// system still there, as all room and plan the erase: only with an
+/// approval for this device that names what goes, and only where the
+/// table it reads is what was named.
+fn may_take_whole(approval: Option<&Approval>, device: Option<&Device>, plain: &Layout) -> bool {
+    match (approval, device) {
+        (Some(Approval { device: approved, whole: Some(named), .. }), Some(device)) => *approved == device.id && named.holds(plain),
+        _ => false,
+    }
 }
 
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, approval: None, read: None, table: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
     tx
 }
 
@@ -126,12 +156,11 @@ struct Worker {
     /// For `install --disk`: where in the disk file the plan put the root
     /// partition (byte offset and length), which the computer writes itself.
     file_root: Option<(u64, u64)>,
-    /// The user approved erasing iPadOS (8.21, T.16): every partition goes,
-    /// and the system gets the whole disk.
-    whole_disk: bool,
-    /// The partitions the plan erases for that, as `install_plan::whole_disk`
-    /// names them; `gpt` is then the disk as it is without them.
-    erase: Vec<Value>,
+    /// What the flow approved ([`Job::Approval`]).
+    approval: Option<Approval>,
+    /// The last reading sent to the flow, and the table it was made from.
+    read: Option<Layout>,
+    table: Option<Gpt>,
     /// A fresh session was already tried after a protocol error.
     protocol_retried: bool,
     /// Likewise after the install system went silent.
@@ -192,7 +221,37 @@ const IN_PLACE: &str = "in-place";
 const U_BOOT: &str = "u-boot";
 /// Why an install into partitions that stay stops on a receiver without it.
 const IN_PLACE_UNSUPPORTED: &str = "This system's install tools can't install into the partitions this device keeps. Nothing was changed; a newer release of the system can.";
+/// The receiver's feature: a plan whose `finish` is `own` (a system that
+/// brings its own kernel and finishing program, [`Release::finishes_itself`]).
+const OWN_FINISH: &str = "own-finish";
+const OWN_FINISH_UNSUPPORTED: &str = "This Orchard build's install tools can't install a system that brings its own kernel. Nothing was changed; a newer Orchard build can.";
 /// Why a whole-disk install stops on an install system without `erase`.
+/// Why an install stops on an account that isn't the release's: none for a
+/// system that has one, one for a system that has none, or an incomplete
+/// one. The flow lets none of them through; this is the last check before
+/// the plan.
+const ACCOUNT_NOT_THE_RELEASES: &str = "The account isn't the one this system asks for. Nothing was changed; start the install again.";
+/// Why an install stops where this computer's adb key can't be read or made.
+const NO_ADB_KEY: &str = "USB debugging can't be allowed from this computer. Nothing was changed.";
+/// Why an install onto a whole eMMC stops for a system with its own kernel
+/// or with USB debugging: that install finishes the root with Orchard's
+/// program on this computer's side and knows neither.
+fn emmc_unsupported(system: &str) -> String {
+    format!("{system} can't be installed on this device yet: it brings its own kernel or takes USB debugging, which the install onto a whole storage doesn't set up. Nothing was changed.")
+}
+
+/// Whether a refusal with this message came before anything was written
+/// or planned.
+fn untouched(message: &str) -> bool {
+    [WHOLE_DISK_UNSUPPORTED, OWN_FINISH_UNSUPPORTED, ACCOUNT_NOT_THE_RELEASES].contains(&message) || message.starts_with(NO_ADB_KEY)
+}
+
+/// The account as the release has it: none exactly where the release has
+/// none, else a complete one.
+fn account_fits(release: &Release, account: &Account) -> bool {
+    account.none == release.no_account && account.valid()
+}
+
 const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
 
 /// An install into a disk file (`--disk`) goes only into that file. The
@@ -224,6 +283,46 @@ fn is_ours(p: &install_plan::Partition) -> bool {
     kind == install_plan::ROOT_ARM64 || kind == install_plan::LINUX_DATA || kind == XBOOTLDR
 }
 
+/// Where the plan puts the system ([`install_plan::choose`]): the least it
+/// needs doesn't change which place that is, only whether it is enough.
+fn goes(gpt: &Gpt) -> Option<orchard_flow::Goes> {
+    if gpt.lwvm() {
+        return lwvm_goes(gpt);
+    }
+    let target = install_plan::choose(gpt, 0).ok()?;
+    let at = |number: u64| gpt.partitions.iter().filter(|p| is_ours(p)).position(|p| p.number == number);
+    Some(orchard_flow::Goes {
+        bytes: target.bytes(gpt.disk.sector).saturating_sub(if target.creates_boot { install_plan::BOOT_BYTES } else { 0 }),
+        replaces: match &target.kind {
+            install_plan::Kind::Replace(part) => at(part.number),
+            install_plan::Kind::Free => None,
+        },
+        boot: gpt.boot_partition().ok().flatten().and_then(|boot| at(boot.number)),
+    })
+}
+
+/// [`goes`] on a 32-bit device's LwVM disk: a Linux partition is replaced or
+/// free space taken, and every other partition stays. A new boot partition
+/// comes out of the system's own place, but for a replaced partition with a
+/// free run beside it that holds one.
+fn lwvm_goes(gpt: &Gpt) -> Option<orchard_flow::Goes> {
+    let target = install_plan::choose(gpt, 0).ok()?;
+    let sector = gpt.disk.sector;
+    let at = |number: u64| gpt.partitions.iter().filter(|p| is_ours(p)).position(|p| p.number == number);
+    let boot = gpt.partitions.iter().find(|p| p.kind.eq_ignore_ascii_case(XBOOTLDR) && p.attributes == 0);
+    let replaces = matches!(target.kind, install_plan::Kind::Replace(_));
+    let elsewhere = replaces && (gpt.disk.entries.unwrap_or(0) >= 8 || gpt.free.iter().any(|f| f.blocks * sector >= install_plan::LWVM_BOOT_BYTES));
+    let gives = if boot.is_some() || elsewhere { 0 } else { install_plan::LWVM_BOOT_BYTES };
+    Some(orchard_flow::Goes {
+        bytes: target.bytes(sector).saturating_sub(gives),
+        replaces: match &target.kind {
+            install_plan::Kind::Replace(part) => at(part.number),
+            install_plan::Kind::Free => None,
+        },
+        boot: boot.and_then(|boot| at(boot.number)),
+    })
+}
+
 /// The flow's view of the disk: iPadOS is what the installer never touches;
 /// everything else, free space included, becomes Omarchy's.
 pub fn flow_layout(gpt: &Gpt) -> Layout {
@@ -241,7 +340,8 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
             name: p
                 .label
                 .clone()
-                .filter(|l| !l.is_empty())
+                // A FAT without a name says so in its name's place.
+                .filter(|l| !l.is_empty() && l != "NO NAME")
                 .or_else(|| Some(p.name.clone()).filter(|n| !n.is_empty()))
                 .unwrap_or_else(|| format!("partition {}", p.number)),
             filesystem: p.fs.clone().unwrap_or_else(|| "unknown".into()),
@@ -250,11 +350,12 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
         .collect();
     // In bytes too: whether the system fits is not a matter of rounding.
     let blocks = |all: u64| all * gpt.disk.sector;
+    let goes = goes(gpt);
     let disk = match gpt.disk.bytes {
         0 => blocks(gpt.partitions.iter().map(|p| p.blocks).sum::<u64>() + gpt.free.iter().map(|f| f.blocks).sum::<u64>()),
         bytes => bytes,
     };
-    Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, outside_bytes: disk.saturating_sub(blocks(ipados)) }
+    Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside, goes, outside_bytes: disk.saturating_sub(blocks(ipados)), stays: vec![] }
 }
 
 /// The flow's view of a whole eMMC the system takes (11.8f): all of it,
@@ -265,9 +366,11 @@ pub fn emmc_layout(bytes: u64) -> Layout {
         ipados_gb: 0,
         ipados_used_gb: 0,
         ipados_floor_gb: 0,
+        exact: None,
         snapshot: None,
         outside: Vec::new(),
-        outside_bytes: bytes,
+        goes: None, outside_bytes: bytes,
+        stays: vec![],
     }
 }
 
@@ -293,6 +396,7 @@ pub fn in_place_layout(
         ipados_gb: gb(kept),
         ipados_used_gb: 0,
         ipados_floor_gb: 0,
+        exact: None,
         snapshot: None,
         outside: ours
             .iter()
@@ -302,7 +406,8 @@ pub fn in_place_layout(
                 gb: gb(p.blocks),
             })
             .collect(),
-        outside_bytes: ours.iter().map(|p| bytes(p.blocks)).sum(),
+        goes: None, outside_bytes: ours.iter().map(|p| bytes(p.blocks)).sum(),
+        stays: vec![],
     }
 }
 
@@ -359,6 +464,10 @@ impl Worker {
             };
             let result = match job {
                 Job::Open { usb, device } => self.open(&usb, device),
+                Job::Reopen { usb, device } => {
+                    self.session = None;
+                    self.open(&usb, device)
+                }
                 Job::Close => {
                     self.session = None;
                     continue;
@@ -378,9 +487,24 @@ impl Worker {
                     self.start(&account)
                 }
                 Job::Restart => self.stream(),
-                Job::WholeDisk(whole) => {
-                    self.whole_disk = whole;
-                    continue;
+                Job::Approval(approval) => {
+                    let whole = |a: &Option<Approval>| a.as_ref().and_then(|a| a.whole.clone().map(|named| (a.device.clone(), named)));
+                    let changed = whole(&self.approval) != whole(&approval);
+                    self.approval = approval;
+                    // The whole disk approved, withdrawn, or approved as
+                    // something else: the open session reads the disk again
+                    // under the approval as it is now. What it read under
+                    // the one before is nobody's reading any more.
+                    if !changed || self.session.is_none() {
+                        continue;
+                    }
+                    (self.read, self.gpt) = (None, None);
+                    self.current = None;
+                    match self.session().and_then(|s| Ok(s.info()?.phase)) {
+                        Ok(Phase::Ready) => self.inspect(),
+                        Ok(_) => continue,
+                        Err(e) => Err(e),
+                    }
                 }
             };
             if let Err(e) = result {
@@ -392,6 +516,57 @@ impl Worker {
 
     fn send(&self, event: Event) {
         let _ = self.events.send(event);
+    }
+
+    /// The storage as read, to the flow: with the device it is of (more
+    /// than one install system can be on USB), and kept as the one reading
+    /// the worker writes on.
+    /// What the worker makes of `table`, the device's partition table as
+    /// it is, under the approval it holds at this moment: the table a plan
+    /// is made on, what that plan erases, and whether it is the whole
+    /// disk. Nothing of this is kept: a reading and a plan each ask again,
+    /// so an approval that was withdrawn or changed since erases nothing.
+    fn derive(&self, table: &Gpt) -> std::result::Result<(Gpt, Vec<Value>, bool), Fail> {
+        let others = table.partitions.iter().any(|p| !is_ours(p));
+        if !others || !may_take_whole(self.approval.as_ref(), self.device.as_ref(), &flow_layout(table)) {
+            return Ok((table.clone(), Vec::new(), false));
+        }
+        let (whole, erase) = install_plan::whole_disk(table)?;
+        Ok((whole, erase, true))
+    }
+
+    fn send_reading(&mut self, layout: Layout) {
+        self.send_read(layout, false)
+    }
+
+    /// `whole`: read as all room under an approval of the whole disk; the
+    /// flow takes such a reading only while it holds that approval.
+    fn send_read(&mut self, layout: Layout, whole: bool) {
+        let Some(device) = self.device.as_ref().map(|d| d.id.clone()) else {
+            orchard_cache::note!("{} install: a reading for no device is not reported", stamp());
+            return;
+        };
+        self.read = Some(layout.clone());
+        self.send(match whole {
+            true => Event::EnvReadWhole { device, layout },
+            // What it is of: the disk file this computer serves, or the
+            // device's own storage. The flow takes only the one its
+            // install is for.
+            false if self.disk.is_some() => Event::DiskRead { device, layout },
+            false => Event::EnvRead { device, layout },
+        });
+    }
+
+    /// Refuses unless the flow approved exactly the reading the worker
+    /// last sent, for this device ([`may_write`]).
+    fn approved(&self) -> std::result::Result<(), Fail> {
+        match may_write(self.approval.as_ref(), self.device.as_ref(), self.read.as_ref()) {
+            true => Ok(()),
+            false => {
+                orchard_cache::note!("{} install: refused: approved {:?}, read {:?}", stamp(), self.approval, self.read);
+                Err(Fail::Other(Error::new(Code::Refused, NOT_APPROVED)))
+            }
+        }
     }
 
     fn done(&self) -> bool {
@@ -471,6 +646,8 @@ impl Worker {
                     self.send(Event::InstallRefused("The storage changed since it was read. Try again.".into()));
                 }
             }
+            // Refused before any plan: nothing was written.
+            Fail::Other(e) if untouched(&e.message) => self.send(Event::InstallRefusedUntouched(e.to_string())),
             e => {
                 orchard_cache::note!("install: {e}");
                 // After a lost session, the first failure is the cause.
@@ -527,6 +704,8 @@ impl Worker {
         if self.session.is_some() && self.usb.as_ref().is_some_and(|current| same_enumeration(current, usb)) {
             return Ok(());
         }
+        // Another session: what the one before read is no reading of this one.
+        (self.read, self.table) = (None, None);
         let info = match self.connect(usb, device.clone()) {
             // Serving another disk: started again, it comes back by itself
             // (the stick in its boot ROM's download mode), and the flow
@@ -539,13 +718,31 @@ impl Worker {
                 return crate::mediatek_emmc::restart_install_system(&self.executor, &device)
                     .map_err(|e| Fail::Other(Error::new(e.code, format!("the install system running on the device serves another disk, and restarting it failed: {e}"))));
             }
+            // No disk file on it as it runs: the flow takes the device
+            // through a fresh start.
+            Err(Fail::NoDiskInterface) => {
+                self.send(Event::NoDiskInterface(device.id.clone()));
+                self.session = None;
+                self.usb = None;
+                return Ok(());
+            }
             other => other?,
         };
         if self.emmc {
             return self.inspect_emmc();
         }
         if info.phase == Phase::Ready {
-            return self.inspect();
+            return match self.inspect() {
+                // The device's own storage, which its kernel doesn't show:
+                // nothing was written, and the flow asks where the system
+                // goes instead. (A disk file that can't be read is a failure.)
+                Err(Fail::Proto(Failure::Refused(refusal))) if refusal.code == "disk" && self.disk.is_none() => {
+                    orchard_cache::note!("{} install: the storage can't be read: {}", stamp(), refusal.message);
+                    self.send(Event::StorageUnreadable { device: device.id.clone(), why: refusal.message });
+                    Ok(())
+                }
+                other => other,
+            };
         }
         self.report(info);
         Ok(())
@@ -559,7 +756,7 @@ impl Worker {
         match crate::mediatek_emmc::size(&self.executor, &device) {
             Ok(bytes) => {
                 orchard_cache::note!("{} install: the whole eMMC, {:.1} GB", stamp(), bytes as f64 / 1e9);
-                self.send(Event::EnvReady { layout: emmc_layout(bytes) });
+                self.send_reading(emmc_layout(bytes));
             }
             // Not a stick this install knows, or it couldn't be read: the
             // check writes nothing, and the screen says so.
@@ -578,7 +775,7 @@ impl Worker {
     fn start_emmc(&mut self, account: &Account) {
         orchard_cache::note!("{} timing: install pressed (the whole eMMC)", stamp());
         let mut written = false;
-        let result = self.run_emmc(account, &mut written);
+        let result = self.approved().map_err(|_| Error::new(Code::Refused, NOT_APPROVED)).and_then(|()| self.run_emmc(account, &mut written));
         // The receiver's session is not used again: the stick restarts, or the install stopped.
         self.session = None;
         match result {
@@ -601,6 +798,15 @@ impl Worker {
     /// no longer as it was.
     fn run_emmc(&mut self, account: &Account, written: &mut bool) -> Result<()> {
         let device = self.device.clone().ok_or(Error::new(Code::NotFound, "no device"))?;
+        // This install finishes the root with Orchard's program: a system
+        // with its own, or with USB debugging, is refused before it starts.
+        let release = self.executor.release_for(&device.board)?;
+        if release.finishes_itself() || release.access == crate::release::Access::Adb {
+            return Err(Error::new(Code::Unsupported, emmc_unsupported(&release.name)));
+        }
+        if !account_fits(&release, account) {
+            return Err(Error::new(Code::Refused, ACCOUNT_NOT_THE_RELEASES));
+        }
         let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
         let (executor, events) = (self.executor.clone(), self.events.clone());
         // The plan's account, as any install's: SSH keys only when chosen.
@@ -655,7 +861,15 @@ impl Worker {
         // own eMMC): the interface is added there, and the install goes on
         // with it as the device comes back on USB.
         let added;
-        let usb = if self.executor.disk_file().is_some() && orchard_usb::disk::has_interface(usb).is_ok_and(|has| !has) {
+        let usb = if self.executor.disk_file().is_some() && lacks_disk_interface(usb) {
+            // Only where the install system lets this computer in as root
+            // (the add-on's key, [`crate::mediatek_emmc::add_on_keys`]):
+            // every other one has no way in while it runs, and is started
+            // again with the disk program.
+            if !crate::mediatek_emmc::lets_in(&self.executor, &device)? {
+                orchard_cache::note!("{} install: the install system running on the device has no disk interface and lets nobody in to add it: a fresh start", stamp());
+                return Err(Fail::NoDiskInterface);
+            }
             added = add_disk_interface(&self.executor, usb, &device)?;
             &added
         } else {
@@ -740,7 +954,7 @@ impl Worker {
     /// makes it when new, and serves it to the install system, which attaches
     /// it as its disk. Once per install: a fresh session keeps the file.
     fn attach_disk(&mut self, usb: &orchard_usb::Device, device: &Device) -> std::result::Result<(), Fail> {
-        let Some(choice) = self.executor.disk_file().cloned() else { return Ok(()) };
+        let Some(choice) = self.executor.disk_file() else { return Ok(()) };
         if self.disk.is_some() {
             return Ok(());
         }
@@ -824,11 +1038,23 @@ impl Worker {
         }
     }
 
+    /// A system that finishes itself needs a receiver that runs its
+    /// program: said when the storage is read, before the account and the
+    /// approval, and again at the plan.
+    fn own_finish_known(&mut self, release: &Release) -> std::result::Result<(), Fail> {
+        if release.finishes_itself() && !self.session()?.info()?.features.iter().any(|f| f == OWN_FINISH) {
+            return Err(Fail::Other(Error::new(Code::Unsupported, OWN_FINISH_UNSUPPORTED)));
+        }
+        Ok(())
+    }
+
     fn inspect(&mut self) -> std::result::Result<(), Fail> {
+        if let Some(release) = self.device.clone().and_then(|device| self.executor.release_for(&device.board).ok()) {
+            self.own_finish_known(&release)?;
+        }
         let value = self.session()?.inspect()?;
-        let mut gpt = Gpt::from_inspect(&value)?;
+        let gpt = Gpt::from_inspect(&value)?;
         check_disk_file(&gpt, self.disk_file())?;
-        self.erase.clear();
         // A phone whose table stays: the system takes the partitions its
         // board data names, in place (not a disk file, which is Orchard's own).
         self.in_place = None;
@@ -858,26 +1084,32 @@ impl Worker {
                         .unwrap_or_default()
                 );
                 self.in_place = Some(found);
+                self.table = Some(gpt.clone());
                 self.gpt = Some(gpt);
-                self.send(Event::EnvReady { layout });
+                self.send_reading(layout);
                 return Ok(());
             }
         }
         // iPadOS erased: the flow sees the whole disk as room, and the plan
         // names what goes. Only a receiver that can carry that out gets it;
         // an older one would refuse the plan after the account is typed.
-        if self.whole_disk && gpt.partitions.iter().any(|p| !is_ours(p)) {
-            if !self.session()?.info()?.features.iter().any(|f| f == ERASE) {
-                return Err(Fail::Other(Error::new(Code::Unsupported, WHOLE_DISK_UNSUPPORTED)));
-            }
-            let (whole, erase) = install_plan::whole_disk(&gpt)?;
-            orchard_cache::note!("{} install: the whole disk; erasing {} partitions", stamp(), erase.len());
-            (gpt, self.erase) = (whole, erase);
+        self.table = Some(gpt.clone());
+        // The whole disk only as approved: for this device, and only where
+        // the table read here is what was named with its own system. Any
+        // other table is reported as it is. Only a receiver that can carry
+        // the erase out gets it; an older one would refuse the plan after
+        // the account is typed.
+        let (gpt, erase, whole) = self.derive(&gpt)?;
+        if whole && !self.session()?.info()?.features.iter().any(|f| f == ERASE) {
+            return Err(Fail::Other(Error::new(Code::Unsupported, WHOLE_DISK_UNSUPPORTED)));
         }
         let layout = flow_layout(&gpt);
-        orchard_cache::note!("{} install: {}", stamp(), describe_disk(&gpt, &layout));
+        match whole {
+            true => orchard_cache::note!("{} install: the whole disk, as approved; {} partitions would go: {}", stamp(), erase.len(), describe_disk(&gpt, &layout)),
+            false => orchard_cache::note!("{} install: {}", stamp(), describe_disk(&gpt, &layout)),
+        }
         self.gpt = Some(gpt);
-        self.send(Event::EnvReady { layout });
+        self.send_read(layout, whole);
         Ok(())
     }
 
@@ -909,6 +1141,11 @@ impl Worker {
     /// staged files (layer, firmware, kernel package). The plan waits for
     /// Install, which carries the account's choices (SSH keys).
     fn prepare(&mut self) -> std::result::Result<(), Fail> {
+        // (An install picked up after a restart has no reading: its plan
+        // is on the device, and nothing here writes one.)
+        if self.read.is_some() {
+            self.approved()?;
+        }
         self.stage()
     }
 
@@ -918,8 +1155,44 @@ impl Worker {
         if self.session()?.info()?.phase != Phase::Ready {
             return Ok(());
         }
+        // Before anything is written: the flow approved exactly the reading
+        // this plan is made from, for this device; and the table is still
+        // the one that reading was made from.
+        self.approved()?;
+        let now = Gpt::from_inspect(&self.session()?.inspect()?)?;
+        if self.table.as_ref() != Some(&now) {
+            orchard_cache::note!("{} install: refused: the partition table changed since it was read", stamp());
+            return Err(Fail::Other(Error::new(Code::Refused, NOT_APPROVED)));
+        }
+        // What goes is what the approval held right now says of the table
+        // as it is right now, and the plan is made on that; it has to be
+        // the very layout that was approved. (A table that stays, a
+        // phone's, has nothing of this: its plan names its own partitions.)
+        let erase = match self.in_place.is_some() {
+            true => Vec::new(),
+            false => {
+                let (gpt, erase, _) = self.derive(&now)?;
+                if !may_write(self.approval.as_ref(), self.device.as_ref(), Some(&flow_layout(&gpt))) {
+                    orchard_cache::note!("{} install: refused: the approval is no longer the one this reading was made under", stamp());
+                    return Err(Fail::Other(Error::new(Code::Refused, NOT_APPROVED)));
+                }
+                self.gpt = Some(gpt);
+                erase
+            }
+        };
         let device = self.device.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no device")))?;
         let release = self.executor.release_for(&device.board)?;
+        if !account_fits(&release, account) {
+            orchard_cache::note!("{} install: refused: the account is not the release's (none: {}, the release's: {})", stamp(), account.none, release.no_account);
+            return Err(Fail::Other(Error::new(Code::Refused, ACCOUNT_NOT_THE_RELEASES)));
+        }
+        // This computer's adb key, where USB debugging is the system's way
+        // in and was chosen: read or made before the plan, so that a key
+        // that can't be is said with nothing changed.
+        let adb_key = match release.access == crate::release::Access::Adb && account.ssh {
+            true => Some(crate::adb_key::here().map_err(|e| Fail::Other(Error::new(e.code, format!("{NO_ADB_KEY} ({e})"))))?),
+            false => None,
+        };
         let gpt = self.gpt.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no layout yet")))?;
         let platform = release
             .platform_for(&device.board)
@@ -931,15 +1204,26 @@ impl Worker {
         let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
         let devicetree = self.executor.devicetree(&device.board)?;
         let mut plan = build_plan(&release, &gpt, &devicetree, &map, &platform.layer, (mixin.len() as u64, &mixin_sha), self.in_place.as_ref())?;
-        if !self.erase.is_empty() {
-            plan["erase"] = json!(self.erase);
+        // A system that finishes itself: only a receiver that runs its
+        // program gets the plan; an older one would look for Python in it.
+        if release.finishes_itself() {
+            self.own_finish_known(&release)?;
+            plan["finish"] = json!("own");
+        }
+        if !erase.is_empty() {
+            plan["erase"] = json!(erase);
         }
         if let Some((pkg, _)) = &self.executor.kernel_package(&device.board)? {
             orchard_cache::note!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
             plan["kernel_package"] = kernel_package_plan(pkg);
         }
-        if let Some(a) = plan.get_mut("account").filter(|a| a.is_object()) {
+        if let Some(a) = plan.get_mut("account").filter(|a| a.is_object() && release.access == crate::release::Access::Ssh) {
             self.ssh_access(a, account, &device)?;
+        }
+        // USB debugging, where that is the system's way in and it was
+        // chosen: this computer's adb key, for the system's finishing program.
+        if let Some(key) = adb_key {
+            plan["usb_debugging"] = json!({"key": key});
         }
         // The started system says when it is ready (orchard's install step adds that to it).
         if let Some(ready) = release.ready.as_ref().filter(|_| self.disk.is_none()) {
@@ -1274,6 +1558,28 @@ const DISK_INTERFACE_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// `usb` is, then the device as it comes back with the interface. A moment
 /// more before going on: the driver sees it leave and come back first, so
 /// what this session reports finds the flow at the device again.
+/// How long an install system that just showed up is looked at for its
+/// disk interface before it is taken to have none: its descriptors are
+/// read as the device appears, and can be read before they are whole.
+const DISK_INTERFACE_LOOK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether the install system on `usb` has no interface for a disk file:
+/// looked at for a short while, and only a look that reads its interfaces
+/// and finds none each time says so.
+fn lacks_disk_interface(usb: &orchard_usb::Device) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        match orchard_usb::disk::has_interface(usb) {
+            Ok(true) => return false,
+            Ok(false) if start.elapsed() >= DISK_INTERFACE_LOOK => return true,
+            // It can't be looked at (gone, or not this run's to open): as
+            // before, the session's own open says why.
+            Err(_) if start.elapsed() >= DISK_INTERFACE_LOOK => return false,
+            _ => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+}
+
 fn add_disk_interface(executor: &Executor, usb: &orchard_usb::Device, device: &Device) -> std::result::Result<orchard_usb::Device, Fail> {
     orchard_cache::note!("{} install: the install system running on the device has no disk interface: adding it", stamp());
     crate::mediatek_emmc::add_disk_interface(executor, device)
@@ -1295,6 +1601,16 @@ fn add_disk_interface(executor: &Executor, usb: &orchard_usb::Device, device: &D
 
 fn wait_for_approval(usb: &orchard_usb::Device) -> std::result::Result<orchard_usb::Device, Fail> {
     eprintln!("Click Allow on this Mac's prompt for \"{}\": it holds the device until then.", usb.product.as_deref().unwrap_or("Orchard Install"));
+    orchard_cache::note!("{} install: this Mac holds the install system back until Allow is clicked", stamp());
+    let ended = approval(usb);
+    match &ended {
+        Ok(_) => orchard_cache::note!("{} install: allowed", stamp()),
+        Err(e) => orchard_cache::note!("{} install: not allowed: {e}", stamp()),
+    }
+    ended
+}
+
+fn approval(usb: &orchard_usb::Device) -> std::result::Result<orchard_usb::Device, Fail> {
     let start = std::time::Instant::now();
     while start.elapsed() < APPROVAL_WAIT {
         if let Ok(devices) = orchard_usb::list() {
@@ -1318,6 +1634,9 @@ enum Fail {
     /// The running install system can't serve this install (it has another
     /// disk): restart it ([`Worker::open`]).
     Restart(String),
+    /// The running install system has no interface for a disk file and
+    /// lets nobody in to add one: only a fresh start brings it.
+    NoDiskInterface,
 }
 
 /// How long a device's disk program takes to refuse a disk it can't take:
@@ -1342,6 +1661,7 @@ impl std::fmt::Display for Fail {
             Fail::Proto(e) => e.fmt(f),
             Fail::Other(e) => e.fmt(f),
             Fail::Restart(why) => write!(f, "the install system running on the device has another disk ({why})"),
+            Fail::NoDiskInterface => write!(f, "the install system running on the device has no disk interface"),
         }
     }
 }
@@ -1349,6 +1669,47 @@ impl std::fmt::Display for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 32-bit device's disk with Linux partitions of these kinds and GiB
+    /// after iOS's two.
+    fn lwvm_disk(ours: &[(&str, u64)], free: u64) -> Gpt {
+        let header = include_bytes!("../../boards/src/testdata-lwvm-shrunk.bin");
+        let known = orchard_formats::lwvm::parse(header, header, None).unwrap();
+        let kernel: Vec<Value> = known.partitions.iter().map(|p| json!({"number": p.number, "start": p.extents[0].physical / 512, "sectors": p.bytes / 512, "fs": null, "fs_uuid": null, "label": null})).collect();
+        let mut gpt = Gpt::from_inspect(&json!({
+            "disk": {"path": "/dev/applesftl0", "sector": 4096, "bytes": known.media_bytes, "table": "lwvm", "table_sha256": "t",
+                     "chunk_bytes": known.chunk_bytes, "header": header.iter().map(|b| format!("{b:02x}")).collect::<String>()},
+            "kernel": kernel,
+        }))
+        .unwrap();
+        let mut start = gpt.free[0].start;
+        for (kind, gb) in ours {
+            let last = gpt.partitions.last().unwrap().clone();
+            let blocks = (gb << 30) / 4096;
+            gpt.partitions.push(install_plan::Partition { number: last.number + 1, kind: (*kind).into(), attributes: 0, start, blocks, scattered: false, ..last });
+            start += blocks;
+        }
+        gpt.free[0].start = start;
+        gpt.free[0].blocks = (free << 30) / 4096;
+        gpt.free.retain(|f| f.blocks > 0);
+        gpt
+    }
+
+    #[test]
+    fn a_32_bit_disk_says_which_partition_goes() {
+        let boot = install_plan::LWVM_BOOT_BYTES;
+        // Only room: nothing is erased, and the boot partition comes out of it.
+        let layout = flow_layout(&lwvm_disk(&[], 6));
+        assert_eq!(layout.goes, Some(orchard_flow::Goes { bytes: (6 << 30) - boot, replaces: None, boot: None }));
+        assert!(layout.erased().is_empty());
+        // A system and its boot partition: that one goes, this one is used on.
+        let layout = flow_layout(&lwvm_disk(&[(install_plan::LINUX_DATA, 5), (XBOOTLDR, 1)], 0));
+        assert_eq!(layout.goes, Some(orchard_flow::Goes { bytes: 5 << 30, replaces: Some(0), boot: Some(1) }));
+        assert_eq!(layout.erased().len(), 1);
+        // One Linux partition over all of it gives a part to the new boot.
+        let layout = flow_layout(&lwvm_disk(&[(install_plan::LINUX_DATA, 6)], 0));
+        assert_eq!(layout.goes, Some(orchard_flow::Goes { bytes: (6 << 30) - boot, replaces: Some(0), boot: None }));
+    }
 
     #[test]
     fn the_plan_names_the_staged_kernel_package() {
@@ -1453,7 +1814,19 @@ mod tests {
             eprintln!("orchard's data has no emmc.toml for tank yet");
             return;
         };
-        worker.start_emmc(&Account::default());
+        // A system to install, and its account.
+        worker.executor.set_release_arm(Release { base: "pacman".into(), no_account: false, access: crate::release::Access::Ssh, ..crate::demo::release("", true) });
+        let word = |text: &str| text.to_owned();
+        let account = Account { username: word("tablet"), password: word("correct horse 9"), password_again: word("correct horse 9"), pin: word("246813"), pin_again: word("246813"), pin_asked: true, ..Account::default() };
+        // Read, but not approved: refused before the backup starts.
+        let layout = emmc_layout(7_818_182_656);
+        worker.send_reading(layout.clone());
+        rx.try_iter().for_each(drop);
+        worker.start_emmc(&account);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::InstallRefusedUntouched(NOT_APPROVED.into())]);
+        // Approved as it was read.
+        worker.approval = worker.device.as_ref().map(|device| Approval { device: device.id.clone(), whole: None, place: Some(layout) });
+        worker.start_emmc(&account);
         let events: Vec<Event> = rx.try_iter().collect();
         assert_eq!(events.first(), Some(&Event::BackupProgress(0)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::InstallRefusedUntouched(_))), "{events:?}");
@@ -1485,8 +1858,9 @@ mod tests {
             arm32: true,
             gpt: None,
             file_root: None,
-            whole_disk: false,
-            erase: Vec::new(),
+            approval: None,
+            read: None,
+            table: None,
             protocol_retried: false,
             silence_retried: false,
             lost_to: None,
@@ -1638,13 +2012,67 @@ mod tests {
         assert!(!back_in_ios(&watcher, &[orchard_usb::Device { mode: Mode::Recovery, ..phone }], &target));
     }
 
+    /// What the worker erases is what the approval it holds at that moment
+    /// says of the table as it is; it keeps no list of its own. Approved:
+    /// all room, and the plan names what goes. Withdrawn, changed, or for
+    /// another device: the table as it is, and nothing goes.
+    #[test]
+    fn what_goes_is_derived_from_the_approval_held_at_that_moment() {
+        use orchard_flow::agreed::{Approval, Whole};
+        let gpt = Gpt::from_inspect(&json!({
+            "disk": {"path": "/dev/nvme0n1", "sector": 4096, "bytes": 128_000_000_000u64, "table_sha256": "t"},
+            "partitions": [
+                {"number": 1, "start": 6, "blocks": 15_625_000, "type": "7c3457ef-0000-11aa-aa11-00306543ecac", "partuuid": "a", "fs": "apfs", "fs_uuid": null, "label": null},
+                {"number": 2, "start": 15_625_006, "blocks": 244_140, "name": "BOOT", "type": XBOOTLDR, "partuuid": "b", "fs": "vfat", "fs_uuid": "1A2B-3C4D", "label": "NO NAME"},
+                {"number": 3, "start": 15_869_146, "blocks": 15_380_854, "name": "omarchy-a", "type": install_plan::ROOT_ARM64, "partuuid": "c", "fs": "ext4", "fs_uuid": "u", "label": "omarchy-a"}
+            ],
+            "free": []
+        }))
+        .unwrap();
+        let plain = flow_layout(&gpt);
+        let (mut worker, heard, _dir) = worker(false);
+        let device = crate::demo::device();
+        worker.device = Some(device.clone());
+        let named = Whole { ipados_gb: Some(plain.ipados_gb), outside: plain.outside.iter().map(|p| (p.name.clone(), p.gb)).collect() };
+        let whole = |named: Whole, id: &orchard_flow::DeviceId| Some(Approval { device: id.clone(), whole: Some(named), place: None });
+        let goes = |worker: &Worker| {
+            let (table, erase, as_whole) = worker.derive(&gpt).map_err(|_| "derive").unwrap();
+            (flow_layout(&table).ipados_gb, erase.len(), as_whole)
+        };
+        // Nothing approved: as it is.
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        // Approved as named: all room, and the erase is planned.
+        worker.approval = whole(named.clone(), &device.id);
+        let (ipados, erased, as_whole) = goes(&worker);
+        assert!(ipados == 0 && erased > 0 && as_whole);
+        // Withdrawn: the very next look erases nothing. (This was a list
+        // the worker kept from its reading, and wrote into a later plan.)
+        worker.approval = None;
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        // Named otherwise, or for another device: nothing.
+        worker.approval = whole(Whole { outside: vec![], ..named.clone() }, &device.id);
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        worker.approval = whole(named.clone(), &orchard_flow::DeviceId("ffff".into()));
+        assert_eq!(goes(&worker), (plain.ipados_gb, 0, false));
+        // A reading says how it was made, and whose it is.
+        worker.approval = whole(named, &device.id);
+        worker.send_read(plain.clone(), false);
+        worker.send_read(plain.clone(), true);
+        assert!(matches!(heard.try_recv(), Ok(Event::EnvRead { device: id, .. }) if id == device.id));
+        assert!(matches!(heard.try_recv(), Ok(Event::EnvReadWhole { device: id, .. }) if id == device.id));
+        // The plan is refused unless the approved layout is the last reading.
+        assert!(worker.approved().is_err());
+        worker.approval = Some(Approval { device: device.id.clone(), whole: None, place: Some(plain) });
+        assert!(worker.approved().is_ok());
+    }
+
     #[test]
     fn flow_layout_counts_linux_and_boot_as_omarchys_and_the_rest_as_ipados() {
         let gpt = Gpt::from_inspect(&json!({
             "disk": {"path": "/dev/nvme0n1", "sector": 4096, "bytes": 128_000_000_000u64, "table_sha256": "t"},
             "partitions": [
                 {"number": 1, "start": 6, "blocks": 15_625_000, "type": "7c3457ef-0000-11aa-aa11-00306543ecac", "partuuid": "a", "fs": "apfs", "fs_uuid": null, "label": null},
-                {"number": 2, "start": 15_625_006, "blocks": 244_140, "name": "BOOT", "type": XBOOTLDR, "partuuid": "b", "fs": "vfat", "fs_uuid": "1A2B-3C4D", "label": null},
+                {"number": 2, "start": 15_625_006, "blocks": 244_140, "name": "BOOT", "type": XBOOTLDR, "partuuid": "b", "fs": "vfat", "fs_uuid": "1A2B-3C4D", "label": "NO NAME"},
                 {"number": 3, "start": 15_869_146, "blocks": 15_380_854, "name": "omarchy-a", "type": install_plan::ROOT_ARM64, "partuuid": "c", "fs": "ext4", "fs_uuid": "u", "label": "omarchy-a"}
             ],
             "free": []
@@ -1713,6 +2141,40 @@ mod tests {
         assert_eq!(orchard_flow::BOOT_BYTES, install_plan::BOOT_BYTES);
         assert_eq!(orchard_flow::Space::default().needed_bytes(), install_plan::DEFAULT_MINIMUM_BYTES + install_plan::BOOT_BYTES);
         assert_eq!(orchard_flow::Space::of(Some(6_000_000_000), None).minimum_bytes, install_plan::root_floor(Some(6_000_000_000)));
+    }
+
+    /// What the storage screen says goes and stays is what the plan does:
+    /// the largest place is taken, and nothing beside it is erased.
+    #[test]
+    fn the_layout_says_what_the_plan_replaces() {
+        const GB: u64 = 1_000_000_000 / 4096;
+        let disk = |parts: &[(u64, &str, u64, u64)], free: &[(u64, u64)]| {
+            let parts: Vec<_> = parts.iter().map(|(number, kind, start, gb)| json!({"number": number, "type": kind, "name": format!("p{number}"), "start": start * GB, "blocks": gb * GB, "partuuid": format!("g{number}")})).collect();
+            let free: Vec<_> = free.iter().map(|(start, gb)| json!({"start": start * GB, "blocks": gb * GB})).collect();
+            Gpt::from_inspect(&json!({"disk": {"path": "/dev/nvme0n1", "sector": 4096, "bytes": 128_000_000_000u64, "table_sha256": "t"}, "partitions": parts, "free": free})).unwrap()
+        };
+        const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
+        let goes = |gpt: &Gpt| {
+            let layout = flow_layout(gpt);
+            let goes = layout.goes.clone().expect("a plan");
+            let name = |i: Option<usize>| i.map(|i| layout.outside[i].name.clone());
+            // As the plan itself, which removes what it replaces and no other.
+            let replaced = match install_plan::choose(gpt, 0).unwrap().kind {
+                install_plan::Kind::Replace(part) => Some(format!("p{}", part.number)),
+                install_plan::Kind::Free => None,
+            };
+            assert_eq!(name(goes.replaces), replaced);
+            (name(goes.replaces), name(goes.boot))
+        };
+        let root = install_plan::ROOT_ARM64;
+        // Room beside iPadOS: nothing is replaced.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 90)], &[(91, 30)])), (None, None));
+        // One system with its boot partition: replaced, the boot stays.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 90), (2, XBOOTLDR, 91, 1), (3, root, 92, 30)], &[])), (Some("p3".into()), Some("p2".into())));
+        // Two systems: the larger is replaced, the other stays.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 80), (2, XBOOTLDR, 81, 1), (3, root, 82, 10), (4, root, 92, 30)], &[])), (Some("p4".into()), Some("p2".into())));
+        // More room beside a small system: that one stays.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 80), (2, XBOOTLDR, 81, 1), (3, root, 82, 10)], &[(92, 30)])), (None, Some("p2".into())));
     }
 
     fn read_disk(path: &str, bytes: u64) -> Gpt {
@@ -1821,6 +2283,37 @@ mod install_system_tests {
         assert!(!super::same_board("n41ap", "n42", &[]));
         assert!(super::same_board("amzn,amazon-tank", "tank", &["amzn,amazon-tank".to_owned()]));
         assert!(!super::same_board("amzn,amazon-tank", "tank", &[]));
+    }
+
+    /// The worker's own guard: it writes on nothing but the reading the
+    /// flow approved for this device, and takes the whole disk only where
+    /// the table it reads is what was named.
+    #[test]
+    fn the_worker_refuses_what_was_not_approved_for_this_reading() {
+        use orchard_flow::agreed::{Approval, Whole};
+        use orchard_flow::{DeviceId, Goes};
+        let part = |name: &str, gb| orchard_flow::Partition { name: name.into(), filesystem: "ext4".into(), gb };
+        let layout = |ipados_gb, outside: Vec<orchard_flow::Partition>| orchard_flow::Layout { total_gb: 128, ipados_gb, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, goes: Some(Goes { bytes: 1, replaces: None, boot: None }), outside, outside_bytes: 0, stays: vec![] };
+        let device = crate::demo::device();
+        let other = orchard_flow::Device { id: DeviceId("ffff".into()), ..device.clone() };
+        let read = layout(96, vec![part("BOOT", 1), part("Debian", 31)]);
+        let place = |layout: &orchard_flow::Layout| Approval { device: device.id.clone(), whole: None, place: Some(layout.clone()) };
+        // Exactly the reading, for exactly this device.
+        assert!(may_write(Some(&place(&read)), Some(&device), Some(&read)));
+        assert!(!may_write(None, Some(&device), Some(&read)), "nothing approved");
+        assert!(!may_write(Some(&place(&read)), Some(&other), Some(&read)), "approved for another device");
+        assert!(!may_write(Some(&place(&read)), Some(&device), Some(&layout(96, vec![part("BOOT", 1), part("Fedora", 31)]))), "another reading");
+        assert!(!may_write(Some(&place(&read)), Some(&device), None), "no reading");
+        assert!(!may_write(Some(&Approval { place: None, ..place(&read) }), Some(&device), Some(&read)), "nothing to write on");
+        // The whole disk: named, for this device, and the table as named.
+        let named = Whole { ipados_gb: Some(96), outside: vec![("BOOT".into(), 1), ("Debian".into(), 31)] };
+        let whole = Approval { device: device.id.clone(), whole: Some(named), place: None };
+        assert!(may_take_whole(Some(&whole), Some(&device), &read));
+        assert!(!may_take_whole(Some(&whole), Some(&other), &read), "another device");
+        assert!(!may_take_whole(Some(&whole), Some(&device), &layout(96, vec![part("BOOT", 1), part("Debian", 20), part("Data", 11)])), "a partition nobody named");
+        assert!(!may_take_whole(Some(&whole), Some(&device), &layout(64, vec![part("BOOT", 1), part("Debian", 31)])), "another size");
+        assert!(!may_take_whole(Some(&place(&read)), Some(&device), &read), "a place is no whole disk");
+        assert!(!may_take_whole(None, Some(&device), &read));
     }
 
     #[test]

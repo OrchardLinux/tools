@@ -86,6 +86,20 @@ pub fn spawn(id: DeviceId, restart_it: bool, events: Sender<Event>) {
     });
 }
 
+/// The restart sent before the program ends (Quit in recovery mode): waited
+/// for, at most `most`, so that the run doesn't end before it went out.
+pub fn restart_before_quit(id: DeviceId, most: Duration) {
+    let (done, sent) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        match restart(&id) {
+            Ok(()) => orchard_cache::note!("{} recovery: restart sent", crate::install::stamp()),
+            Err(why) => orchard_cache::note!("{} recovery: restart failed: {why}", crate::install::stamp()),
+        }
+        let _ = done.send(());
+    });
+    let _ = sent.recv_timeout(most);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

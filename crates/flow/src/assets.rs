@@ -4,10 +4,17 @@
 //!
 //! Triggers, as early as each asset's inputs allow:
 //! - app start: the root image (one per root architecture; every current
-//!   target is arm64) and palera1n for this host;
-//! - board known (Found): the platform layer, the peripheral firmware, the
-//!   chain payloads (Pongo, m1n1) and the kernel package;
-//! - Continue on Found: the overlay for the iPadOS branch.
+//!   target is arm64);
+//! - board known (Found): the platform layer, the peripheral firmware and
+//!   the kernel package (an install's); and by the route in effect, for
+//!   an install and a launch alike (`crate::step`): the
+//!   tools of the helper and the start, the start's boot files (`Chain`),
+//!   and the ramdisk route's files where it is the helper;
+//! - a round into DFU mode for the split: the overlay for the iPadOS branch.
+//!
+//! What is fetched for a route is fetched again when the route changes
+//! (another helper, another start, another Palera1n release), and what was
+//! under way for the one before is stopped by the runtime.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Asset {
@@ -21,13 +28,33 @@ pub enum Asset {
     /// starting in effect run (palera1n, checkra1n, gaster, Dopamine),
     /// fetched once the device is known and again when the Options change.
     Palera1n,
-    /// Pongo and m1n1 for the board.
+    /// What the start in effect sends the board (`Flow::chain`): Pongo
+    /// and the plain m1n1 for palera1n and checkra1n; for the iBSS route
+    /// m1n1's Mach-O build and the boot files Apple publishes in the
+    /// board's firmware; with either, the install tools and the logo.
     Chain,
     /// The iPadOS overlay with the storage companion.
     Overlay,
     /// The root's kernel package for the board's layer, when one is published
     /// for exactly that layer.
     KernelPackage,
+    /// What the ramdisk route starts with: its programs, Apple's restore
+    /// system for the board and, by the chip, Pongo's kernel patcher or the
+    /// boot files for the patched iBSS. Fetched once the device is known
+    /// and the ramdisk is the helper in effect; another helper drops it.
+    Ramdisk,
+}
+
+/// A tool that starts a device, fetched ahead of its use ([`Asset::Palera1n`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Palera1n { two: bool },
+    Checkra1n,
+    /// The iBSS route's way into the boot ROM.
+    Gaster,
+    /// The apps the helper app is put into.
+    Dopamine,
+    Amethyst,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -54,6 +81,25 @@ pub enum Cause {
 }
 
 impl Asset {
+    /// What the install says while it waits for the asset: what really
+    /// downloads, not the system whichever file it is.
+    pub fn downloading(self) -> String {
+        match self {
+            Asset::RootImage => format!("Downloading {}", crate::system_name()),
+            Asset::Firmware => crate::for_device("Downloading iPad firmware").to_owned(),
+            Asset::PlatformLayer | Asset::KernelPackage => "Downloading the kernel".to_owned(),
+            Asset::Palera1n | Asset::Chain | Asset::Overlay | Asset::Ramdisk => crate::for_device("Downloading what starts your iPad").to_owned(),
+        }
+    }
+
+    /// Whether a start waits for the asset: the tools, Pongo and m1n1 (or
+    /// the boot files), the kernel, the overlay, the ramdisk route's files.
+    /// While one of these downloads, the rest (the root, the firmware, the
+    /// kernel package) waits: the install needs them minutes later.
+    pub fn urgent(self) -> bool {
+        matches!(self, Asset::Palera1n | Asset::Chain | Asset::PlatformLayer | Asset::Overlay | Asset::Ramdisk)
+    }
+
     /// How a failure names the asset to the user, for [`Cause::copy`].
     pub fn what(self) -> String {
         match self {
@@ -97,14 +143,38 @@ pub struct Assets {
     pub chain: AssetState,
     pub overlay: AssetState,
     pub kernel_package: AssetState,
+    pub ramdisk: AssetState,
     /// The board the board's assets were started for.
     pub board: Option<String>,
+    /// The tools the tools' fetch was started for (`Flow::tools`).
+    pub tools_for: Option<Vec<Tool>>,
+    /// The start the boot files' fetch was started for (`Flow::chain`).
+    pub chain_for: Option<Option<crate::Start>>,
     /// No system is chosen yet (the one app): what comes from its release
     /// waits.
     pub held: bool,
+    /// How often each asset was asked for (`Effect::Fetch`), in [`ALL`]'s
+    /// order: what a fetch reports counts only for the asking it was
+    /// started by ([`Assets::asked`]).
+    pub asked_times: [u32; ALL.len()],
 }
 
 impl Assets {
+    /// The number of the latest `Effect::Fetch` of `asset`: the runtime
+    /// hands it back with what came of that fetch
+    /// (`Event::AssetReadyAt`, `Event::AssetFailedAt`), and an answer to
+    /// an earlier asking (the root of the system chosen before) is dropped.
+    pub fn asked(&self, asset: Asset) -> u32 {
+        ALL.iter().position(|a| *a == asset).map_or(0, |at| self.asked_times[at])
+    }
+
+    /// `asset` is asked for once more.
+    pub(crate) fn ask(&mut self, asset: Asset) {
+        if let Some(at) = ALL.iter().position(|a| *a == asset) {
+            self.asked_times[at] += 1;
+        }
+    }
+
     pub fn get(&self, asset: Asset) -> &AssetState {
         match asset {
             Asset::RootImage => &self.root_image,
@@ -114,6 +184,7 @@ impl Assets {
             Asset::Chain => &self.chain,
             Asset::Overlay => &self.overlay,
             Asset::KernelPackage => &self.kernel_package,
+            Asset::Ramdisk => &self.ramdisk,
         }
     }
 
@@ -126,6 +197,7 @@ impl Assets {
             Asset::Chain => &mut self.chain,
             Asset::Overlay => &mut self.overlay,
             Asset::KernelPackage => &mut self.kernel_package,
+            Asset::Ramdisk => &mut self.ramdisk,
         };
         *slot = state;
     }
@@ -167,6 +239,8 @@ impl Assets {
             for asset in WITH_BOARD {
                 self.set(asset, AssetState::NotStarted);
             }
+            // (The ramdisk route's files are the board's too.)
+            self.set(Asset::Ramdisk, AssetState::NotStarted);
         }
         self.board = Some(board.to_owned());
         other
@@ -181,7 +255,7 @@ impl Assets {
     }
 }
 
-pub const ALL: [Asset; 7] = [
+pub const ALL: [Asset; 8] = [
     Asset::RootImage,
     Asset::PlatformLayer,
     Asset::Firmware,
@@ -189,6 +263,7 @@ pub const ALL: [Asset; 7] = [
     Asset::Chain,
     Asset::Overlay,
     Asset::KernelPackage,
+    Asset::Ramdisk,
 ];
 pub const AT_START: [Asset; 1] = [Asset::RootImage];
 /// What comes from the system's release and its channel: its root and its
