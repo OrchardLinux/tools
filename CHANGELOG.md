@@ -68,8 +68,7 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   is asked again right away, with the way taken last lit, and either answer
   is the way that is taken: through recovery after the buttons, the buttons
   after recovery. The same after a split and after a start that didn't
-  work. `--demo=missed` (`install`, `launch`, `resize`; `dfu enter
-  --demo=back`) and `--demo=retry` (`install`, `launch`, `resize`) show it.
+  work.
 - Where the install system can't read the device's storage (an iPhone 4s),
   the run no longer ends with "Something went wrong while writing it": the
   storage question comes back with only the disk file to take, and the
@@ -104,9 +103,6 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   in the middle is looked at again from its own record, and other devices
   have to be unplugged only where the start would take any. The ways with
   an app, a script, `--json`, `--list` and `--from-proxy` work as before.
-- `orchard launch --demo` (`start`, `choose`, `nothing`, `again`) and
-  `orchard resize --demo` (`ramdisk`, `snapshot`, `linux`, `full`,
-  `interrupted`) go through them with a pretend device.
 - The storage screen names a partition after iOS or iPadOS as the system it
   holds (Omarchy A, with its boot partition counted in), and a resize says
   when it removed the system snapshot.
@@ -156,8 +152,7 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard dfu enter` goes step by step in the look of `orchard resize`. From
   a running Linux it asks for the system's password and restarts it into
   recovery mode, where it used to give up; when the system doesn't answer over
-  USB it says so and lets you replug the cable and try again. `--demo` goes
-  through it with a pretend device.
+  USB it says so and lets you replug the cable and try again.
 - `orchard dfu enter`, `resize` and `install` ask you to unlock a locked iPhone
   or iPad and go on once it is, instead of waiting without a word. After some
   minutes locked, a Mac stops talking to the device: orchard then reconnects

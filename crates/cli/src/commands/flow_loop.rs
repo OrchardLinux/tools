@@ -1140,6 +1140,7 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         }
         if let Some(case) = args.demo {
             // A demo is on: nothing real is touched from here.
+            #[cfg(debug_assertions)]
             orchard_runtime::demo::seal();
             demo_launch(case);
         }
@@ -1209,6 +1210,7 @@ fn signs_in(global: &crate::args::Global) -> bool {
 /// The scripted device of `dfu enter`'s case, set before its driver starts.
 fn demo_dfu(case: crate::args::DemoDfu) {
     // A demo is on: nothing real is touched from here.
+    #[cfg(debug_assertions)]
     orchard_runtime::demo::seal();
     use crate::args::DemoDfu::*;
     let set = |name: &str, value: &str| std::env::set_var(name, value);
