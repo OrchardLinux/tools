@@ -1359,9 +1359,13 @@ fn the_account_given_survives_a_start_that_did_not_work() {
     let (flow, _) = step(app, flow, Event::EditAccount(account()));
     let (flow, _) = step(app, flow, Event::ChainFailed("palera1n did not finish".into()));
     assert!(matches!(flow.state, State::DfuAgain { why: Again::Retry, .. }), "{:?}", flow.state);
-    // Off USB and back in DFU mode, as a round goes.
+    // Off USB and back in DFU mode: that can be the same, spent DFU
+    // session enumerating anew, so nothing starts by itself (2026-12-31).
+    // Start (Try again) does.
     let (flow, _) = step(app, flow, Event::Detached { id: ipad6().id });
     let (flow, effects) = step(app, flow, dfu(ipad6()));
+    assert!(effects.is_empty() && matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Dfu), .. }), "{effects:?}");
+    let (flow, effects) = step(app, flow, Event::Continue);
     assert_eq!(effects, vec![Effect::BootInstallEnv(ipad6().id)]);
     assert!(matches!(&flow.state, State::CreateAccount { account: a, env: None, .. } if *a == account()), "{:?}", flow.state);
     let (flow, _) = step(app, flow, Event::EnvReady { layout: installed_layout() });
@@ -1899,8 +1903,11 @@ fn the_launchers_failed_start_is_the_installers() {
     // DFU mode again, with palera1n's reason, as in the installer (3.1r).
     assert!(matches!(flow.state, State::DfuAgain { why: Again::Retry, .. }), "{:?}", flow.state);
     assert_eq!(flow.start_problem.as_deref(), Some("palera1n: Unable to perform checkm8"));
-    // Back in DFU mode: the launcher's route again (m1n1, the systems).
+    // Seen in DFU mode again, nothing starts by itself (it may be the
+    // same DFU session); Start: the launcher's route again (m1n1, the systems).
     let (flow, effects) = step(app, flow, dfu(ipad6()));
+    assert!(matches!(flow.state, State::DfuAgain { .. }) && effects.is_empty(), "{effects:?}");
+    let (flow, effects) = step(app, flow, Event::Continue);
     assert!(matches!(flow.state, State::Launching { .. }) && matches!(effects[..], [Effect::ListEntries(_)]), "{effects:?}");
     // m1n1 failing to start the entry goes the same way.
     let mut flow = flow;

@@ -29,6 +29,8 @@ mod review_tests;
 mod storage_tests;
 #[cfg(test)]
 mod picker_tests;
+#[cfg(test)]
+mod start_tests;
 
 /// Which app runs the flow. They share Connect; the installer prepares and
 /// installs, the launcher lists and starts.
@@ -1288,6 +1290,10 @@ pub enum Event {
     /// ([`Effect::UseDiskFile`]), and the storage as it is is asked no more.
     /// Taken only where [`Flow::storage_choices`] offers it.
     UseDiskFile,
+    /// This device runs its own iOS, not Apple's restore ramdisk (both list
+    /// alike on USB, and only the runtime tells them apart). While the
+    /// ramdisk is being started on it, that start has failed.
+    RunsIos(DeviceId),
     /// The Storage question's "Erase" on a device whose own system the
     /// install takes anyway ([`takes_own_system`]): the answer to the
     /// question, and no approval. What is erased is asked with its word
@@ -1794,6 +1800,18 @@ pub struct Flow {
     /// ([`Event::StorageUnreadable`]): the Storage question greys every row
     /// that needs it, for as long as the run knows this device.
     pub storage_unreadable: Option<DeviceId>,
+    /// The device whose start failed while it was in DFU mode
+    /// ([`Event::ChainFailed`]): the DFU session the start used is spent.
+    /// Seen in DFU mode again, it may only have enumerated anew in that
+    /// same session (the exploit's resets do that), so nothing starts by
+    /// itself: the round waits for the person. Over once they act on the
+    /// round, or the device is seen in any other mode.
+    pub dfu_spent: Option<DeviceId>,
+    /// The way into DFU mode the person took last in this run was the
+    /// buttons alone (true), not the guided one through recovery mode: what
+    /// the question about the way stands at when it is asked again (a try
+    /// that missed, the next round, a start that failed).
+    pub last_by_hand: bool,
     /// The board of a device the install takes whole for which the Storage
     /// question was answered with that ([`Event::TakeDevice`]): not asked
     /// again in this run.
@@ -2885,7 +2903,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, storage_unreadable: None, storage_taken: None, open_held: None, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, linux_restart_sent: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, devices_waited: false, running: Vec::new(), beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, after_system_for: None, disk_started: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, storage_unreadable: None, dfu_spent: None, last_by_hand: false, storage_taken: None, open_held: None, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, linux_restart_sent: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, devices_waited: false, running: Vec::new(), beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, after_system_for: None, disk_started: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -3867,6 +3885,10 @@ fn step_inner(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Ok(done) => return done,
         Err(back) => back,
     };
+    let (flow, event) = match failed_starts(app, flow, event) {
+        Ok(done) => return done,
+        Err(back) => back,
+    };
     let (mut flow, event) = match storage_events(app, flow, event) {
         Ok(done) => return done,
         Err(back) => back,
@@ -3887,6 +3909,78 @@ fn step_inner(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             step(chosen, flow, Event::SplitFinished { ok: false })
         }
         other => step_arms(app, flow, other),
+    }
+}
+
+/// A start that failed is never started again by the device alone
+/// (2026-12-31, an iPad Air: gaster gave up, the iPad enumerated anew in the
+/// same DFU session 0.3 s later, and the ramdisk was started a second time
+/// with nobody asked). Err: not decided here, handed back.
+///
+/// - After a failed start ([`Flow::dfu_spent`]) the device seen in DFU or
+///   pwned DFU mode again is noted where it is, and the round waits: Start
+///   ("Try again") is the person's.
+/// - The device runs its own iOS while the ramdisk is being started on it
+///   ([`Event::RunsIos`]): that start has failed, said at once (the tool
+///   that still runs for it is stopped by the runtime as the start is left).
+fn failed_starts(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (Flow, Event)> {
+    match event {
+        Event::Attached { device, mode: mode @ (UsbMode::Dfu | UsbMode::PwnedDfu) } if flow.dfu_spent.as_ref() == Some(&device.id) => {
+            let State::DfuAgain { device: known, why, again, by_hand, recovery: None, .. } = flow.state.clone() else {
+                return Err((flow, Event::Attached { device, mode }));
+            };
+            if known.id != device.id {
+                return Err((flow, Event::Attached { device, mode }));
+            }
+            flow.at = Some((device.id.clone(), mode));
+            flow.state = State::DfuAgain { device: carried(&known, device), why, seen: Some(mode), recovery: None, again, awaits_start: false, by_hand, started: false };
+            Ok((flow, Vec::new()))
+        }
+        // Back in its own system in the middle of a round, for a program
+        // that asks which way (the command line): that try missed, by
+        // whichever way it was, and the way is the person's to choose
+        // again, not the buttons' run once more by itself.
+        Event::Attached { ref device, mode: UsbMode::Normal } if flow.options.wait_for_start && matches!(&flow.state, State::DfuAgain { device: known, recovery: None, .. } if known.id == device.id) => {
+            let State::DfuAgain { device: known, why, seen, again, by_hand, .. } = flow.state.clone() else { unreachable!("checked") };
+            flow.dfu_spent = None;
+            if by_hand && seen != Some(UsbMode::Normal) && recovery::way(known.sequence) == recovery::Way::Buttons {
+                flow.last_by_hand = true;
+                flow.options.skip_recovery = false;
+                flow.at = Some((device.id.clone(), UsbMode::Normal));
+                flow.state = State::DfuAgain { device: carried(&known, device.clone()), why, seen: Some(UsbMode::Normal), recovery: None, again: true, awaits_start: true, by_hand: false, started: false };
+                return Ok((flow, Vec::new()));
+            }
+            if !by_hand && (again || seen == Some(UsbMode::Recovery)) {
+                flow.last_by_hand = false;
+            }
+            Err((flow, event))
+        }
+        // Start on a round that waits for it: the way as it is chosen now
+        // is the one taken (`Flow::last_by_hand`).
+        Event::Continue if matches!(flow.state, State::DfuAgain { recovery: None, awaits_start: true, .. }) => {
+            flow.last_by_hand = flow.options.skip_recovery;
+            flow.dfu_spent = None;
+            Err((flow, event))
+        }
+        // Seen in another mode: whatever DFU session comes next is new.
+        Event::Attached { ref device, .. } if flow.dfu_spent.as_ref() == Some(&device.id) => {
+            flow.dfu_spent = None;
+            Err((flow, event))
+        }
+        // The person acts on the round: what comes of it is theirs.
+        Event::Continue | Event::Retry | Event::SetOptions(_) | Event::OptionsDone | Event::Cancel if flow.dfu_spent.is_some() => {
+            flow.dfu_spent = None;
+            Err((flow, event))
+        }
+        Event::RunsIos(id) => {
+            let starting = matches!(&flow.state, State::WaitingForIpados { device, .. } if device.id == id) && flow.helper() == Some(Helper::Ramdisk);
+            if !starting {
+                return Ok((flow, Vec::new()));
+            }
+            flow.at = Some((id, UsbMode::Normal));
+            Ok(step(flow.app_for(app), flow, Event::ChainFailed("it restarted normally instead".into())))
+        }
+        other => Err((flow, other)),
     }
 }
 
@@ -4490,6 +4584,11 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 || (app == App::Launcher && matches!(flow.state, State::Launching { .. } | State::Starting { .. })) =>
         {
             flow.start_problem = Some(reason.clone());
+            // The session it ran in is spent (`Flow::dfu_spent`).
+            // (Not where it is seen running something by now: DFU mode
+            // after that is entered anew.)
+            let elsewhere = flow.at.as_ref().is_some_and(|(_, mode)| !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu));
+            flow.dfu_spent = flow.state.device().filter(|_| !elsewhere).map(|device| device.id.clone());
         }
         Event::SplitChecked(check) => return split_checked(app, flow, check),
         // Found running iPadOS: Continue waits for what the iPad's copy of the
