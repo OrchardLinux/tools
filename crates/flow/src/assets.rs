@@ -88,7 +88,7 @@ impl Asset {
             Asset::RootImage => format!("Downloading {}", crate::system_name()),
             Asset::Firmware => crate::for_device("Downloading iPad firmware").to_owned(),
             Asset::PlatformLayer | Asset::KernelPackage => "Downloading the kernel".to_owned(),
-            Asset::Palera1n | Asset::Chain | Asset::Overlay | Asset::Ramdisk => crate::for_device("Downloading what starts your iPad").to_owned(),
+            Asset::Palera1n | Asset::Chain | Asset::Overlay | Asset::Ramdisk => "Downloading boot files".to_owned(),
         }
     }
 
@@ -104,7 +104,7 @@ impl Asset {
     pub fn what(self) -> String {
         match self {
             Asset::RootImage => format!("{} itself", crate::system_name()),
-            Asset::Palera1n => crate::for_device("the tool that starts your iPad").to_owned(),
+            Asset::Palera1n => "the boot files".to_owned(),
             _ => format!("part of {}", crate::system_name()),
         }
     }
