@@ -396,6 +396,12 @@ jobs:
           cargo build -p orchard-cli
           packaging/smoke-cli.sh target/debug/orchard
 
+      # What only a release build leaves out (the demos): code that needs it
+      # stops here, not in main's build.
+      - name: Check that the release build compiles
+        if: github.event_name == 'pull_request' && env.CODE == 'true' && matrix.name == 'Linux x86_64'
+        run: cargo check --release -p orchard-cli -p orchard-installer-app
+
       # A payload from nothing, as a new user's first build: the tool that
       # was just built, an empty cache and no data named, so orchard's newest
       # dev build is fetched and the kernel, m1n1 and tools are that dev build's.

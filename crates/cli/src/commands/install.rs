@@ -2806,6 +2806,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // A demo is sealed from its first line: nothing below it reaches USB,
     // usbmuxd or the network, whatever the other options ask for.
     if args.demo.is_some() {
+        #[cfg(debug_assertions)]
         orchard_runtime::demo::seal();
     }
     // The ramdisk route's programs from a folder: the run's driver reads
