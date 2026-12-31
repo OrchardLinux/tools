@@ -139,7 +139,9 @@ pub(crate) fn denied_for<T>(mut open: impl FnMut() -> Result<T, Fault>, wait: st
 }
 
 /// Opens a USB device, waiting the moment udev may still need (see [`denied_a_while`]).
+#[track_caller]
 pub(crate) fn open_device(info: &nusb::DeviceInfo) -> Result<nusb::Device, Fault> {
+    crate::guard::fault("opening a USB device")?;
     use nusb::MaybeFuture;
     denied_a_while(|| info.open().wait().map_err(Fault::from))
 }

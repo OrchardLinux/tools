@@ -157,7 +157,9 @@ pub fn check(socket: &Path, udid: &str, logs: &Path, watched: Watched) -> SplitC
         }
     } else {
         let (udid, logs) = (udid.to_owned(), logs.to_owned());
-        std::thread::spawn(move || drop(panics(Path::new(usbmux::SOCKET), &udid, &logs)));
+        std::thread::spawn(move || {
+            let _ = panics(Path::new(usbmux::SOCKET), &udid, &logs);
+        });
     }
     let verdict = judge(&seen);
     orchard_cache::note!(

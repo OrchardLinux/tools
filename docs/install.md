@@ -8,6 +8,77 @@ installs a distribution on the connected iPad or iPhone. It is the flow of
 Orchard's window (`orchard app`) on a terminal: it shows the same steps, asks the same
 questions, and takes an option where a script cannot answer.
 
+At a terminal every run goes step by step, on every device: the device, the
+system (where none is named; one the device can't run says why), the
+storage, DFU mode, the account, which is typed while the device starts, and
+the install. An option answers its question before it is asked. The sections
+below say what each step does. A run without a terminal asks nothing, and
+`--json` keeps its own text and events.
+
+The storage comes before DFU mode, so making room takes two rounds into DFU
+mode (the resize, then the install) and erasing iPadOS one. The question has
+the same four rows on every device and in every mode it is found in; a row
+that can't be taken on this device is greyed, and the first that can is lit:
+
+- **Split the storage**, the first install's way: iPadOS gives up space, with the code of [`orchard resize`](resize.md)
+  from the ramdisk, or with an app where the ramdisk doesn't start
+  ([The helper that resizes](#the-helper-that-resizes)). The run goes on with
+  the install by itself. Greyed where no helper fits the device or its iOS
+  (the 32-bit boards, an A12 or A13 outside iOS or with an iOS the app
+  doesn't cover).
+- **Erase iPadOS**: the system gets the whole storage
+  ([Erasing iPadOS](#erasing-ipados)). Greyed on the 32-bit boards. On a
+  Fire TV Stick or a Galaxy it is the one way onto the device, approved
+  with the typed word once the install system has read the storage.
+- **A disk file on this computer**: what `--disk` does
+  ([Into a disk file](#into-a-disk-file)); the device's own system stays as
+  it is. A file of that name that is there already is asked about. Greyed
+  for a system that brings its own kernel.
+- **Skip this step**, only for a device that has been set up before: into the
+  space that was split off then. It is asked once more, as nothing tells
+  before DFU mode whether there is any. Nothing is erased without another
+  question.
+
+Where the install system can't read the device's storage (an iPhone 4s,
+whose flash its kernel doesn't show), nothing was written and the same
+question comes back, with every row that needs that storage greyed: the disk
+file can be taken in the same run, with what was typed and downloaded. The
+install system that runs was started for the device's own storage, so the
+device goes into DFU mode once more for the one that takes the file. With
+`--yes`, `--split`, `--no-split` or without a terminal the run ends there
+instead, and says that nothing was written.
+
+A Fire TV Stick is asked before its case is opened, so that a disk file is
+known before its install system starts; one found in download mode starts at
+once and is asked on its install system.
+
+Where the disk is shown as bars (a running Orchard system, or the storage as
+the install system read it), the same ways are keys under it, always in the
+same order: Enter install, r resize, e erase, d disk file, Esc cancel. One
+that can't be taken there is greyed.
+
+A device that runs an Orchard system lists its partitions over SSH, and the
+step shows the whole disk at once: iPadOS, the boot partition, the new system
+and every other system, each with whether it stays, is new or will be erased.
+iPadOS doesn't say how the disk is split, so nothing is said about it there.
+What counts is the disk as the install system reads it:
+it is compared with what you approved, and where it differs you are asked
+again. Only what is really replaced is erased, after typing `erase`. The
+system is downloaded while you put the device into DFU mode.
+
+In a development build `--demo` goes through the steps with a pretend device
+and touches nothing on USB: `--demo=fresh` (the default), `--demo=existing`
+(a running Debian that is replaced), `--demo=several` (two systems, one
+stays), `--demo=shrink` (no room), `--demo=erase` (no room, iPadOS is erased),
+`--demo=retry` (the first start fails), `--demo=lost` (it doesn't come back on
+USB until its plug is put in again), `--demo=phone32` (an iPhone 5, from
+its own iOS: the rows it can't take are greyed), `--demo=unreadable` (an
+iPhone 4s whose storage can't be read, and a disk file instead),
+`--demo=firetv` (a Fire TV Stick), or a system that sets no
+account (`--demo=no-account`), lets this computer in by USB debugging
+(`--demo=usb-debugging`), brings its own kernel (`--demo=own-kernel`) or all
+three, as an Android image does (`--demo=android`).
+
 What it prints fits the terminal's width, as it is at that moment (`COLUMNS`
 where it is set, else the terminal's own): long lines are wrapped between
 words under their indent, the storage's bars get shorter or put their
@@ -21,7 +92,7 @@ nothing is wrapped or cut.
 
 | SOURCE | Is |
 | --- | --- |
-| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them; a name it had before, its `formerly`, still finds it): its first channel, or `--channel stable\|edge` (asked where it has both); stable is its latest release, edge its newest build of main (called dev by systems that name it so; either name works). The channel names the orchard the device gets |
+| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them; a name it had before, its `formerly`, still finds it): its first channel, or `--channel NAME` (asked where it has several). A system names its channels as it likes; the list says what is behind each, its latest release or its newest build of main, and may give it a title and a description, shown as they are (`edge` and `dev` stand in for each other). The channel names the orchard the device gets |
 | an `https://` URL | a release index, or one release's manifest |
 | a file | the same, with the files it names read from beside it |
 | nothing, in a distribution checkout | the release its last `orchard build` made |
@@ -61,19 +132,47 @@ the release. Each file is checked before it is used.
 3. **DFU mode.** To start the install system, the device goes into DFU
    mode: put it there with its buttons, or press Enter and orchard restarts
    it into recovery mode and guides it from there ([DFU mode](#dfu-mode)).
-4. **Erasing.** Partitions after iPadOS are erased. They are listed, and the
-   run goes on after a typed `yes`, or with `--yes`.
+4. **Erasing.** The system that is replaced is erased, and no other. A
+   resize erases every partition after iPadOS. What goes is listed, and the
+   run goes on after a typed `erase`, or with `--yes`.
 5. **The account.** The user's password (8 characters or more) and the lock
    screen PIN (6 digits) are asked twice each, or read from
    `--password-file FILE` and `--pin-file FILE` (`-`: the next line of
    stdin, password first). `--ssh` lets this computer sign in over SSH with
    its keys, and remembers the user for `orchard shell`
-   ([remote.md](remote.md)); `--no-ssh` doesn't and doesn't ask.
+   ([remote.md](remote.md)); `--no-ssh` doesn't and doesn't ask. A system
+   that has no account for the installer to set (its release says
+   `account = false`: Android asks its owner on the device) is asked none of
+   this. Where the system's way in is USB debugging (`access = "adb"`),
+   `--usb-debugging` allows that from this computer, with its adb key
+   (`~/.android/adbkey`, made if adb hasn't yet); `--ssh` means the same
+   there, and `--no-ssh` doesn't allow it and doesn't ask. For a system
+   whose way in is SSH, `--usb-debugging` is refused with the way it has.
 6. **Writing.** The system is written and finished on the device, which then
-   starts it.
+   starts it. A system that brings its own kernel (`base = "none"`) is
+   installed and not started: the device restarts, and `orchard launch`
+   starts the system. It can't be installed into a disk file (`--disk`).
+   A release with any of these keys (`boards`, `base = "none"`,
+   `account = false`, `access`) says `schema = 3`; one that says them under
+   schema 2 is refused.
 
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.
+
+## Erasing iPadOS
+
+Where a device starts by the ibss route, its own system can be erased for
+the new one, at a terminal: "Erase iPadOS" at the storage, also when there is
+no room beside it. Every 64-bit device the installer starts that way offers
+it; the 32-bit boards don't. `--yes` never answers it.
+
+- iPadOS, your apps and your data go, and every other partition. Back up
+  first. To get iPadOS back, restore the device with Finder or Apple Devices.
+- After a restart the device comes up in recovery mode; `orchard launch`
+  starts the system from there.
+- Touch ID on an A8 to A10 device with a home button needs that device's own
+  calibration (`FSCl.bin`). Save it first: only restoring iPadOS brings it
+  back (orchard's `docs/remove-ios.md`).
 
 ## Into a disk file
 
@@ -98,7 +197,9 @@ into iPadOS.
   install on the device; its boot partition says which device and system
   it was made for (`orchard/disk.json`).
 
-`--disk` takes the place of `--split` and `--no-split`.
+`--disk` takes the place of `--split` and `--no-split`. At a terminal the
+storage question offers the same as "A disk file on this computer", with
+Orchard's own name for the file.
 
 ## Without a terminal
 
@@ -135,12 +236,21 @@ orchard --json install NAME --yes --no-ssh \
 - **A device that needs a board of its own to start** (iPhone XR and the
   other A12 devices): the run says so, and later waits for the
   device in pwned DFU mode, which you bring it into with that board.
-- **More than one iPhone or iPad is connected**: nothing goes on until only
-  one is. `--ecid` or `--location` names the one a run is for, and
+- **More than one iPhone or iPad is connected**: at a terminal the run asks
+  once which one ("Device"), with what each runs. It says "Reading the
+  connected devices" until each has said which one it is, for six seconds
+  at most; one that stays silent (locked, not trusted) is listed greyed.
+  The other devices can stay plugged in: only a start that takes the first
+  device it finds (palera1n, checkra1n as the start, the ramdisk through
+  Pongo) asks for them to be unplugged, at that moment and by name. A
+  device plugged in later never takes the run from the one it is for.
+  Without a terminal nothing goes on until only one is connected.
+  `--ecid` or `--location` names the one a run is for, and
   `--device BOARD` the attached device of that board (`orchard install
   --disk --device tank`: the Fire TV Stick, whatever else is connected);
-  then no other is found or started, but two connected still stop it
+  then no other is found or started
   ([devices.md](devices.md#one-device-for-install-and-launch)).
+  `--demo=devices` plays two devices.
 - **Another orchard works on the device**: it is shown as in use, and the
   run goes on when that has finished ([devices.md](devices.md#session)).
 - `--wait SECONDS` ends the run with exit status 3 when no device shows up

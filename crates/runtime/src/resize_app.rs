@@ -96,6 +96,7 @@ fn tag_of(location: &str) -> Option<String> {
 /// release publishes beside it (`ResizeAPFS-<tag>.zip` and `.zip.sha256`).
 fn newest() -> Result<(String, Receipt)> {
     let network = |e: ureq::Error| Error::new(Code::Network, e.to_string()).context(LATEST);
+    orchard_cache::guard::refuse(&format!("reading {LATEST}"))?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .max_redirects(0)

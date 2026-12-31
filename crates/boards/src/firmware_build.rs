@@ -68,6 +68,19 @@ pub fn build(
     build_with_device(data, cache, name, out, request, None)
 }
 
+/// [`build`], telling `heard` how many of how many parts of a peripheral
+/// build are done.
+pub fn build_heard(
+    data: &Path,
+    cache: Option<&Path>,
+    name: &str,
+    out: &Path,
+    request: &Request<'_>,
+    heard: &mut dyn FnMut(usize, usize),
+) -> Result<Built> {
+    build_any(data, cache, name, out, request, None, heard)
+}
+
 /// A connected device that decrypts the keybags a boot-firmware build lacks.
 /// The device side implements it; this crate never opens USB.
 pub trait KeyDevice {
@@ -92,6 +105,18 @@ pub fn build_with_device(
     out: &Path,
     request: &Request<'_>,
     device: Option<&mut dyn KeyDevice>,
+) -> Result<Built> {
+    build_any(data, cache, name, out, request, device, &mut |_, _| ())
+}
+
+fn build_any(
+    data: &Path,
+    cache: Option<&Path>,
+    name: &str,
+    out: &Path,
+    request: &Request<'_>,
+    device: Option<&mut dyn KeyDevice>,
+    heard: &mut dyn FnMut(usize, usize),
 ) -> Result<Built> {
     if device.is_some() && matches!(request, Request::Peripheral { .. }) {
         return Err(Error::new(
@@ -156,7 +181,7 @@ pub fn build_with_device(
                 ));
             }
             let store = Store::open(cache)?;
-            report.written = plan.build(&mut Inputs::new(&store, &board, &recipe), out)?;
+            report.written = plan.build_heard(&mut Inputs::new(&store, &board, &recipe), out, heard)?;
             report.pending = plan.pending.iter().map(|s| s.to_string()).collect();
             report.unsupported = plan
                 .unsupported

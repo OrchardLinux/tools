@@ -22,7 +22,7 @@ takes the files for this computer from the latest release, checks them
 against the published checksums, and replaces an older install in one step.
 What the earlier installers left (`Orchard Installer.app`, a stamped
 `Install <system>.app`, `orchard-launcher`) is removed. `--system NAME
-[--channel stable|edge]` then installs that system: in the window, or with
+[--channel NAME]` then installs that system: in the window, or with
 `--cli` in the terminal (`orchard install NAME`); a distribution's own
 install.sh passes it. On
 Linux it then runs `orchard setup --ask`: what installing on a device

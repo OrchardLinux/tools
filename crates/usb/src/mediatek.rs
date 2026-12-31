@@ -408,7 +408,9 @@ mod linux {
         position: usize,
     }
 
+    #[track_caller]
     pub(super) fn open(device: &Device) -> Result<(Stream, Port), Fault> {
+        crate::guard::fault("opening a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|info| crate::Mode::from_ids(info.vendor_id(), info.product_id()) == Some(device.mode) && location(info) == device.location)

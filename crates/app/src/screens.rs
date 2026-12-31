@@ -1294,7 +1294,7 @@ fn screen_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context<I
     }
     // Other Apple devices on USB: nothing goes on until they're gone.
     if installer.flow.refusing() {
-        let rows: Vec<(String, String)> = installer.flow.others.iter().map(|o| (o.name.clone(), o.mode.clone())).collect();
+        let rows: Vec<(String, String)> = installer.flow.in_the_way().iter().map(|o| (o.name.clone(), o.mode.clone())).collect();
         return several(&rows, installer.app, installer.flow.in_use(), installer.started.elapsed().as_secs_f32()).into_any_element();
     }
     if let Some(screen) = crate::one_app::text_column(installer, cx) {

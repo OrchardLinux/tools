@@ -103,22 +103,23 @@ fn holders_of(node: &Path, proc: &Path, own: u32) -> Vec<(u32, String)> {
 /// id `wanted` open, leaving out process `own`.
 fn holders_in(registry: &str, wanted: u64, own: u32) -> Vec<(u32, String)> {
     let mut found = Vec::new();
-    // Each device starts at the left edge; what has it open is below it.
-    let mut here = false;
-    let mut located = false;
+    // The devices this line is in, outermost first: how far in each starts,
+    // and whether it is the wanted one, once its location was read. What has
+    // a device open is below it, and so is every device behind a hub.
+    let mut within: Vec<(usize, Option<bool>)> = Vec::new();
     for line in registry.lines() {
-        if line.starts_with("+-o ") {
-            here = false;
-            located = false;
+        if let Some(depth) = line.find("+-o ") {
+            within.retain(|(outer, _)| *outer < depth);
+            if depth == 0 || line.contains("<class IOUSBHostDevice,") {
+                within.push((depth, None));
+            }
             continue;
         }
         let value = |key: &str| line.split_once(key).map(|(_, v)| v.trim().trim_start_matches('=').trim().trim_matches('"').to_owned());
-        if !located {
-            if let Some(id) = value("\"locationID\"") {
-                located = true;
-                here = id.parse() == Ok(wanted);
-            }
+        if let Some((_, wants @ None)) = within.last_mut() {
+            *wants = value("\"locationID\"").map(|id| id.parse() == Ok(wanted));
         }
+        let here = matches!(within.last(), Some((_, Some(true))));
         if let Some(creator) = value("\"IOUserClientCreator\"").filter(|_| here) {
             // "pid 4683, Brave Browser"
             if let Some((pid, name)) = creator.strip_prefix("pid ").and_then(|c| c.split_once(", ")) {
@@ -144,6 +145,15 @@ mod tests {
         assert_eq!(holders_in(registry, 0x2100000, 77), vec![(4683, "Brave Browser".to_owned())]);
         assert_eq!(holders_in(registry, 0x1100000, 77), vec![(5, "Other".to_owned())]);
         assert!(holders_in(registry, 0x3300000, 77).is_empty());
+    }
+
+    /// macOS lists a device behind a hub below the hub, not at the left edge.
+    #[test]
+    fn a_device_behind_a_hub_is_found_too() {
+        let registry = "+-o USB2.0 Hub@01100000  <class IOUSBHostDevice, id 0x1>\n  | {\n  |   \"locationID\" = 17825792\n  | }\n  +-o AppleUSB20Hub@01100000  <class AppleUSB20Hub, id 0x2>\n  | +-o AppleUSB20HubPort@01130000  <class AppleUSB20HubPort, id 0x3>\n  | | |   \"locationID\" = 18022400\n  | | +-o iPad@01130000  <class IOUSBHostDevice, id 0x4>\n  | |   |   \"locationID\" = 18022400\n  | |   +-o ChatGPT  <class AppleUSBHostDeviceUserClient, id 0x5>\n  | |         \"IOUserClientCreator\" = \"pid 87611, ChatGPT\"\n  +-o Other  <class AppleUSBHostDeviceUserClient, id 0x6>\n        \"IOUserClientCreator\" = \"pid 5, Other\"\n";
+        assert_eq!(holders_in(registry, 0x1130000, 77), vec![(87611, "ChatGPT".to_owned())]);
+        // The hub's own, listed after the device behind it.
+        assert_eq!(holders_in(registry, 0x1100000, 77), vec![(5, "Other".to_owned())]);
     }
 
     #[test]

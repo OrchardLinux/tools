@@ -112,13 +112,104 @@ pub struct Options {
     /// A device waiting in m1n1's proxy is installed from there: the
     /// install system goes through the proxy, with no boot route and no
     /// DFU round. The command line only for now (the installer app asks
-    /// for a restart there); not a choice in the Options either.
+    /// for a restart there); not a choice in the Options either. (The
+    /// launcher's side of the proxy is [`Options::leaves_proxy`].)
     pub from_proxy: bool,
+    /// The run only makes room (`orchard resize`): no system is installed.
+    /// The split has no least size for one and no "Use the whole iPad",
+    /// nothing skips it, and once it is done the device restarts into its
+    /// own system and the run ends. The program's, not a choice in the
+    /// Options; SetOptions keeps it.
+    pub only_room: bool,
+    /// A running Linux of ours that wants its user's password before it
+    /// restarts into recovery mode is asked for it in the flow
+    /// (`Flow::linux_password`), and one that refuses leaves the round to
+    /// the buttons. Off, such a restart just fails with its reason, as it
+    /// did. The program's (the command line asks); SetOptions keeps it.
+    pub asks_linux_password: bool,
+    /// The helper taken when none is chosen is the first of
+    /// [`helper_choices`], also where the data marks it as taken only by
+    /// name (the ramdisk route): what the command line recommends. Off, the
+    /// data's default ([`default_helper`]), as the window has it. The
+    /// program's; SetOptions keeps it.
+    pub recommend_named: bool,
+    /// On the A11, Continue towards palera1n's or the ramdisk's start of
+    /// the helper asks first whether a passcode was set since the last
+    /// restore (`Flow::confirming_a11`, [`crate::Event::ConfirmA11`]): the
+    /// phone doesn't tell, and its iOS may not start again where one was.
+    /// The program's (the command line asks); SetOptions keeps it.
+    pub asks_passcode_history: bool,
+    /// The storage is settled before the device leaves its system (the
+    /// command line): Found offers erasing the device's own system
+    /// ([`FoundView::can_erase`]), a running Linux of ours has its storage
+    /// read (`Flow::storage`), and what was agreed there is held against
+    /// what the install system reads (`Flow::agreed`). Off, nothing is
+    /// agreed before the install system (the window). The program's;
+    /// SetOptions keeps it.
+    pub settles_storage: bool,
+    /// Quit on a round's screen with the device in recovery mode restarts
+    /// it into its own system first ([`crate::Effect::RestartFromRecovery`]):
+    /// the command line, whose run ends there. Off, Quit leaves it as it
+    /// is (the window). The program's; SetOptions keeps it.
+    pub leaves_recovery: bool,
+    /// A device in iOS that doesn't say which one it is (locked when it
+    /// was plugged in) and that this computer's usbmuxd gave up on is
+    /// reconnected by software, so that nobody has to unplug it
+    /// (`Flow::silent`, [`crate::Effect::Reconnect`]), and the person is
+    /// asked to unlock it, or to replug it where that didn't bring it
+    /// back. Off, such a device is only said not to respond, as in the
+    /// window. The program's; SetOptions keeps it.
+    pub reconnects: bool,
+    /// The program has a picker for several devices ("Device", the command
+    /// line): the flow settles on none while another device on USB has
+    /// yet to say which one it is ([`crate::Flow::reading_devices`]), asks
+    /// once with every device in it, and a device plugged in after one was
+    /// settled on never takes the run from it. Off, several devices are
+    /// the screen that asks to unplug all but one (the window). The
+    /// program's; SetOptions keeps it.
+    pub picks_device: bool,
+    /// The launcher's run is at home in m1n1's proxy. A device found
+    /// waiting there (an earlier start ended in it) has its entries read
+    /// through the m1n1 that runs, in place of a restart by hand. And
+    /// Quit where m1n1 holds the device in its proxy with the entries
+    /// listed, or with nothing to start ("Choose what to start", "Nothing
+    /// installed"), restarts it into its own system first
+    /// ([`crate::Effect::LeaveProxy`]): the command line, whose run ends
+    /// there. Off, Quit leaves it as it is (the window). The program's;
+    /// SetOptions keeps it.
+    pub leaves_proxy: bool,
+    /// A file fetched ahead that fails while no step waits for it says
+    /// nothing: it is fetched again once a step does wait for it, and only
+    /// a failure then is the person's (`Flow::waited_failure`). The command
+    /// line, whose run an error ends. Off, every failed file shows at once
+    /// with Try again (`Flow::failed_asset`, the window); the ramdisk
+    /// route's files are quiet in every program. The program's; SetOptions
+    /// keeps it.
+    pub quiet_fetches: bool,
+}
+
+impl Options {
+    /// What is the program's and no choice in the Options, taken over from
+    /// `before`: how it asks, what it starts from and what it is for.
+    pub fn keep_program(&mut self, before: &Options) {
+        self.wait_for_start = before.wait_for_start;
+        self.from_proxy = before.from_proxy;
+        self.only_room = before.only_room;
+        self.asks_linux_password = before.asks_linux_password;
+        self.recommend_named = before.recommend_named;
+        self.asks_passcode_history = before.asks_passcode_history;
+        self.settles_storage = before.settles_storage;
+        self.leaves_recovery = before.leaves_recovery;
+        self.reconnects = before.reconnects;
+        self.picks_device = before.picks_device;
+        self.leaves_proxy = before.leaves_proxy;
+        self.quiet_fetches = before.quiet_fetches;
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false, reconnects: false, picks_device: false, leaves_proxy: false, quiet_fetches: false }
     }
 }
 
@@ -226,11 +317,53 @@ pub fn default_helper(device: &Device) -> Option<Helper> {
     fits(Fit::Yes).or_else(|| fits(Fit::Later))
 }
 
+/// The helpers that can make room on `device`, the recommended one first:
+/// the ramdisk route wherever it fits, except on the A11, where the data's
+/// default goes first ([`default_helper`]) and the ramdisk route is offered
+/// last though the data doesn't list it there (it asks about the passcode
+/// before it starts, [`Options::asks_passcode_history`]). The others follow
+/// in the data's order. `runs`: the device's own system runs; an app
+/// (Dopamine, Amethyst) is put on a running iOS only.
+pub fn helper_choices(device: &Device, runs: bool) -> Vec<Helper> {
+    let mut fitting: Vec<Helper> = device.routes.access.iter().map(|a| a.helper).filter(|h| helper_fit(device, *h) != Fit::No).collect();
+    if device.a11 && !fitting.contains(&Helper::Ramdisk) {
+        fitting.push(Helper::Ramdisk);
+    }
+    let first = match fitting.contains(&Helper::Ramdisk) && !device.a11 {
+        true => Some(Helper::Ramdisk),
+        false => default_helper(device),
+    };
+    if let Some(default) = first.filter(|d| fitting.contains(d)) {
+        fitting.retain(|h| *h != default);
+        fitting.insert(0, default);
+    }
+    if !runs {
+        fitting.retain(|h| !h.is_app());
+    }
+    fitting
+}
+
 /// Whether a passcode set on `device` prevents palera1n from starting the
 /// helper: on A11 (iPhone 8, 8 Plus, X) palera1n boots stock iOS while a
 /// passcode or Face ID / Touch ID is set (tools#129). No effect on other chips.
+/// The ramdisk route there is under the same condition: a program that
+/// asks about the passcode's history ([`Options::asks_passcode_history`])
+/// refuses it too while one is set.
 pub fn passcode_blocks_palera1n(options: &Options, device: &Device) -> bool {
-    device.a11 && device.passcode == Some(true) && helper(options, device) == Some(Helper::Palera1n)
+    let blocked = match helper(options, device) {
+        Some(Helper::Palera1n) => true,
+        Some(Helper::Ramdisk) => options.asks_passcode_history,
+        _ => false,
+    };
+    device.a11 && device.passcode == Some(true) && blocked
+}
+
+/// Whether the helper in effect starts on `device` only where no passcode
+/// was set since its last restore, which the device doesn't tell: palera1n
+/// and the ramdisk route on the A11. A program that asks
+/// ([`Options::asks_passcode_history`]) asks its owner before either starts.
+pub fn asks_passcode_history(options: &Options, device: &Device) -> bool {
+    options.asks_passcode_history && device.a11 && matches!(helper(options, device), Some(Helper::Palera1n | Helper::Ramdisk))
 }
 
 /// Plain guidance shown in both the CLI and the graphical installer when an
@@ -244,8 +377,15 @@ pub fn passcode_message(device: &Device) -> String {
     }
 }
 
-/// The helper a start of the split uses: the chosen one where it works.
+/// The helper a start of the split uses: the chosen one where it works,
+/// else the default. For a program that recommends by [`helper_choices`]
+/// ([`Options::recommend_named`]): any of those where chosen (the ramdisk
+/// route on the A11, which the data doesn't list there), else their first.
 pub fn helper(options: &Options, device: &Device) -> Option<Helper> {
+    if options.recommend_named {
+        let choices = helper_choices(device, true);
+        return options.helper.filter(|h| choices.contains(h)).or_else(|| choices.first().copied());
+    }
     options.helper.filter(|h| helper_fit(device, *h) != Fit::No).or_else(|| default_helper(device))
 }
 
@@ -345,6 +485,9 @@ pub struct FoundView {
     pub can_skip: bool,
     /// "Make room first", in pwned DFU mode.
     pub can_make_room: bool,
+    /// "Erase iPadOS": the device's own system goes for the new one, asked
+    /// here, before the device leaves it ([`Options::settles_storage`]).
+    pub can_erase: bool,
     pub options: Option<OptionsFor>,
 }
 
@@ -363,13 +506,30 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         can_continue: false,
         can_skip: false,
         can_make_room: false,
+        can_erase: false,
         options: None,
     };
     let acting = |next, kind| FoundView { next, can_continue: true, options: Some(kind), board_notice: board && mode != UsbMode::PwnedDfu, ..waiting(next) };
     if restart {
         return waiting(Next::RestartNormally);
     }
+    // The storage is settled before the device leaves its system: its own
+    // system can go for the new one where the board starts without it.
+    let settles = app == App::Installer && options.settles_storage && !options.stop_in_dfu;
+    let erase = settles && !options.only_room && whole_ipad(device) && !device.whole_device;
+    // A run that only makes room installs nothing: where Continue would
+    // install (pwned DFU mode, m1n1's proxy, kDFU from iOS), the device is
+    // restarted into its own system for the helper instead.
+    let room_only = app == App::Installer && options.only_room;
     match mode {
+        UsbMode::PwnedDfu | UsbMode::M1n1 if room_only => FoundView { can_make_room: mode == UsbMode::PwnedDfu || (options.from_proxy && !device.arm), ..waiting(Next::RestartNormally) },
+        UsbMode::Normal if room_only && kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => waiting(Next::VersionUnsupported),
+        // A running Linux of ours, for a program that settles the storage
+        // there and restarts it: make room (Continue), install on the
+        // storage as it lists it (Skip), or erase the device's own system.
+        UsbMode::Installed if settles && options.restart_linux => {
+            FoundView { can_continue: helper(options, device).is_some(), can_skip: !options.only_room, can_erase: erase, options: Some(OptionsFor::Helper), ..waiting(Next::LinuxSteps) }
+        }
         // `orchard dfu enter` restarts a RAM payload or an installed system
         // into recovery mode, with the button steps where that fails; so
         // does a launch of another entry (`orchard launch --entry`).
@@ -383,18 +543,23 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         // Waiting in m1n1's proxy: the install goes on from there, as from
         // pwned DFU mode (Options::from_proxy). A 64-bit board's only: the
         // 32-bit m1n1 starts Linux only from what is packed behind it.
-        UsbMode::M1n1 if app == App::Installer && options.from_proxy && !device.arm => FoundView { can_make_room: true, board_notice: false, ..acting(Next::Install, OptionsFor::Start) },
+        UsbMode::M1n1 if app == App::Installer && options.from_proxy && !device.arm => FoundView { can_make_room: true, can_erase: erase, board_notice: false, ..acting(Next::Install, OptionsFor::Start) },
+        // Waiting in m1n1's proxy, where an earlier start ended: the
+        // launcher reads what is installed from there and starts it.
+        UsbMode::M1n1 if app == App::Launcher && options.leaves_proxy && !options.stop_in_dfu => FoundView { board_notice: false, ..acting(Next::StartSystem, OptionsFor::Start) },
         UsbMode::Pongo | UsbMode::M1n1 => waiting(Next::RestartNormally),
         // Nothing of ours starts from plain DFU mode here.
         UsbMode::Dfu if needs_pwned => waiting(Next::RestartNormally),
         UsbMode::PwnedDfu if app == App::Launcher => acting(Next::StartSystem, OptionsFor::Start),
-        UsbMode::PwnedDfu => FoundView { can_make_room: true, ..acting(Next::Install, OptionsFor::Start) },
+        UsbMode::PwnedDfu => FoundView { can_make_room: true, can_erase: erase, ..acting(Next::Install, OptionsFor::Start) },
         _ if app == App::Launcher => acting(Next::StartSystem, OptionsFor::Start),
         // Its own iOS takes it into kDFU, and the install follows; making
         // room first is for a helper that works on it.
         UsbMode::Normal if kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => acting(Next::Install, OptionsFor::Start),
         mode => {
-            let Some(helper) = helper(options, device) else { return waiting(Next::VersionUnsupported) };
+            // Nothing makes room on it: it can still be installed on as it
+            // is, or with its own system erased, where the program asks.
+            let Some(helper) = helper(options, device) else { return FoundView { can_skip: settles && !options.only_room, can_erase: erase, ..waiting(Next::VersionUnsupported) } };
             if passcode_blocks_palera1n(options, device) {
                 return FoundView {
                     options: Some(OptionsFor::Helper),
@@ -407,12 +572,31 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
                 (UsbMode::Recovery, _) => Next::RoomGuided,
                 _ => Next::RoomFromDfu,
             };
-            FoundView { version_question: !exact && matches!(mode, UsbMode::Dfu | UsbMode::Recovery), can_skip: true, ..acting(next, OptionsFor::Helper) }
+            // Skipping leads into the install: not where the run only makes room.
+            FoundView { version_question: !exact && matches!(mode, UsbMode::Dfu | UsbMode::Recovery), can_skip: !options.only_room, can_erase: erase, ..acting(next, OptionsFor::Helper) }
         }
     }
 }
 
-/// One choice in a row of the Options.
+/// A row of the Storage question: the same four, in this order, on every
+/// device and in every mode ([`crate::Flow::storage_choices`]). One that
+/// can't be taken there is greyed where it stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// The device's own system gives up space.
+    Split,
+    /// The device's own system goes for the new one.
+    Erase,
+    /// A disk file on this computer: nothing on the device is written.
+    DiskFile,
+    /// The storage as it is: into the space split off before.
+    Skip,
+}
+
+/// The Storage question's rows, in their order.
+pub const STORAGE: [Storage; 4] = [Storage::Split, Storage::Erase, Storage::DiskFile, Storage::Skip];
+
+/// One choice in a row of the Options, or of the Storage question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Choice<T> {
     pub value: T,

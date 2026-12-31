@@ -105,6 +105,7 @@ struct Session {
 
 impl Session {
     fn open(tables: Vec<u8>, timeout: Duration) -> Result<Session> {
+        orchard_cache::guard::refuse("reading Samsung's firmware server")?;
         let config = ureq::Agent::config_builder()
             .timeout_resolve(Some(timeout))
             .timeout_connect(Some(timeout))

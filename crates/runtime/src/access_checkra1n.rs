@@ -218,6 +218,8 @@ fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
         std::thread::sleep(Duration::from_secs(1));
     }
     // 0.12.4: the build whose start brings its loader and SSH server.
+    // checkra1n is run from here, not through the host's tools: none in a demo.
+    orchard_device::host::refused_in_demo("checkra1n")?;
     let (pin, release) = crate::flags::checkra1n_jailbreak_pin().ok_or_else(|| Error::new(Code::NotFound, "checkra1n publishes no build for this computer"))?;
     let checkra1n = executor.palera1n(pin, release)?;
     let (log, log_path) = executor.log_file("checkra1n")?;

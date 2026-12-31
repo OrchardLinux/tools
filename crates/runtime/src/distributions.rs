@@ -1,12 +1,14 @@
 //! The systems the app offers: orchard's list (`distributions.toml`),
 //! published with every build of orchard, so a new system or channel
 //! reaches every app without a new app. Each system is a repository's
-//! GitHub releases: `stable` is its latest release, `dev` (or `edge`, as the
-//! system names it) the build its `dev` release names (latest.json), as
-//! orchard's own dev builds. One repository can hold several systems: an
-//! entry's `tags` is a tag prefix (`debian-v`), and its `stable` is then the
-//! newest published release whose tag starts with it; such an entry has no
-//! edge or dev channel (one is ignored). An entry's `formerly` lists ids
+//! GitHub releases, and names its channels as it likes: `from` says what is
+//! behind one, `"releases"` (its latest release) or `"main"` (the build its
+//! `dev` release names in latest.json, as orchard's own dev builds); `title`
+//! and `description` are shown as they are. Without `from`, `dev` and `edge`
+//! are main and every other name is releases. One repository can hold several
+//! systems: an entry's `tags` is a tag prefix (`debian-v`), and its latest
+//! release is then the newest published one whose tag starts with it; such
+//! an entry has no channel from main (one is ignored). An entry's `formerly` lists ids
 //! the system had before (`formerly = ["minimal-linux"]`): a link, a script
 //! or `orchard install NAME` that gives one still finds the system, and its
 //! current `id` is what is shown and recorded from then on. No id, current
@@ -24,6 +26,9 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How an index set from the list is written until it is read.
 const PREFIX: &str = "system:";
+/// Where a channel's build comes from, as the list says it.
+const MAIN: &str = "main";
+const RELEASES: &str = "releases";
 /// The most of a repository's release list read.
 const RELEASES_LIMIT: u64 = 8 << 20;
 
@@ -68,13 +73,25 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
                 a.iter()
                     .filter_map(toml::Value::as_table)
                     .filter_map(|c| {
-                        let channel = c.get("name").and_then(toml::Value::as_str).and_then(Channel::parse)?;
+                        let word = |key: &str| c.get(key).and_then(toml::Value::as_str).map(str::trim).filter(|w| !w.is_empty());
+                        let name = word("name")?;
+                        let newest = match c.get("from").map(toml::Value::as_str) {
+                            None => Channel::parse(name)?.is_newest(),
+                            Some(Some(MAIN)) => true,
+                            Some(Some(RELEASES)) => false,
+                            // From somewhere a newer app knows.
+                            Some(_) => return None,
+                        };
+                        let channel = Channel::new(name, newest)?;
                         let orchard = match c.get("orchard").and_then(toml::Value::as_str) {
                             None => Orchard::Dev,
                             Some(o) => Orchard::parse(o)?,
                         };
                         // A tag prefix names releases only: no newest build.
-                        (tags.is_none() || !channel.is_newest()).then_some(Offer { channel, orchard })
+                        (tags.is_none() || !newest).then(|| {
+                            let offer = Offer::new(channel, orchard);
+                            Offer { title: word("title").map_or(offer.title, str::to_owned), description: word("description").map(str::to_owned), ..offer }
+                        })
                     })
                     .collect()
             })
@@ -137,11 +154,12 @@ pub fn fetch(executor: &crate::exec::Executor) -> Result<Vec<Distribution>> {
 }
 
 /// The index of a system's channel, as the executor keeps it until the
-/// release is read ([`resolve`]).
+/// release is read ([`resolve`]): where it comes from, not what it is called.
 pub fn index_ref(repository: &str, tags: Option<&str>, channel: Channel) -> String {
+    let from = if channel.is_newest() { MAIN } else { RELEASES };
     match tags {
-        Some(tags) => format!("{PREFIX}{repository}@{tags}#{}", channel.name()),
-        None => format!("{PREFIX}{repository}#{}", channel.name()),
+        Some(tags) => format!("{PREFIX}{repository}@{tags}#{from}"),
+        None => format!("{PREFIX}{repository}#{from}"),
     }
 }
 
@@ -166,18 +184,18 @@ fn newest_tagged(list: &[u8], tags: &str) -> Result<Option<String>> {
 }
 
 /// Where an index is: a URL or file as given, or a system's channel looked
-/// up now (the dev channel names its newest build in latest.json).
+/// up now (the dev release names main's newest build in latest.json).
 pub fn resolve(index: &str) -> Result<String> {
     let Some(rest) = index.strip_prefix(PREFIX) else { return Ok(index.to_owned()) };
-    let (repository, channel) = rest.split_once('#').unwrap_or((rest, "stable"));
+    let (repository, from) = rest.split_once('#').unwrap_or((rest, RELEASES));
     let (repository, tags) = match repository.split_once('@') {
         Some((repository, tags)) => (repository, Some(tags)),
         None => (repository, None),
     };
     let releases = format!("https://github.com/{repository}/releases");
     if let Some(tags) = tags {
-        if Channel::parse(channel).is_some_and(|c| c.is_newest()) {
-            return Err(Error::new(Code::Unsupported, format!("{repository}'s {tags}* releases have no {channel} channel")));
+        if from == MAIN {
+            return Err(Error::new(Code::Unsupported, format!("{repository}'s {tags}* releases have no build of main")));
         }
         let url = format!("https://api.github.com/repos/{repository}/releases?per_page=100");
         let network = |e: ureq::Error| Error::new(Code::Network, e.to_string()).context(format!("{repository}'s releases"));
@@ -190,8 +208,8 @@ pub fn resolve(index: &str) -> Result<String> {
         let tag = newest_tagged(&list, tags)?.ok_or_else(|| Error::new(Code::NotFound, format!("{repository} has no published {tags}* release")))?;
         return Ok(format!("{releases}/download/{tag}/index.toml"));
     }
-    match Channel::parse(channel) {
-        Some(c) if c.is_newest() => {
+    match from {
+        MAIN => {
             let url = format!("{releases}/download/dev/latest.json");
             let mut http = orchard_cache::http::pointer(|| Http::probe(&url, TIMEOUT)).map_err(|e| e.context(format!("{repository}'s newest build")))?;
             let size = http.size() as usize;
@@ -248,8 +266,8 @@ channels = [{ name = "stable", orchard = "latest" }]
     fn the_list_reads_in_its_order_with_channels_and_wordmark() {
         let list = parse(LIST).unwrap();
         assert_eq!(list.iter().map(|d| d.system.id.as_str()).collect::<Vec<_>>(), ["omarchy-a", "minimal-linux"]);
-        assert_eq!(list[0].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Dev }, Offer { channel: Channel::Dev, orchard: Orchard::Dev }]);
-        assert_eq!(list[1].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Latest }]);
+        assert_eq!(list[0].system.channels, [Offer::new(Channel::Stable, Orchard::Dev), Offer::new(Channel::Dev, Orchard::Dev)]);
+        assert_eq!(list[1].system.channels, [Offer::new(Channel::Stable, Orchard::Latest)]);
         assert_eq!(list[0].wordmark.as_deref(), Some("<svg/>"));
         assert!(parse("schema = 2\n").is_err());
     }
@@ -284,12 +302,28 @@ channels = [{ name = "stable", orchard = "latest" }]
     fn edge_is_a_channel_of_its_own_name() {
         let list = parse(&LIST.replace(r#"{ name = "dev" }"#, r#"{ name = "edge" }"#)).unwrap();
         let system = &list[0].system;
-        assert_eq!(system.channels[1], Offer { channel: Channel::Edge, orchard: Orchard::Dev });
-        assert_eq!(system.channels.iter().map(|o| o.channel.label()).collect::<Vec<_>>(), ["Stable", "Edge"]);
+        assert_eq!(system.channels[1], Offer::new(Channel::Edge, Orchard::Dev));
+        assert_eq!(system.channels.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Stable", "Edge"]);
         // A link or a terminal that says dev gets the same build, edge.
         assert_eq!(system.pick(Some(Channel::Dev)), Channel::Edge);
         assert_eq!(parse(LIST).unwrap()[0].system.pick(Some(Channel::Edge)), Channel::Dev);
-        assert_eq!(index_ref("OrchardLinux/omarchy-a", None, Channel::Edge), "system:OrchardLinux/omarchy-a#edge");
+        assert_eq!(index_ref("OrchardLinux/omarchy-a", None, Channel::Edge), "system:OrchardLinux/omarchy-a#main");
+    }
+
+    #[test]
+    fn a_system_names_its_channels_as_it_likes() {
+        let own = LIST.replace(
+            r#"[{ name = "stable", orchard = "dev" }, { name = "dev" }]"#,
+            r#"[{ name = "ultrastable", from = "releases" }, { name = "stable", from = "main", title = "Stable-ish", description = "Tried by a few people" }, { name = "x", from = "elsewhere" }]"#,
+        );
+        let list = parse(&own).unwrap();
+        let system = &list[0].system;
+        assert_eq!(system.channels.iter().map(|o| (o.title.as_str(), o.description.as_deref(), o.channel.is_newest())).collect::<Vec<_>>(), [("Ultrastable", None, false), ("Stable-ish", Some("Tried by a few people"), true)]);
+        // Asked for by its name, it is this system's own: here a build of main.
+        let stable = system.named(Channel::parse("stable").unwrap()).unwrap();
+        assert_eq!(index_ref("OrchardLinux/omarchy-a", None, stable), "system:OrchardLinux/omarchy-a#main");
+        assert_eq!(system.pick(None).name(), "ultrastable");
+        assert_eq!(system.named(Channel::Edge), None, "nothing stands in for a channel it doesn't have");
     }
 
     #[test]
@@ -304,10 +338,10 @@ channels = [{ name = "stable", orchard = "latest" }]
         let list = parse(&format!("{LIST}tags = \"debian-v\"\n").replace("channels = [{ name = \"stable\", orchard = \"latest\" }]", "channels = [{ name = \"stable\", orchard = \"latest\" }, { name = \"edge\" }]")).unwrap();
         assert_eq!(list[0].tags, None);
         assert_eq!(list[1].tags.as_deref(), Some("debian-v"));
-        assert_eq!(list[1].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Latest }], "no edge for a tag prefix");
+        assert_eq!(list[1].system.channels, [Offer::new(Channel::Stable, Orchard::Latest)], "no edge for a tag prefix");
         assert!(parse(&format!("{LIST}tags = \"../x\"\n")).is_err());
-        assert_eq!(index_ref("OrchardLinux/alpine", Some("debian-v"), Channel::Stable), "system:OrchardLinux/alpine@debian-v#stable");
-        let err = resolve("system:OrchardLinux/alpine@debian-v#edge").unwrap_err();
+        assert_eq!(index_ref("OrchardLinux/alpine", Some("debian-v"), Channel::Stable), "system:OrchardLinux/alpine@debian-v#releases");
+        let err = resolve("system:OrchardLinux/alpine@debian-v#main").unwrap_err();
         assert_eq!(err.code, Code::Unsupported);
     }
 

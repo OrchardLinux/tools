@@ -16,7 +16,9 @@ pub(crate) struct Pipe {
 }
 
 impl Pipe {
+    #[track_caller]
     pub fn open(device: &Device) -> Result<Option<Self>, Fault> {
+        crate::guard::fault("opening a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|info| {

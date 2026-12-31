@@ -229,6 +229,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
         if !std::io::stdin().is_terminal() || global.json {
             return Err(Error::new(Code::Refused, question).hint("start it from a terminal to confirm"));
         }
+        super::term::forget_typed();
         eprint!("{question}. Start it anyway? [y/N] ");
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;

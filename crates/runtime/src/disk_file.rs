@@ -127,9 +127,17 @@ pub fn serve(usb: orchard_usb::Device, path: PathBuf, stop: Arc<AtomicBool>, ref
             Ok(disk) => disk,
             Err(e) => return orchard_cache::note!("disk: {e}"),
         };
-        let mut said = false;
+        // The link is down since it was last said so: one line in the run's
+        // log when it is lost, and one when the disk is served again (it is
+        // tried twice a second meanwhile). Nothing of it is the terminal's.
+        let lost = std::cell::Cell::new(false);
         while !stop.load(Ordering::SeqCst) {
-            match orchard_usb::disk::serve(&usb, &disk) {
+            let served_again = || {
+                if lost.replace(false) {
+                    orchard_cache::note!("disk: {} is served again", path.display());
+                }
+            };
+            match orchard_usb::disk::serve_told(&usb, &disk, &served_again) {
                 orchard_usb::disk::End::Detached => return orchard_cache::note!("disk: the device let {} go", path.display()),
                 orchard_usb::disk::End::Refused(status) => {
                     orchard_cache::note!("disk: the device refused {}: {status:?}", path.display());
@@ -137,9 +145,8 @@ pub fn serve(usb: orchard_usb::Device, path: PathBuf, stop: Arc<AtomicBool>, ref
                     return;
                 }
                 orchard_usb::disk::End::Lost(e) => {
-                    if !said {
-                        orchard_cache::note!("disk: {e} (trying again)");
-                        said = true;
+                    if !lost.replace(true) {
+                        orchard_cache::note!("disk: the link to {} is lost: {e} (trying again)", path.display());
                     }
                     std::thread::sleep(Duration::from_millis(500));
                 }
