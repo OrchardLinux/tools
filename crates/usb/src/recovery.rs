@@ -31,6 +31,14 @@ fn leaves(command: &str) -> bool {
     matches!(command, "go" | "bootx" | "reboot" | "memboot")
 }
 
+fn parse_filesize(value: &str) -> Option<usize> {
+    let hex = value
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| value.trim().strip_prefix("0X"))?;
+    usize::from_str_radix(hex, 16).ok()
+}
+
 fn check_command(command: &str) -> Result<(), Fault> {
     let printable = command.bytes().all(|b| (0x20..0x7f).contains(&b));
     if command.is_empty() || command.len() > 255 || !printable {
@@ -74,15 +82,31 @@ impl Recovery {
         if image.is_empty() {
             return Err(Fault::invalid("the image is empty"));
         }
-        self.usb
-            .control_out(vendor(Target::VendorInterface, 0), &[], deadline.left()?)?;
-        for part in image.chunks(TRANSFER) {
-            self.usb.bulk_out(part, deadline.left()?)?;
-        }
-        // A transfer that ends on a packet boundary needs an empty packet to
-        // tell iBoot it is over.
-        if image.len().is_multiple_of(512) {
-            self.usb.bulk_out(&[], deadline.left()?)?;
+        for attempt in 0..2 {
+            self.usb
+                .control_out(vendor(Target::VendorInterface, 0), &[], deadline.left()?)?;
+            for part in image.chunks(TRANSFER) {
+                self.usb.bulk_out(part, deadline.left()?)?;
+            }
+            // A transfer that ends on a packet boundary needs an empty packet to
+            // tell iBoot it is over.
+            if image.len().is_multiple_of(512) {
+                self.usb.bulk_out(&[], deadline.left()?)?;
+            }
+            // On Linux xHCI, SET_CONFIGURATION(1) on open resets the host's EP4
+            // data toggle to DATA0 while iBoot's DWC2 keeps its running toggle
+            // across opens. When they disagree, DWC2 silently drops the first
+            // 512-byte packet as a duplicate (filesize == image.len() - 512),
+            // which also brings the two toggles back into sync; resending once
+            // without reopening delivers the complete image.
+            if attempt == 0 && image.len() >= 512 {
+                if let Ok(fs) = self.read_variable("filesize", deadline) {
+                    if parse_filesize(&fs) == Some(image.len() - 512) {
+                        continue;
+                    }
+                }
+            }
+            break;
         }
         Ok(())
     }
@@ -144,6 +168,11 @@ mod tests {
                 Op::Out(vendor(Target::VendorInterface, 0), vec![]),
                 Op::Bulk(vec![1; TRANSFER]),
                 Op::Bulk(vec![1; 1000]),
+                Op::Out(
+                    vendor(Target::VendorDevice, 0),
+                    b"getenv filesize\0".to_vec()
+                ),
+                Op::In(vendor(Target::VendorDevice, 0), 255),
             ]
         );
     }
@@ -152,8 +181,53 @@ mod tests {
     fn send_on_a_packet_boundary_ends_with_an_empty_packet() {
         let (mut r, log) = recovery(FakeUsb::default());
         r.send(&[1; 1024], LONG).unwrap();
-        assert_eq!(log.borrow().last(), Some(&Op::Bulk(vec![])));
-        assert_eq!(log.borrow().len(), 3);
+        let ops = log.borrow();
+        let bulk: Vec<_> = ops
+            .iter()
+            .filter(|op| matches!(op, Op::Bulk(_)))
+            .collect();
+        assert_eq!(bulk, vec![&Op::Bulk(vec![1; 1024]), &Op::Bulk(vec![])]);
+    }
+
+    #[test]
+    fn send_retries_once_when_first_packet_was_dropped() {
+        let (mut r, log) = recovery(FakeUsb::replying(&[b"0x200\0"]));
+        r.send(&[7; 1024], LONG).unwrap();
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                Op::Out(vendor(Target::VendorInterface, 0), vec![]),
+                Op::Bulk(vec![7; 1024]),
+                Op::Bulk(vec![]),
+                Op::Out(
+                    vendor(Target::VendorDevice, 0),
+                    b"getenv filesize\0".to_vec()
+                ),
+                Op::In(vendor(Target::VendorDevice, 0), 255),
+                Op::Out(vendor(Target::VendorInterface, 0), vec![]),
+                Op::Bulk(vec![7; 1024]),
+                Op::Bulk(vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn send_does_not_retry_when_filesize_matches() {
+        let (mut r, log) = recovery(FakeUsb::replying(&[b"0x400\0"]));
+        r.send(&[7; 1024], LONG).unwrap();
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                Op::Out(vendor(Target::VendorInterface, 0), vec![]),
+                Op::Bulk(vec![7; 1024]),
+                Op::Bulk(vec![]),
+                Op::Out(
+                    vendor(Target::VendorDevice, 0),
+                    b"getenv filesize\0".to_vec()
+                ),
+                Op::In(vendor(Target::VendorDevice, 0), 255),
+            ]
+        );
     }
 
     #[test]
