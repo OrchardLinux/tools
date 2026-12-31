@@ -468,6 +468,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   product, and leaves out the CPID, BDID and ECID columns where no listed
   device has them. Ctrl-C at one of `orchard install`'s questions says
   "Stopped by Ctrl-C." instead of ending without a word.
+- Linux: `--busy-cpu` (`ORCHARD_BUSY_CPU=1`, and the installer's "Keep CPU
+  cores busy") keeps the other cores busy at the lowest priority, so they
+  only take time nothing else wants. udev, which gives your account the
+  device's new USB node when it comes back after checkm8's DFU abort, is no
+  longer competing with them while checkra1n 0.12.4 opens that node
+  (tools#458).
 
 ### Installer and launcher
 
