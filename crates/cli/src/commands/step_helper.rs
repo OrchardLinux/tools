@@ -49,6 +49,15 @@ pub fn step(cx: &Cx) -> Step {
     }
 }
 
+/// What the helper's start starts, as its running line says it and as a
+/// start that failed names it: the ramdisk, or the device's own system.
+pub fn starting(cx: &Cx) -> String {
+    match cx.flow.helper() {
+        Some(Helper::Ramdisk) => "Starting the ramdisk".to_owned(),
+        _ => cx.says("Starting iPadOS"),
+    }
+}
+
 /// The helper starts: what it still downloads, then the start itself, and
 /// for the ramdisk the read of the storage once it is up.
 fn waiting(cx: &Cx, slow: bool) -> Step {
@@ -60,8 +69,8 @@ fn waiting(cx: &Cx, slow: bool) -> Step {
     let ramdisk = flow.helper() == Some(Helper::Ramdisk);
     let mut step = match (ramdisk, cx.at()) {
         (true, Some(UsbMode::Normal)) => Step::waiting("ramdisk up", "Reading the storage"),
-        (true, _) => Step::waiting("ramdisk", "Starting the ramdisk"),
-        (false, _) => Step::waiting(format!("ipados {slow}"), cx.says("Starting iPadOS")),
+        (true, _) => Step::waiting("ramdisk", starting(cx)),
+        (false, _) => Step::waiting(format!("ipados {slow}"), starting(cx)),
     };
     if let Some(asset) = flow.start_waits_for().filter(|_| !flow.boot_stalled) {
         step.live = Some(Live::Fetching(asset.downloading(), asset));

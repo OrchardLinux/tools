@@ -315,6 +315,8 @@ fn demo_case(case: crate::args::DemoResize) {
         Linux => std::env::set_var("ORCHARD_DEMO_EXISTING", "1"),
         Full => std::env::set_var("ORCHARD_DEMO_SMALL", "1"),
         Interrupted => std::env::set_var("ORCHARD_DEMO_SPLIT", "interrupted"),
+        Missed => std::env::set_var("ORCHARD_DEMO_FAILS", "1"),
+        Retry => std::env::set_var("ORCHARD_DEMO_START", "fails"),
     }
 }
 

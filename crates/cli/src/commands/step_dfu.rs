@@ -150,8 +150,11 @@ fn round(cx: &Cx) -> Step {
     }
     // A start that didn't work, and why: said before what comes of it.
     let failed = flow.start_problem.is_some() && matches!(why, Again::Retry | Again::RetryPrepare);
-    let didnt = if *why == Again::Retry { cx.says("Starting your iPad didn't work") } else { format!("Starting {} didn't work", cx.os()) };
-    let why_not = flow.start_problem.clone().filter(|_| failed).map(|problem| (format!("start failed {problem}"), format!("{didnt}: {problem}")));
+    // Named as its running line named it: the device, or what the helper's
+    // start starts (the ramdisk, the device's own system).
+    let didnt = if *why == Again::Retry { cx.says("Starting your iPad didn't work") } else { format!("{} didn't work", super::step_helper::starting(cx)) };
+    // Said once: not again where its question was asked and answered.
+    let why_not = flow.start_problem.clone().filter(|_| failed && !cx.local.retried).map(|problem| (format!("start failed {problem}"), format!("{didnt}: {problem}")));
     // The buttons alone, counted down by the flow.
     if *hand {
         let cord = sequence == Sequence::Cable || flow.power_cord;
@@ -202,13 +205,22 @@ fn round(cx: &Cx) -> Step {
             (step.waits, step.passed) = (true, Some(if cord { "Ready" } else { REACHED }.into()));
             step.sends([Event::SetOptions(buttons)])
         }
-        // Tried again: the buttons, with no question which way.
-        _ if failed && runs && *awaits_start => Step::waiting("dfu retries", cx.says("Waiting for your iPad")).sends([Event::SetOptions(buttons), Event::Continue]),
-        _ if failed => Step::waiting("dfu retries away", cx.says("Waiting for your iPad")).sends([Event::SetOptions(buttons)]),
+        // Tried again with the device away: the buttons bring it. (Back in
+        // its own system, the way is asked as ever, below.)
+        _ if failed && !(runs && *awaits_start) => Step::waiting("dfu retries away", cx.says("Waiting for your iPad")).sends([Event::SetOptions(buttons)]),
         Some(UsbMode::Normal | UsbMode::Installed) if *awaits_start => {
-            if *again {
-                let why = if *seen == Some(UsbMode::Normal) { "Your iPad started iPadOS again." } else { "Your iPad started again." };
-                return Step::new(StepId::DfuFailed, "dfu back").ask(Ask::Failed { why: cx.says(why) });
+            // The try missed. Where there are two ways, that is said once
+            // and the way is asked again, below; with one way (a cable, a
+            // remote) or nobody to ask, Enter tries again.
+            let asks_way = recovery::way(sequence) == Way::Buttons && *seen == Some(UsbMode::Normal) && !cx.yes() && !cx.program.answers.script && *why != Again::Split;
+            let missed = if *seen == Some(UsbMode::Normal) { "Your iPad started iPadOS again." } else { "Your iPad started again." };
+            if *again && !asks_way {
+                return Step::new(StepId::DfuFailed, "dfu back").ask(Ask::Failed { why: cx.says(missed) });
+            }
+            if *again && flow.enter_problem.is_none() {
+                let rows = vec![(format!("Through recovery{RECOMMENDED}"), "guided".to_owned()), ("Buttons only".to_owned(), "by hand".to_owned())];
+                let on = usize::from(flow.last_by_hand);
+                return Step::new(StepId::DfuWay, "dfu way again").notice("dfu missed", cx.says(&format!("That didn't work. {missed}"))).ask(Ask::Select { title: "How to enter DFU mode".into(), rows, on });
             }
             if flow.enter_problem.is_some() {
                 // The restart didn't go out.
@@ -239,7 +251,7 @@ fn round(cx: &Cx) -> Step {
                 Way::Buttons if cx.yes() => Step::waiting("dfu way yes", RESTARTING).answered("dfu way", "How to enter DFU mode", "Through recovery").sends([Event::Continue]),
                 Way::Buttons => {
                     let rows = vec![(format!("Through recovery{RECOMMENDED}"), "guided".to_owned()), ("Buttons only".to_owned(), "by hand".to_owned())];
-                    Step::new(StepId::DfuWay, "dfu way").ask(Ask::Select { title: "How to enter DFU mode".into(), rows, on: 0 })
+                    Step::new(StepId::DfuWay, "dfu way").ask(Ask::Select { title: "How to enter DFU mode".into(), rows, on: usize::from(flow.last_by_hand) })
                 }
             }
         }
@@ -258,6 +270,8 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
     let flow = cx.flow;
     let buttons = || Event::SetOptions(Options { skip_recovery: true, ..flow.options.clone() });
     match (step.id, answer) {
+        // Through recovery, also after the buttons were the way before.
+        (StepId::DfuWay, Answer::Row(0)) if flow.options.skip_recovery => Act::send([Event::SetOptions(Options { skip_recovery: false, ..flow.options.clone() }), Event::Continue]),
         (StepId::DfuWay, Answer::Row(0)) => Act::send([Event::Continue]),
         (StepId::DfuWay, Answer::Row(_)) => Act::send([buttons(), Event::Continue]),
         (StepId::DfuList, Answer::Enter) => Act::send([Event::Continue]),
@@ -325,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_that_failed_asks_once_and_goes_on_with_the_buttons() {
+    fn a_start_that_failed_asks_once_and_then_the_way_as_ever() {
         let mut flow = round(Some(UsbMode::Normal), true, false);
         flow.state = State::DfuAgain { device: device(), why: Again::Retry, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false };
         flow.start_problem = Some("it restarted normally instead".into());
@@ -333,8 +347,86 @@ mod tests {
         assert!(matches!(&step.ask, Ask::Select { title, rows, .. } if title == "Starting your iPad didn't work" && rows[0] == ("Try again".into(), "DFU mode once more".into())), "{step:?}");
         let cx = Cx { flow: &flow, program: &program(App::Installer), local: &Local::default() };
         let tried = act(&cx, &step, Answer::Row(0)).local.expect("remembered");
+        // Back in iPadOS: which way is asked, not the buttons taken unasked.
         let step = view(&flow, &program(App::Installer), &tried);
-        assert!(matches!(&step.send[..], [Event::SetOptions(options), Event::Continue] if options.skip_recovery), "{step:?}");
+        assert!(matches!(&step.ask, Ask::Select { title, rows, on: 0 } if title == "How to enter DFU mode" && rows.len() == 2) && step.send.is_empty(), "{step:?}");
+    }
+
+    /// A try that missed (the buttons weren't held in time, iPadOS started
+    /// again) is said once, and the way is asked again at once with the one
+    /// taken last lit; either row takes effect. One way only: Enter.
+    #[test]
+    fn a_missed_try_asks_the_way_again_with_the_last_one_lit() {
+        let missed = |by_hand: bool| {
+            let mut flow = round(Some(UsbMode::Normal), true, false);
+            flow.state = State::DfuAgain { device: device(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: true, awaits_start: true, by_hand: false, started: false };
+            flow.last_by_hand = by_hand;
+            flow
+        };
+        for (by_hand, lit) in [(false, 0), (true, 1)] {
+            let flow = missed(by_hand);
+            let step = view(&flow, &program(App::Installer), &Local::default());
+            let Ask::Select { title, rows, on } = &step.ask else { panic!("{step:?}") };
+            assert_eq!((title.as_str(), rows.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), *on), ("How to enter DFU mode", vec!["Through recovery (recommended)", "Buttons only"], lit));
+            let said: Vec<_> = step.notices.iter().map(|said| said.what.clone()).collect();
+            assert_eq!(said, [super::super::flow_view::What::Warn("That didn't work. Your iPad started iPadOS again.".into())]);
+            let cx = Cx { flow: &flow, program: &program(App::Installer), local: &Local::default() };
+            assert_eq!(act(&cx, &step, Answer::Row(0)).send, [Event::Continue]);
+            assert!(matches!(&act(&cx, &step, Answer::Row(1)).send[..], [Event::SetOptions(options), Event::Continue] if options.skip_recovery));
+        }
+        // The buttons' way still set on the screen: recovery clears it.
+        let mut set = missed(true);
+        set.options.skip_recovery = true;
+        let step = view(&set, &program(App::Installer), &Local::default());
+        let cx = Cx { flow: &set, program: &program(App::Installer), local: &Local::default() };
+        assert!(matches!(&act(&cx, &step, Answer::Row(0)).send[..], [Event::SetOptions(options), Event::Continue] if !options.skip_recovery));
+        // A device with one way (its cable) keeps "try again".
+        let mut tv = missed(false);
+        let cable = orchard_flow::Device { sequence: Sequence::Cable, model: orchard_flow::Model::AppleTvCable, ..device() };
+        tv.state = State::DfuAgain { device: cable, why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: true, awaits_start: true, by_hand: false, started: false };
+        assert!(matches!(view(&tv, &program(App::Installer), &Local::default()).ask, Ask::Failed { .. }));
+    }
+
+    #[test]
+    fn a_failed_start_of_the_ramdisk_is_named_as_it_ran_and_said_once() {
+        use orchard_flow::{Access, Helper, Version};
+        let mut device = device();
+        device.routes.access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(12, 0, 0), None)] });
+        let mut flow = round(None, false, false);
+        flow.options.recommend_named = true;
+        flow.ramdisk_through_pongo = Some(Vec::new());
+        // As it ran.
+        flow.state = State::WaitingForIpados { device: device.clone(), slow: false };
+        flow.at = Some((device.id.clone(), UsbMode::Dfu));
+        let (shown, local) = (program(App::Installer), Local::default());
+        assert_eq!(super::super::step_helper::starting(&Cx { flow: &flow, program: &shown, local: &local }), "Starting the ramdisk");
+        // Failed, the device off USB and then in DFU mode again.
+        let failed = |seen| {
+            let mut flow = flow.clone();
+            flow.state = State::DfuAgain { device: device.clone(), why: Again::RetryPrepare, seen, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+            flow.at = seen.map(|mode| (device.id.clone(), mode));
+            flow.start_problem = Some("the boot ROM did not run gaster's patch".into());
+            flow.dfu_spent = Some(device.id.clone());
+            flow
+        };
+        let (away, back) = (view(&failed(None), &program(App::Installer), &Local::default()), view(&failed(Some(UsbMode::Dfu)), &program(App::Installer), &Local::default()));
+        for step in [&away, &back] {
+            assert!(matches!(&step.ask, Ask::Select { title, rows, .. } if title == "Starting the ramdisk didn't work" && rows[0].0 == "Try again" && rows[1].0 == "Leave"), "{step:?}");
+            assert!(step.send.is_empty() && !format!("{:?}", step.notices).contains("didn't work"), "{step:?}");
+        }
+        // The same question through the device's coming back.
+        assert_eq!((away.id, away.key.as_str()), (back.id, back.key.as_str()));
+        // Tried again with the buttons: it was said, and isn't again.
+        let mut hand = failed(Some(UsbMode::Dfu));
+        hand.state = State::DfuAgain { device: device.clone(), why: Again::RetryPrepare, seen: Some(UsbMode::Dfu), recovery: None, again: false, awaits_start: false, by_hand: true, started: false };
+        hand.hand = Some(Hand { row: 0, again: false });
+        let step = view(&hand, &program(App::Installer), &Local { retried: true, ..Local::default() });
+        assert!(matches!(step.ask, Ask::Steps { .. }) && !format!("{:?}", step.notices).contains("gaster"), "{step:?}");
+        // Where the buttons' steps are all there is (nothing was asked):
+        // once there, with its name.
+        let step = view(&hand, &program(App::Installer), &Local::default());
+        let said: Vec<String> = step.notices.iter().map(|said| format!("{:?}", said.what)).filter(|said| said.contains("gaster")).collect();
+        assert_eq!(said, [r#"Warn("Starting the ramdisk didn't work: the boot ROM did not run gaster's patch")"#], "{step:?}");
     }
 
     #[test]

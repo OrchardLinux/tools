@@ -430,6 +430,10 @@ pub enum DemoResize {
     Full,
     /// It restarts while its storage is resized: the resize is continued
     Interrupted,
+    /// The first try to enter DFU mode ends in its own system again
+    Missed,
+    /// The first start of the ramdisk doesn't work
+    Retry,
 }
 
 /// What the pretend device of `orchard launch --demo` has installed.
@@ -443,6 +447,10 @@ pub enum DemoLaunch {
     Nothing,
     /// One system, and the first start doesn't get into DFU mode
     Again,
+    /// One system, and the first try to enter DFU mode ends in its own system again
+    Missed,
+    /// One system, and its first start doesn't work
+    Retry,
 }
 
 /// What the pretend device of `orchard install --demo` has on its storage.
@@ -460,6 +468,10 @@ pub enum DemoInstall {
     Erase,
     /// The first start doesn't work
     Retry,
+    /// The first start fails with the device still in DFU mode
+    RetryDfu,
+    /// The first try to enter DFU mode ends in iPadOS again
+    Missed,
     /// It doesn't come back on USB until its plug is put in again
     Lost,
     /// An iPhone 5: 32-bit, started from its own iOS

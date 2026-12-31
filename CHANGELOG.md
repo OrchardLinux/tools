@@ -56,6 +56,20 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   plugged in; only a start that takes any device (palera1n, checkra1n as
   the start, the ramdisk through Pongo) asks to unplug it, by its name. A
   device plugged in later never takes the run from the one it is for.
+- A start that didn't work is never tried again by itself, in `orchard
+  install`, `launch`, `dfu enter` and `resize`: "Try again / Leave" stays
+  until it is answered, also when the device shows up in DFU mode again
+  meanwhile. A device that is back in its own system while the ramdisk is
+  being started is asked about at once, not after the start's time limit.
+  The question names what was starting ("Starting the ramdisk didn't
+  work"), and says it once.
+- After a try at DFU mode that ended in the device's own system ("That
+  didn't work. Your iPad started iPadOS again."), "How to enter DFU mode"
+  is asked again right away, with the way taken last lit, and either answer
+  is the way that is taken: through recovery after the buttons, the buttons
+  after recovery. The same after a split and after a start that didn't
+  work. `--demo=missed` (`install`, `launch`, `resize`; `dfu enter
+  --demo=back`) and `--demo=retry` (`install`, `launch`, `resize`) show it.
 - Where the install system can't read the device's storage (an iPhone 4s),
   the run no longer ends with "Something went wrong while writing it": the
   storage question comes back with only the disk file to take, and the

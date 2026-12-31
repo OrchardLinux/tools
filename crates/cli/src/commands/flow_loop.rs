@@ -1110,12 +1110,15 @@ fn demo_launch(case: crate::args::DemoLaunch) {
     use crate::args::DemoLaunch::*;
     let set = |name: &str, value: &str| std::env::set_var(name, value);
     set("ORCHARD_DEMO_ENTRIES", match case {
-        Start | Again => "1",
+        Start | Again | Missed | Retry => "1",
         Choose => "3",
         Nothing => "0",
     });
-    if case == Again {
-        set("ORCHARD_DEMO_RECOVERY", "again");
+    match case {
+        Again => set("ORCHARD_DEMO_RECOVERY", "again"),
+        Missed => set("ORCHARD_DEMO_FAILS", "1"),
+        Retry => set("ORCHARD_DEMO_START", "fails"),
+        Start | Choose | Nothing => {}
     }
     // What an install in the same run finds: room beside its own system.
     set("ORCHARD_DEMO_ENV", "fresh");
@@ -1400,7 +1403,7 @@ mod tests {
     }
 
     pub(super) const DOWN: &str = "\x1b[B";
-    const TO_DFU: [(&str, &str); 8] = [("◆  System", "\r"), ("◆  Version", "\r"), ("● Split the storage", DOWN), ("● Erase iPadOS", DOWN), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r"), ("Skip this step?", DOWN), ("● Skip", "\r")];
+    pub(super) const TO_DFU: [(&str, &str); 8] = [("◆  System", "\r"), ("◆  Version", "\r"), ("● Split the storage", DOWN), ("● Erase iPadOS", DOWN), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r"), ("Skip this step?", DOWN), ("● Skip", "\r")];
 
     const ACCOUNT: [(&str, &str); 5] = [("◆  Password for the tablet user", "correct horse\r"), ("│  Repeat", "correct horse\r"), ("◆  Lock screen PIN", "123456\r"), ("│  Repeat", "123456\r"), ("◆  SSH", "\r")];
 
@@ -1439,6 +1442,24 @@ mod tests {
                 "│  ○ Skip this step                 only if this iPhone ha…",
             ]
         );
+    }
+
+    /// `--demo=retry-dfu`: the start fails and the device enumerates anew in
+    /// the same DFU session. One start went out and no second one by
+    /// itself; the question stays, and Try again starts once more.
+    #[test]
+    fn a_start_that_failed_in_dfu_mode_asks_and_starts_nothing_by_itself() {
+        let script = [("ORCHARD_DEMO_START", "dfu")];
+        let boots = |effects: &[Effect]| effects.iter().filter(|e| matches!(e, Effect::BootInstallEnv(_))).count();
+        let to_start = || TO_DFU.into_iter().chain([("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r")]).chain(ACCOUNT);
+        // Left at the question for three seconds: still one start.
+        let steps: Vec<(&str, &str)> = to_start().chain([("◆  Starting your iPad didn't work", "")]).collect();
+        let played = plays_as(terminal(), &script, &steps);
+        assert_eq!(boots(&played.effects), 1, "{:#?}", played.effects);
+        let steps: Vec<(&str, &str)> = to_start().chain([("◆  Starting your iPad didn't work", "\r"), ("◇  Starting your iPad didn't work", ""), ("end:Installed Omarchy A", "")]).collect();
+        let played = plays_as(terminal(), &script, &steps);
+        assert_eq!(boots(&played.effects), 2, "{:#?}", played.effects);
+        assert_eq!(played.shown.iter().filter(|row| row.contains("didn't work")).count(), 1, "{:#?}", played.shown);
     }
 
     /// `--demo=devices`: two devices on USB, the second known three
@@ -1717,26 +1738,100 @@ mod launch_tests {
 
 #[cfg(test)]
 mod room_tests {
-    use super::tests::{plays_as, program_of, DOWN};
+    use super::tests::{plays_as, program_of, DOWN, TO_DFU};
     use super::*;
     use orchard_flow::assets::Asset;
     use orchard_flow::App;
 
     const GB: u64 = 1_000_000_000;
+    const UP: &str = "\x1b[A";
+    const MISSED: &str = "That didn't work. Your iPad started iPadOS again.";
+
+    /// `orchard dfu enter`'s program, on the scripted device.
+    fn dfu_enter() -> (Program, driver::Options) {
+        let (mut program, mut options) = program_of(App::Launcher);
+        program.ends = flow_view::EndsAt::Dfu;
+        options.flow_options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
+        (program, options)
+    }
+
+    /// `orchard resize`'s program, on the scripted device.
+    fn resize() -> (Program, driver::Options) {
+        let (mut program, mut options) = program_of(App::Installer);
+        program.ends = flow_view::EndsAt::Room;
+        options.asks_system = false;
+        options.flow_options = orchard_flow::Options { only_room: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
+        (program, options)
+    }
 
     /// `orchard dfu enter`: the launcher's flow, ended in DFU mode with
     /// nothing asked of what is installed and nothing started.
     #[test]
     fn dfu_enter_ends_in_dfu_mode_and_starts_nothing() {
-        let (mut program, mut options) = program_of(App::Launcher);
-        program.ends = flow_view::EndsAt::Dfu;
-        options.flow_options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
         let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("end:iPad is in DFU mode", "")];
-        let played = plays_as((program, options), &[], &steps);
+        let played = plays_as(dfu_enter(), &[], &steps);
         assert!(played.done && played.starts == 1, "{:#?}", played.shown);
         assert!(!played.effects.iter().any(|e| matches!(e, Effect::ListEntries(_) | Effect::BootEntry(_) | Effect::EnterRecovery(_))), "{:#?}", played.effects);
         let shown = played.shown.join("\n");
         assert!(shown.contains("◇  DFU mode\n│  Ready, let go of the buttons\n│\n└  iPad is in DFU mode"), "{shown}");
+    }
+
+    /// `--demo=missed` (`dfu enter --demo=back`): the buttons were missed
+    /// and iPadOS started again. That is said once, and the way is asked
+    /// again right under it, where it was taken last ("Buttons only"), with
+    /// no Enter between; through recovery then restarts the device into
+    /// recovery mode. Nothing was started. The install's round and the
+    /// launcher's alike.
+    #[test]
+    fn a_missed_try_with_the_buttons_asks_the_way_again_where_it_was_taken() {
+        let script = [("ORCHARD_DEMO_FAILS", "1"), ("ORCHARD_DEMO_ENTRIES", "1")];
+        let round = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), (MISSED, ""), ("● Buttons only", UP), ("● Through recovery", "\r"), ("effect:EnterRecovery", "")];
+        for (name, program, before) in [("install", program_of(App::Installer), &TO_DFU[..]), ("launch", program_of(App::Launcher), &[][..])] {
+            let steps: Vec<(&str, &str)> = before.iter().copied().chain(round).collect();
+            let played = plays_as(program, &script, &steps);
+            let shown = played.shown.join("\n");
+            eprintln!("{name}\n{shown}");
+            assert_eq!(shown.matches("That didn't work").count(), 1, "{name}: {shown}");
+            assert!(shown.contains(&format!("▲  {MISSED}\n│\n◇  How to enter DFU mode\n│  Through recovery")), "{name}: {shown}");
+            let effects = &played.effects;
+            assert_eq!(effects.iter().filter(|e| matches!(e, Effect::EnterRecovery(_))).count(), 1, "{name}: {effects:#?}");
+            assert!(!effects.iter().any(|e| matches!(e, Effect::BootInstallEnv(_) | Effect::BootIpadosWithOverlay(_) | Effect::ListEntries(_))), "{name}: {effects:#?}");
+        }
+    }
+
+    /// The other direction, in `orchard dfu enter`: the guided run through
+    /// recovery mode missed. The question stands at "Through recovery";
+    /// "Buttons only" then counts the buttons' steps, restarts nothing, and
+    /// the run ends in DFU mode.
+    #[test]
+    fn a_missed_guided_try_asks_the_way_again_and_the_buttons_take_effect() {
+        let steps = [("◆  How to enter DFU mode", "\r"), ("Press Enter to start", "\r"), (MISSED, ""), ("● Through recovery", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("end:iPad is in DFU mode", "")];
+        let played = plays_as(dfu_enter(), &[("ORCHARD_DEMO_FAILS", "1")], &steps);
+        let shown = played.shown.join("\n");
+        eprintln!("{shown}");
+        assert!(played.done, "{shown}");
+        assert_eq!(shown.matches("That didn't work").count(), 1, "{shown}");
+        assert!(shown.contains(&format!("▲  {MISSED}\n│\n◇  How to enter DFU mode\n│  Buttons only\n│\n◇  DFU mode\n│  Ready, let go of the buttons")), "{shown}");
+        assert_eq!(played.effects.iter().filter(|e| matches!(e, Effect::EnterRecovery(_) | Effect::RestartFromRecovery(_))).count(), 2, "{:#?}", played.effects);
+    }
+
+    /// `orchard resize --demo=retry`: the ramdisk's start fails, the device
+    /// back in its own system. It is asked at once, once, by the name its
+    /// running line had ("Starting the ramdisk", never "Starting iPadOS"),
+    /// and stays until answered. Try again asks the way as ever, where it
+    /// was taken last, and the next start is the second and the last.
+    #[test]
+    fn a_failed_start_of_the_ramdisk_is_asked_once_by_its_name_and_tried_again_once() {
+        let failed = "Starting the ramdisk didn't work";
+        let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("◆  Starting the ramdisk didn't work", "\r"), ("◆  How to enter DFU mode", ""), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Enter apply", "")];
+        let played = plays_as(resize(), &[("ORCHARD_DEMO_START", "fails")], &steps);
+        let shown = played.shown.join("\n");
+        eprintln!("{shown}");
+        assert_eq!(played.shown.iter().filter(|row| row.contains("didn't work")).count(), 1, "{shown}");
+        assert!(shown.contains(&format!("◇  {failed}\n│  Try again\n│\n◇  How to enter DFU mode\n│  Buttons only")), "{shown}");
+        assert!(!shown.contains("Starting iPadOS") && !shown.contains("restarted normally") && !shown.contains("time limit"), "{shown}");
+        assert_eq!(played.effects.iter().filter(|e| matches!(e, Effect::BootIpadosWithOverlay(_))).count(), 2, "{:#?}", played.effects);
+        assert!(!played.effects.iter().any(|e| matches!(e, Effect::EnterRecovery(_))), "{:#?}", played.effects);
     }
 
     /// `orchard resize` by the ramdisk: the way is asked first, the size is
@@ -1744,14 +1839,10 @@ mod room_tests {
     /// nothing of a system is fetched, and nothing installed.
     #[test]
     fn a_resize_makes_room_and_ends_there() {
-        let (mut program, mut options) = program_of(App::Installer);
-        program.ends = flow_view::EndsAt::Room;
-        options.asks_system = false;
-        options.flow_options = orchard_flow::Options { only_room: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, leaves_recovery: true, quiet_fetches: true, ..Default::default() };
         // (No way with an app is offered in a demo: those go on outside
         // the flow, for real.)
         let steps = [("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("Enter apply", "64"), ("64 GB  −64 GB", "\r"), ("Resize iPadOS to 64 GB?", "\r"), ("end:restarting into iPadOS", "")];
-        let played = plays_as((program, options), &[], &steps);
+        let played = plays_as(resize(), &[], &steps);
         assert!(played.done && played.starts == 1, "{:#?}", played.shown);
         let effects = &played.effects;
         assert!(effects.contains(&Effect::Resize { ipados_bytes: 64 * GB }) && effects.contains(&Effect::RestartIpad), "{effects:#?}");
