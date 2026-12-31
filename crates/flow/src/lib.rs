@@ -3375,6 +3375,10 @@ pub fn start_stage(lines: &[String]) -> Option<&'static str> {
 static DEVICE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 pub fn set_device_model(model: Model) {
+    // A thread with words of its own keeps them to itself.
+    if KIND_HERE.get().is_some() {
+        return KIND_HERE.set(Some(kind_of(model)));
+    }
     DEVICE_KIND.store(kind_of(model), std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -3383,8 +3387,9 @@ std::thread_local! {
     static KIND_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`set_device_model`] for this thread alone, over what any other sets: a
-/// test's words don't change under it while other tests' flows run.
+/// [`set_device_model`] for this thread alone, from here on: what its flows
+/// set stays its own, and no other thread's reaches it. For tests, whose
+/// words would change under them while other tests' flows run.
 #[doc(hidden)]
 pub fn set_device_model_here(model: Model) {
     KIND_HERE.set(Some(kind_of(model)));
