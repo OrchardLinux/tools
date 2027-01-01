@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard install omarchy-a --channel dev` takes the system's `edge` channel
+  (and `edge` its `dev`) in a terminal too, in place of "Omarchy A has no dev
+  channel".
 - While the files that start the device download, the install says
   "Downloading boot files", in the terminal and the window.
 - An installed system's `ssh` name is its device's model: `ssh iphone-6s`,
