@@ -17,18 +17,47 @@ pub fn install() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         write(&report(info));
+        // Nobody reads what is printed any more: the terminal was closed.
+        // That is no crash to report, and going on unseen would hold the
+        // next device: it ends here as a closed terminal ends a program.
+        if nobody_reads(&message(info)) {
+            end(HUNG_UP);
+        }
         previous(info);
     }));
 }
 
-/// What a panic says: thread, place, message, then the stack.
-pub fn report(info: &std::panic::PanicHookInfo<'_>) -> String {
-    let message = info
-        .payload()
+/// The exit status of a program its closed terminal ended (128 + SIGHUP).
+const HUNG_UP: i32 = 129;
+
+/// Whether a panic's message is `println!`'s or `eprintln!`'s for an output
+/// that is gone: a closed terminal (EIO) or a closed pipe (EPIPE).
+fn nobody_reads(message: &str) -> bool {
+    message.starts_with("failed printing to ") && [5, 32].iter().any(|code| message.ends_with(&format!("(os error {code})")))
+}
+
+/// Ends the process at once, as an abort does: nothing of it runs on.
+fn end(status: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: _exit only ends the process.
+    unsafe {
+        libc::_exit(status)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(status)
+}
+
+fn message(info: &std::panic::PanicHookInfo<'_>) -> String {
+    info.payload()
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
         .or_else(|| info.payload().downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "(no message)".to_owned());
+        .unwrap_or_else(|| "(no message)".to_owned())
+}
+
+/// What a panic says: thread, place, message, then the stack.
+pub fn report(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let message = message(info);
     let place = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "an unknown place".into());
     let thread = std::thread::current();
     let mut out = format!("thread '{}' panicked at {place}:\n{message}\n", thread.name().unwrap_or("unnamed"));
@@ -131,6 +160,59 @@ mod tests {
         if cfg!(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))) {
             assert!(text.contains("[panic] frames (image + offset):") && text.contains(" + 0x"), "{text}");
         }
+    }
+
+    /// In a child process whose terminal is gone: a line for it ends the
+    /// program as a closed terminal does, with no crash.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_for_a_closed_terminal_ends_the_program_without_a_crash() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if let Some(path) = std::env::var_os("ORCHARD_HUNG_UP_CHILD") {
+            crate::runlog::start_at(std::path::Path::new(&path), "test").expect("started");
+            install();
+            eprintln!("Connect your iPhone or iPad by USB");
+            return;
+        }
+        let run = |stderr: std::process::Stdio| {
+            let path = std::env::temp_dir().join(format!("orchard-hung-up-{}.log", std::process::id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "panic_log::tests::a_line_for_a_closed_terminal_ends_the_program_without_a_crash", "--nocapture", "--test-threads=1"])
+                .env("ORCHARD_HUNG_UP_CHILD", &path)
+                .stderr(stderr)
+                .output()
+                .unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            (out.status.code(), text)
+        };
+        let (mut terminal, mut its) = (0, 0);
+        // SAFETY: a new pty; both ends are owned right after.
+        let (terminal, its) = unsafe {
+            assert_eq!(libc::openpty(&mut terminal, &mut its, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            // Not for the child of a test beside this one.
+            libc::fcntl(terminal, libc::F_SETFD, libc::FD_CLOEXEC);
+            (OwnedFd::from_raw_fd(terminal), OwnedFd::from_raw_fd(its))
+        };
+        drop(terminal);
+        // Gone once such a child, just forked, has let go of it as well.
+        let since = std::time::Instant::now();
+        let gone = || {
+            let mut at = libc::pollfd { fd: its.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one pollfd, and no wait.
+            unsafe { libc::poll(&mut at, 1, 0) };
+            at.revents & libc::POLLHUP != 0
+        };
+        while !gone() {
+            assert!(since.elapsed() < std::time::Duration::from_secs(10), "the terminal stays open");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (status, text) = run(its.into());
+        assert_eq!(status, Some(HUNG_UP), "{text}");
+        assert!(text.contains("failed printing to stderr"), "{text}");
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(run(writer.into()).0, Some(HUNG_UP));
     }
 
     #[test]

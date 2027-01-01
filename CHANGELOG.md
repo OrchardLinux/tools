@@ -27,6 +27,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   iOS is started: kDFU, from its jailbroken iOS, or DFU mode, where a Raspberry
   Pi Pico opens it. `--no-kloader` answers DFU mode, and the wait for the Pico
   no longer asks for kDFU mode then.
+- Output that nobody reads any more (`orchard … 2>&1 | head`, a closed
+  terminal) ends orchard quietly, without "orchard quit unexpectedly".
 - `--device BOARD` no longer says that the named device "is not among these"
   while a connected device has yet to tell which one it is.
 - A device that stops answering while it finishes the install (its last
