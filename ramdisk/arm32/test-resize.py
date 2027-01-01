@@ -73,9 +73,45 @@ def run(program, folder, args, view, data, medium, key_store=None):
     return done.returncode, done.stdout
 
 
+class Disk:
+    """What a view holds: its blocks that are not all zero. The file is as
+    large as the storage (16 GB) and sparse; only what was written is read."""
+
+    def __init__(self, path):
+        self.blocks = {}
+        with open(path, "rb") as f:
+            size, at = os.fstat(f.fileno()).st_size, 0
+            while at < size:
+                try:
+                    start = os.lseek(f.fileno(), at, os.SEEK_DATA)
+                except OSError:  # nothing written behind `at`
+                    break
+                at = os.lseek(f.fileno(), start, os.SEEK_HOLE)
+                start -= start % BLOCK
+                while start < at:
+                    f.seek(start)
+                    part = f.read(min(at - start, 1 << 24))
+                    for i in range(0, len(part), BLOCK):
+                        block = part[i:i + BLOCK]
+                        if block.strip(b"\0"):
+                            self.blocks[(start + i) // BLOCK] = block.ljust(BLOCK, b"\0")
+                    start += len(part)
+
+    def __eq__(self, other):
+        return self.blocks == other.blocks
+
+    def __getitem__(self, span):
+        """Bytes within one block."""
+        block, offset = divmod(span.start, BLOCK)
+        return self.blocks.get(block, bytes(BLOCK))[offset:offset + span.stop - span.start]
+
+    def changed(self, before):
+        """The blocks that differ from `before`."""
+        return sorted(i for i in self.blocks.keys() | before.blocks.keys() if self.blocks.get(i) != before.blocks.get(i))
+
+
 def table(view):
-    with open(view, "rb") as f:
-        raw = f.read()
+    raw = Disk(view)
     out = []
     for lba, entries_lba in ((1, 2), (BLOCKS - 1, BLOCKS - 2)):
         h = raw[lba * BLOCK:lba * BLOCK + 92]
@@ -101,14 +137,14 @@ def main(program):
 
     with tempfile.TemporaryDirectory() as folder:
         disks = make(folder, fs_blocks, fs_blocks - 200_000)
-        before = open(disks[0], "rb").read()
+        before = Disk(disks[0])
 
         code, out = run(program, folder, "rd=md0", *disks)
-        case("no argument only reports", code == 1 and "report only" in out and open(disks[0], "rb").read() == before)
+        case("no argument only reports", code == 1 and "report only" in out and Disk(disks[0]) == before)
         case("the report names both entries and the chunk size", "1 System" in out and "2 Data" in out and "chunks of 16 MB" in out)
 
         code, out = run(program, folder, "rd=md0 orchard-data=%d orchard-table=0" % three, *disks)
-        case("shrink only leaves the table", code == 0 and "DONE" in out and open(disks[0], "rb").read() == before)
+        case("shrink only leaves the table", code == 0 and "DONE" in out and Disk(disks[0]) == before)
 
         code, out = run(program, folder, "rd=md0 orchard-data=%d" % three, *disks)
         entries, raw = table(disks[0])
@@ -120,12 +156,12 @@ def main(program):
         case("Linux takes the rest and ends where Data ended", entries[2][:16] == LINUX and lfirst == last + 1 and llast == DATA_LAST and lattributes == 0)
         case("Linux has a name and a random identity", entries[2][56:66] == "Linux".encode("utf-16-le") and entries[2][16:32] != bytes(16))
         case("System and the fourth entry are untouched", entries[0] == before[2 * BLOCK:2 * BLOCK + 128] and entries[3] == bytes(128))
-        changed = [i // BLOCK for i in range(0, len(raw), BLOCK) if raw[i:i + BLOCK] != before[i:i + BLOCK]]
+        changed = raw.changed(before)
         case("only the four table blocks changed", changed == [1, 2, BLOCKS - 2, BLOCKS - 1])
 
         after = raw
         code, out = run(program, folder, "rd=md0 orchard-data=%d" % three, *disks)
-        case("a second run changes nothing", code == 0 and "already ends there" in out and open(disks[0], "rb").read() == after)
+        case("a second run changes nothing", code == 0 and "already ends there" in out and Disk(disks[0]) == after)
 
     with tempfile.TemporaryDirectory() as folder:
         disks = make(folder, fs_blocks, fs_blocks - 200_000)
@@ -136,20 +172,20 @@ def main(program):
 
     with tempfile.TemporaryDirectory() as folder:
         disks = make(folder, three // BLOCK, three // BLOCK - 1000, count=2)
-        before = open(disks[0], "rb").read()
+        before = Disk(disks[0])
         code, out = run(program, folder, "orchard-data=%d" % three, *disks)
         entries, raw = table(disks[0])
-        counts = [struct.unpack_from("<I", raw, lba * BLOCK + 80)[0] for lba in (1, BLOCKS - 1)]
+        counts = [struct.unpack("<I", raw[lba * BLOCK + 80:lba * BLOCK + 84])[0] for lba in (1, BLOCKS - 1)]
         first, last, attributes = struct.unpack_from("<QQQ", entries[1], 32)
         lfirst, llast = struct.unpack_from("<QQ", entries[2], 32)
         case("a table of two entries grows to four", code == 0 and "DONE" in out and counts == [4, 4])
         case("the grown table holds Data, Linux and one empty entry", (last - first + 1) * BLOCK == three and attributes == 3 << 48 and entries[2][:16] == LINUX and lfirst == last + 1 and llast == DATA_LAST and entries[3] == bytes(128))
-        changed = [i // BLOCK for i in range(0, len(raw), BLOCK) if raw[i:i + BLOCK] != before[i:i + BLOCK]]
+        changed = raw.changed(before)
         case("growing changes only the four table blocks", changed == [1, 2, BLOCKS - 2, BLOCKS - 1])
 
     with tempfile.TemporaryDirectory() as folder:
         disks = make(folder, fs_blocks, fs_blocks - 200_000)
-        original = open(disks[0], "rb").read()
+        original = Disk(disks[0])
         run(program, folder, "orchard-data=%d" % three, *disks)
         code, out = run(program, folder, "orchard-data=all", *disks)
         entries, raw = table(disks[0])
@@ -161,14 +197,14 @@ def main(program):
         case("the table is byte for byte the one before the shrink", raw == original)
         case("Data's file system grew to its entry", blocks == fs_blocks and "growing Data" in out)
         code, out = run(program, folder, "orchard-data=all", *disks)
-        case("all with nothing behind Data changes nothing", code == 0 and "nothing behind Data" in out and "already" in out and open(disks[0], "rb").read() == original)
+        case("all with nothing behind Data changes nothing", code == 0 and "nothing behind Data" in out and "already" in out and Disk(disks[0]) == original)
 
     for name, state, words in (("a key store with one group", "1", "fewer than 2 groups"), ("an unreadable key store", "", "not readable")):
         with tempfile.TemporaryDirectory() as folder:
             disks = make(folder, fs_blocks, fs_blocks - 200_000)
-            before = open(disks[0], "rb").read()
+            before = Disk(disks[0])
             code, out = run(program, folder, "orchard-data=%d" % three, *disks, key_store=state)
-            case("refused: " + name, "STOPPED" in out and words in out and open(disks[0], "rb").read() == before)
+            case("refused: " + name, "STOPPED" in out and words in out and Disk(disks[0]) == before)
     with tempfile.TemporaryDirectory() as folder:
         disks = make(folder, fs_blocks, fs_blocks - 200_000)
         code, out = run(program, folder, "orchard-data=%d orchard-gate=0" % three, *disks, key_store="1")
@@ -233,17 +269,17 @@ def main(program):
     for name, how, size, words in refusals:
         with tempfile.TemporaryDirectory() as folder:
             disks = make(folder, fs_blocks, how.get("free", fs_blocks - 200_000), how.get("journal", True), how.get("third"))
-            before = open(disks[0], "rb").read()
+            before = Disk(disks[0])
             code, out = run(program, folder, "orchard-data=%d" % size, *disks)
-            case("refused: " + name, "STOPPED" in out and words in out and open(disks[0], "rb").read() == before)
+            case("refused: " + name, "STOPPED" in out and words in out and Disk(disks[0]) == before)
 
     with tempfile.TemporaryDirectory() as folder:
         disks = make(folder, fs_blocks, fs_blocks - 200_000)
         with open(disks[0], "r+b") as f:
             f.seek(2 * BLOCK + 130); f.write(b"\xff")
-        before = open(disks[0], "rb").read()
+        before = Disk(disks[0])
         code, out = run(program, folder, "orchard-data=%d" % three, *disks)
-        case("refused: a table whose checksum differs", "STOPPED" in out and open(disks[0], "rb").read() == before)
+        case("refused: a table whose checksum differs", "STOPPED" in out and Disk(disks[0]) == before)
 
     print("%d failed" % len(failures))
     return 1 if failures else 0
