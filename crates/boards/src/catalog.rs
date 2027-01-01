@@ -824,6 +824,12 @@ impl Board {
         self.dir.join("boot.json").is_file()
     }
 
+    /// Whether one firmware of the board's boot data names every one of
+    /// these inputs (`RestoreRamDisk`, `RestoreKernelCache`).
+    pub fn names_inputs(&self, names: &[&str]) -> bool {
+        self.boot_data().is_ok_and(|data| data.firmware.values().any(|firmware| names.iter().all(|name| firmware.inputs.contains_key(*name))))
+    }
+
     /// The board's boot data, read from `boot.json`.
     pub fn boot_data(&self) -> Result<BootData> {
         let path = self.dir.join("boot.json");

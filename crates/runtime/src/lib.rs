@@ -139,6 +139,12 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 if fits.is_empty() {
                     return None;
                 }
+                // On the 32-bit chips the ramdisk is Apple's restore system
+                // as the board's data names it: a board without it has no
+                // such route (as the ibss route without its iBoot firmware).
+                if helper == Helper::Ramdisk && chip.image_format == "img3" && !board.names_inputs(&["RestoreRamDisk", "RestoreKernelCache"]) {
+                    return None;
+                }
                 let mut versions = Vec::new();
                 for fit in &fits {
                     // No versions named: any.
@@ -925,6 +931,35 @@ mod tests {
         assert!(w.update(vec![seen("a", UsbMode::Recovery)]).is_empty(), "unchanged: nothing");
         assert!(matches!(w.update(vec![seen("a", UsbMode::Dfu)])[..], [Event::Attached { mode: UsbMode::Dfu, .. }]));
         assert!(matches!(w.update(vec![])[..], [Event::Detached { .. }]));
+    }
+
+    /// In an orchard checkout (`ORCHARD_TEST_DATA`): a 32-bit board has the
+    /// ramdisk route exactly where its boot data names Apple's restore
+    /// system, and every board still has its ways to start.
+    #[test]
+    fn a_32_bit_board_has_the_ramdisk_route_with_its_restore_system() {
+        let Ok(dir) = std::env::var("ORCHARD_TEST_DATA") else {
+            eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+            return;
+        };
+        let catalog = Catalog::open(std::path::Path::new(&dir)).unwrap();
+        let mut with = Vec::new();
+        for name in catalog.boards().unwrap() {
+            let Ok(board) = catalog.board(&name) else { continue };
+            let Ok(chip) = catalog.board_chip(&board) else { continue };
+            if chip.image_format != "img3" {
+                continue;
+            }
+            let routes = routes_of(&catalog, &board);
+            let offered = routes.access.iter().any(|a| a.helper == Helper::Ramdisk);
+            assert_eq!(offered, board.names_inputs(&["RestoreRamDisk", "RestoreKernelCache"]), "{}", board.name);
+            assert!(!routes.boot.is_empty() || !board.has_boot_data(), "{}: the routes file reads", board.name);
+            if offered {
+                with.push(board.name.clone());
+            }
+        }
+        eprintln!("the ramdisk route on: {with:?}");
+        assert!(with.iter().any(|name| name == "n94"), "{with:?}");
     }
 
     /// The installer's device (j71b's chip and board, ECID 11223344556677)
