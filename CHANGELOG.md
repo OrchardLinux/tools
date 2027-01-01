@@ -19,6 +19,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   installer app. On 64-bit devices the install waited for it without end.
   A finishing step that runs for half an hour without ending is reported
   too, and the run log says every minute which step the device is on.
+- `orchard install --disk` goes on where nothing can resize the device's
+  iPadOS: a disk file needs no room on it. Without a terminal it was refused,
+  and in one it waited for a restart.
+- A 32-bit device whose own iOS starts the install, found in recovery mode,
+  is asked to restart first in the window, without a terminal and with
+  `--json`, in place of "isn't supported yet".
+- A refused resize no longer ends in "needs iPadOS ." without a version.
 - `orchard install omarchy-a --channel dev` takes the system's `edge` channel
   (and `edge` its `dev`) in a terminal too, in place of "Omarchy A has no dev
   channel".

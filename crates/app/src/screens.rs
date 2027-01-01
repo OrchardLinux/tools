@@ -741,17 +741,7 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
 
 /// 2.6: the device runs a version no helper takes.
 fn version_unsupported(device: &Device, cx: &mut Context<Installer>) -> Div {
-    let (name, os) = kind(device);
-    let ranges: Vec<String> = device
-        .routes
-        .access
-        .iter()
-        .flat_map(|a| &a.versions)
-        .map(|(from, to)| match to {
-            Some(to) => format!("{from} to {to}"),
-            None => format!("{from} or later"),
-        })
-        .collect();
+    let (_, os) = kind(device);
     let header = div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("This {os} version isn't supported yet"))).child(
         div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(model_text(device))).child(badge("not supported", RED)),
     );
@@ -764,7 +754,7 @@ fn version_unsupported(device: &Device, cx: &mut Context<Installer>) -> Div {
         .child(div().text_size(px(14.)).text_color(c(BLUE)).child("See supported devices on GitHub"))
         .child(icon("arrow-up-right", 14., c(BLUE)));
     let link = div().pt(px(4.)).flex().flex_row().child(pressable(supported, link_ring, cx, |_, _, cx| cx.open_url(SUPPORTED_DEVICES)));
-    column().child(header).child(div().w(px(342.)).flex().flex_col().gap(px(10.)).child(paragraph(format!("Making room on this {name} needs {os} {}.", ranges.join(" or ")))).child(link))
+    column().child(header).child(div().w(px(342.)).flex().flex_col().gap(px(10.)).child(paragraph(orchard_flow::for_model(device.model, &orchard_flow::rules::no_room_text(device)))).child(link))
 }
 
 /// 1.7: in DFU, but not supported.

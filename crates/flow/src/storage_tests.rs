@@ -210,6 +210,39 @@ fn the_disk_file_is_taken_as_disk_does() {
     assert!(e.is_empty() && !flow.disk_install);
 }
 
+/// tools#438: `--disk` on a device no helper fits, from its own system, for
+/// a run that settles no storage (without a terminal, --json): a disk file
+/// resizes nothing, so the install goes on. Without one it stays.
+#[test]
+fn a_disk_install_needs_no_helper() {
+    let options = Options { kloader: false, ..Options::default() };
+    for device in [phone32(), j317("26.2")] {
+        for disk in [true, false] {
+            let flow = Flow { options: options.clone(), disk_install: disk, ..Flow::new() };
+            let attached = Event::Attached { device: device.clone(), mode: UsbMode::Normal };
+            let (flow, _) = steps(flow, vec![attached, Event::Skip, Event::ConfirmSkip]);
+            assert_eq!(!matches!(flow.state, State::Found { .. }), disk, "{} {disk}: {:?}", device.name, flow.state);
+        }
+    }
+}
+
+/// tools#438: a device its own iOS takes into kDFU, found in recovery mode,
+/// is restarted into iOS first, also for a disk file: skipped from there it
+/// would wait for a board of the user's.
+#[test]
+fn recovery_mode_goes_back_to_ios_where_ios_enters_kdfu() {
+    for disk in [true, false] {
+        let flow = Flow { disk_install: disk, ..Flow::new() };
+        let (flow, _) = steps(flow, vec![Event::Attached { device: phone32(), mode: UsbMode::Recovery }, Event::Skip, Event::ConfirmSkip]);
+        assert!(matches!(flow.state, State::Found { mode: UsbMode::Recovery, .. }), "{disk}: {:?}", flow.state);
+        let found = |options: &Options, mode| rules::found(App::Installer, options, &phone32(), mode, false);
+        assert_eq!(found(&flow.options, UsbMode::Recovery).next, rules::Next::RestartNormally);
+        assert_eq!(found(&flow.options, UsbMode::Normal).next, rules::Next::Install);
+        // A run that only makes room has nothing to go back for.
+        assert_eq!(found(&Options { only_room: true, ..Options::default() }, UsbMode::Recovery).next, rules::Next::VersionUnsupported);
+    }
+}
+
 fn account() -> Account {
     Account { username: "tablet".into(), password: "correct horse".into(), password_again: "correct horse".into(), pin: "123456".into(), pin_again: "123456".into(), ssh: true, pin_asked: true, none: false }
 }
