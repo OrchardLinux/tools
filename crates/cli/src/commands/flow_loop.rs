@@ -1823,6 +1823,17 @@ mod room_tests {
         assert!(!shown.contains("How to start it"), "{shown}");
     }
 
+    /// With `--no-kloader` a kDFU phone that no tool of ours opens waits for
+    /// the person's board, and the line says that, not kDFU.
+    #[test]
+    fn no_kloader_waits_for_the_board_not_for_kdfu() {
+        let kdfu = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
+        let (program, mut options) = program_of(App::Launcher);
+        options.flow_options.kloader = false;
+        let shown = plays_as((program, options), &kdfu, &[("in pwned DFU mode with your board", "")]).shown.join("\n");
+        assert!(!shown.contains("kDFU"), "{shown}");
+    }
+
     /// A device with one way is asked nothing: a kDFU phone that no tool of
     /// ours starts from DFU mode, and the iPad whatever its boot route.
     #[test]

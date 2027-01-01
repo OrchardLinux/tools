@@ -28,7 +28,7 @@ pub fn step(cx: &Cx) -> Step {
             }
         }
         State::WaitPwned { device, failed, restarting, .. } => {
-            let now = match (device.routes.kdfu, *restarting) {
+            let now = match (device.routes.kdfu && flow.options.kloader, *restarting) {
                 (true, _) => "Put your iPad in kDFU mode",
                 (_, true) => "Your iPad restarts first, then use your board",
                 (_, false) => "Put your iPad in pwned DFU mode with your board",
