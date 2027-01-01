@@ -232,8 +232,16 @@ mod tests {
         assert_eq!(checked(b, uid() + 1).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
+    /// Held while a test of this binary starts a process, and while one
+    /// lets go of the lock: a child forked in between has a copy of the
+    /// lock's file (the same open file, so the same flock) until its exec
+    /// closes it, and the lock would stay held. `spawn` returns once the
+    /// child has exec'd (std reports a failed exec through a pipe).
+    static FORKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn one_server_holds_the_lock() {
+        let _no_fork = FORKS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("usbmuxd.lock");
         let first = lock(&path).unwrap();
@@ -271,7 +279,9 @@ mod tests {
         std::fs::write(&script, format!("#!/bin/sh\n{body}\necho \"$1 $s $$\" > {}\necho logged >&2\n", out.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let log = dir.path().join("log");
+        let no_fork = FORKS.lock().unwrap_or_else(|e| e.into_inner());
         spawn(&script, Some(&log)).unwrap();
+        drop(no_fork);
         let started = Instant::now();
         while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("logged")) && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
