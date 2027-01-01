@@ -103,6 +103,8 @@ pub struct Local {
     pub place: PlaceAt,
     /// The split screen.
     pub split: SplitAt,
+    /// kDFU was chosen where DFU mode is possible too.
+    pub kdfu: bool,
     /// How often iOS's root password was asked for.
     pub passwords: u32,
     /// The Apple ID typed, for its password's question.
@@ -185,6 +187,8 @@ pub enum StepId {
     DiskExists,
     /// A file the step waits for couldn't be fetched: once more, or leave.
     FetchFailed,
+    /// DFU mode or kDFU, on a device that starts from both.
+    StartWay,
     DfuWay,
     DfuList,
     DfuFailed,
@@ -642,7 +646,7 @@ pub fn act(flow: &Flow, program: &Program, local: &Local, step: &Step, answer: A
         Connect | Device | Usbmuxd | DiskExists | Wait | End => step_device::act(&cx, step, answer),
         System | Version => step_system::act(&cx, step, answer),
         Wish | SkipConfirm | EraseOwn | Route | PasscodeHistory | IosVersion => step_found::act(&cx, step, answer),
-        DfuWay | DfuList | DfuFailed | LinuxPassword | LinuxSilent | StartFailed | KdfuPassword | KdfuFailed | Download => step_dfu::act(&cx, step, answer),
+        StartWay | DfuWay | DfuList | DfuFailed | LinuxPassword | LinuxSilent | StartFailed | KdfuPassword | KdfuFailed | Download => step_dfu::act(&cx, step, answer),
         HelperFailed | AppleId | ApplePassword | AppleCode => step_helper::act(&cx, step, answer),
         Split | SplitErase | NoRoomToSplit => step_storage::act(&cx, step, answer),
         Account | Place | EraseAll | ConfirmErase | NoRoom => step_account::act(&cx, step, answer),

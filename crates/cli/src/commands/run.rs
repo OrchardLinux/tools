@@ -115,6 +115,9 @@ pub struct Args {
     /// the default wherever it works
     #[arg(long, value_name = "ROUTE")]
     boot: Option<String>,
+    /// Don't take a device running iOS into kDFU: start it from DFU mode
+    #[arg(long)]
+    no_kloader: bool,
     /// Linux: run the exploit on one CPU core and keep the others busy until
     /// it is through, for computers where it only succeeds under load (also
     /// ORCHARD_BUSY_CPU=1)
@@ -749,19 +752,85 @@ fn ask_ramdisk_program(socket: &Path, token: &str, deadline: &Deadline, say: &dy
 
 /// The one device in DFU mode that --ecid and --location leave, waited for
 /// up to `wait`.
-/// A device on USB that isn't in DFU mode yet is guided there first, as
-/// `orchard dfu enter` does it (on a terminal; JSON and scripts keep
-/// waiting): iOS into recovery mode, then the button steps; a jailbroken
-/// 32-bit board whose data enters by `kdfu` goes into kDFU from its own iOS
-/// (kloader), unless `kloader` is off.
-pub(crate) fn guide_first(global: &Global, wait: u64, kloader: bool) -> Result<()> {
-    if global.json || !std::io::IsTerminal::is_terminal(&std::io::stdout()) || !find(global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
-        return Ok(());
+/// A device on USB that isn't in DFU mode yet is guided there first, in the
+/// steps of `orchard dfu enter` (JSON and scripts keep waiting), under the
+/// command's own name `title`: with several connected the person picks one,
+/// iOS goes into recovery mode, then the button steps; a jailbroken 32-bit
+/// board whose data enters by `kdfu` goes into kDFU from its own iOS
+/// (kloader), unless `kloader` is off. Returns the device flags for what
+/// comes after: the device that was guided, and no other.
+///
+/// A 32-bit phone that went into DFU mode for the person's board is waited
+/// for until that has opened it, up to `board` (`say` says so).
+pub(crate) fn guide_first(global: &Global, title: &str, wait: u64, kloader: bool, board: Duration, say: &dyn Fn(&str)) -> Result<Global> {
+    let mut global = global.clone();
+    if global.json || !std::io::IsTerminal::is_terminal(&std::io::stdout()) || !find(&global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
+        return Ok(global);
     }
-    if elsewhere(&orchard_usb::list().map_err(usb::error)?) && !super::install::guide_to_dfu(global, wait, kloader).0 {
+    if !elsewhere(&orchard_usb::list().map_err(usb::error)?) {
+        return Ok(global);
+    }
+    // The steps draw on the terminal itself: what this command copies into
+    // the run log is given back to it meanwhile.
+    let logged = orchard_cache::runlog::path().is_some();
+    orchard_cache::runlog::release_stderr();
+    if !super::term::interactive() {
+        if logged {
+            orchard_cache::runlog::capture_stderr(true);
+        }
+        return match super::install::guide_to_dfu(&global, wait, kloader).0 {
+            true => Ok(global),
+            false => Err(Error::new(Code::NoDevice, "the device did not reach DFU mode")),
+        };
+    }
+    // SAFETY: the steps catch Ctrl-C themselves; what it did before is put
+    // back for the rest of the command.
+    let interrupt = unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+    let (ended, flow) = {
+        let ui = super::prompts::Ui::start(title, false);
+        let (ended, flow) = super::flow_loop::into_dfu(&ui, &global, wait, kloader, false);
+        if let super::flow_loop::Ended::Failed(error) = &ended {
+            ui.failed(error);
+        }
+        (ended, flow)
+    };
+    unsafe { libc::signal(libc::SIGINT, interrupt) };
+    orchard_cache::runlog::release_stderr();
+    if !matches!(ended, super::flow_loop::Ended::Done) {
+        // How it ended stands on the terminal already.
+        output::already_said(ended.status());
         return Err(Error::new(Code::NoDevice, "the device did not reach DFU mode"));
     }
-    Ok(())
+    orchard_cache::runlog::capture_stderr(true);
+    if let Some(ecid) = flow.state.device().and_then(|device| guided(&device.id.0)) {
+        global.device.ecid = Some(ecid);
+    }
+    if flow.state.device().is_some_and(|device| for_board(&device.routes, flow.options.kloader)) {
+        let found = find(&global, Duration::from_secs(30))?;
+        if closed(&found) {
+            say("Waiting for the device in pwned DFU mode");
+            wait_pwned(&found, board, || orchard_usb::list().map_err(usb::error))?;
+        }
+    }
+    Ok(global)
+}
+
+/// Whether a device guided into DFU mode goes there for the person's board:
+/// kDFU was not chosen, and no tool of ours opens it.
+fn for_board(routes: &orchard_flow::Routes, kloader: bool) -> bool {
+    routes.kdfu && !routes.from_dfu && !kloader
+}
+
+/// Whether `device`, in DFU mode, is a boot ROM nothing has opened: it names
+/// its version (`SRTG`), which an iBSS in kDFU doesn't, and has no mark.
+fn closed(device: &Device) -> bool {
+    device.identity.iboot.is_some() && device.identity.pwned.is_none()
+}
+
+/// The ECID a flow knows a device by, as the device flags take it. None
+/// where it has none ("board-n94", "udid-...").
+fn guided(id: &str) -> Option<String> {
+    u64::from_str_radix(id, 16).ok().map(|_| id.to_owned())
 }
 
 /// Whether a device on USB runs something Orchard takes into DFU mode from:
@@ -852,13 +921,13 @@ fn firmware_origin(board: &str, recipe: &orchard_boards::catalog::Recipe) -> orc
 /// The one device in DFU mode, and the board its chip and board numbers
 /// name. A session follows it from here on, at its port, with its lock.
 fn from_dfu(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str)) -> Result<(Session<Host>, Device, orchard_flow::Device)> {
-    guide_first(global, args.wait, true)?;
+    let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
+    let global = &guide_first(global, "orchard run", args.wait, !args.no_kloader, most, say)?;
     let found = find(global, Duration::from_secs(args.wait))?;
     // Where a board enters the boot ROM, the person brings the device into
     // pwned DFU mode; run waits for that, as install and launch do.
     let found = match board_enters(catalog, &found) {
         true => {
-            let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
             match global.json {
                 true => {
                     let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"}));

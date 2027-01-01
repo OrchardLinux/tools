@@ -181,7 +181,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
             (session, found.clone(), device)
         }
         None => {
-            super::run::guide_first(global, args.wait, !args.kdfu.no_kloader)?;
+            let global = &super::run::guide_first(global, "orchard launch", args.wait, !args.kdfu.no_kloader, orchard_runtime::flags::pwned_dfu_wait(), &say)?;
             let wait = match args.wait {
                 0 => Duration::from_secs(u64::MAX / 4),
                 s => Duration::from_secs(s),

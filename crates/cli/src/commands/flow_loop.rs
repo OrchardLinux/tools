@@ -1243,7 +1243,7 @@ pub fn dfu_enter(global: &crate::args::Global, wait: u64, demo: Option<crate::ar
         if let Some(case) = demo {
             demo_dfu(case);
         }
-        into_dfu(&ui, global, wait, demo.is_some())
+        into_dfu(&ui, global, wait, true, demo.is_some()).0
     })();
     if let Ended::Failed(error) = &ended {
         ui.failed(error);
@@ -1268,12 +1268,14 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
 }
 
 /// The launcher's flow up to DFU mode, where nothing is started, in a
-/// frame that is there already.
-pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, demo: bool) -> Ended {
-    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, picks_device: true, quiet_fetches: true, ..Default::default() };
+/// frame that is there already; and the flow as it ended, which knows the
+/// device. A jailbroken 32-bit one goes into kDFU from its own iOS, unless
+/// `kloader` is off.
+pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, kloader: bool, demo: bool) -> (Ended, Flow) {
+    let options = orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, picks_device: true, quiet_fetches: true, ..Default::default() };
     let driver = install::driver_options(orchard_flow::App::Launcher, global, None, None, None, false, None, None, None, None, options);
     let program = Program { app: orchard_flow::App::Launcher, answers: flow_view::Answers::default(), ends: flow_view::EndsAt::Dfu, demo, ready: 0 };
-    play(ui, &program, driver, wait).0
+    play(ui, &program, driver, wait)
 }
 
 /// Why the driver didn't start, in the words the steps have for it.
@@ -1415,7 +1417,7 @@ mod tests {
     #[test]
     fn the_32_bit_phone_is_asked_about_the_storage_with_its_rows_greyed() {
         let script = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
-        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r")].into_iter().chain(ACCOUNT).chain([("Enter install", "\r"), ("◆  Install Omarchy A?", "\r"), ("effect:StartInstall", "")]).collect();
+        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● kDFU", "\r"), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r")].into_iter().chain(ACCOUNT).chain([("Enter install", "\r"), ("◆  Install Omarchy A?", "\r"), ("effect:StartInstall", "")]).collect();
         let played = plays_as(terminal(), &script, &steps);
         eprintln!("{}", played.shown.join("\n"));
         // Taken as it is: into kDFU from its iOS, and the install on the
@@ -1431,7 +1433,7 @@ mod tests {
     #[test]
     fn the_32_bit_phones_question_shows_every_row() {
         let script = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
-        let played = plays_as(terminal(), &script, &[("◆  System", "\r"), ("◆  Version", "\r"), ("● A disk file on this computer", "")]);
+        let played = plays_as(terminal(), &script, &[("◆  System", "\r"), ("◆  Version", "\r"), ("● kDFU", "\r"), ("● A disk file on this computer", "")]);
         eprintln!("{}", played.shown.join("\n"));
         let from = played.shown.iter().position(|row| row == "◆  Storage").expect("the question");
         let rows: Vec<&str> = played.shown[from + 1..from + 5].iter().map(String::as_str).collect();
@@ -1647,6 +1649,10 @@ mod tests {
         const NAME: &str = "commands::flow_loop::tests::no_line_of_the_log_reaches_the_terminal";
         const ALONE: &str = "ORCHARD_TEST_FLOW_LOOP_LOG";
         if let Some(log) = std::env::var_os(ALONE) {
+            // The switches of a test that ran beside this one's start.
+            for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("ORCHARD_DEMO_")) {
+                std::env::remove_var(name);
+            }
             std::env::set_var("ORCHARD_DEMO_ENV", "fresh");
             let (program, options) = terminal();
             let ui = Ui::on(term::Term::new(Some(std::path::Path::new(&log))), "orchard install");
@@ -1776,6 +1782,96 @@ mod room_tests {
         assert!(!played.effects.iter().any(|e| matches!(e, Effect::ListEntries(_) | Effect::BootEntry(_) | Effect::EnterRecovery(_))), "{:#?}", played.effects);
         let shown = played.shown.join("\n");
         assert!(shown.contains("◇  DFU mode\n│  Ready, let go of the buttons\n│\n└  iPad is in DFU mode"), "{shown}");
+    }
+
+    /// The iPhone 5 in its own iOS beside another phone, startable from DFU
+    /// mode and by kDFU.
+    const BOTH_WAYS: [(&str, &str); 4] = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1"), ("ORCHARD_DEMO_FROM_DFU", "1"), ("ORCHARD_DEMO_SECOND", "1")];
+
+    /// `dfu enter` as `run` and `launch --disk` have it: with the picker.
+    fn guided(kloader: bool) -> (Program, driver::Options) {
+        let (program, mut options) = dfu_enter();
+        options.flow_options.picks_device = true;
+        options.flow_options.kloader = kloader;
+        (program, options)
+    }
+
+    /// Two phones: the one is picked, then how it starts, and DFU mode leads
+    /// to the same question as on every device. kloader is not run.
+    #[test]
+    fn a_phone_with_both_ways_is_picked_and_then_asked_how_it_starts() {
+        let steps = [("◆  Device", DOWN), ("● iPhone 5", "\r"), ("◆  How to start it", ""), ("● DFU mode", "\r"), ("◆  How to enter DFU mode", "\r"), ("effect:EnterRecovery", "")];
+        let played = plays_as(guided(true), &BOTH_WAYS, &steps);
+        let shown = played.shown.join("\n");
+        eprintln!("{shown}");
+        assert!(shown.contains("◇  Device\n│  iPhone 5"), "{shown}");
+        assert!(shown.contains("◇  How to start it\n│  DFU mode\n│\n◇  How to enter DFU mode\n│  Through recovery"), "{shown}");
+        assert!(!played.effects.iter().any(|e| matches!(e, Effect::EnterKdfu { .. })), "{:#?}", played.effects);
+    }
+
+    /// kDFU chosen: kloader runs, once asked.
+    #[test]
+    fn kdfu_chosen_goes_in_from_ios() {
+        let steps = [("◆  Device", DOWN), ("● iPhone 5", "\r"), ("● DFU mode", DOWN), ("● kDFU", "\r"), ("effect:EnterKdfu", "")];
+        let played = plays_as(guided(true), &BOTH_WAYS, &steps);
+        let shown = played.shown.join("\n");
+        assert_eq!(shown.matches("How to start it").count(), 1, "{shown}");
+        assert!(!shown.contains("How to enter DFU mode") && !played.effects.iter().any(|e| matches!(e, Effect::EnterRecovery(_))), "{shown}");
+    }
+
+    /// `--no-kloader` has answered it: straight to the way into DFU mode.
+    #[test]
+    fn no_kloader_answers_how_it_starts() {
+        let steps = [("◆  Device", DOWN), ("● iPhone 5", "\r"), ("◆  How to enter DFU mode", "")];
+        let shown = plays_as(guided(false), &BOTH_WAYS, &steps).shown.join("\n");
+        assert!(!shown.contains("How to start it"), "{shown}");
+    }
+
+    /// With `--no-kloader` a kDFU phone that no tool of ours opens waits for
+    /// the person's board, and the line says that, not kDFU.
+    #[test]
+    fn no_kloader_waits_for_the_board_not_for_kdfu() {
+        let kdfu = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
+        let (program, mut options) = program_of(App::Launcher);
+        options.flow_options.kloader = false;
+        let shown = plays_as((program, options), &kdfu, &[("in pwned DFU mode with your board", "")]).shown.join("\n");
+        assert!(!shown.contains("kDFU"), "{shown}");
+    }
+
+    /// A kDFU phone that no tool of ours opens is asked too, in every
+    /// command: a board of the person's opens it from DFU mode. kDFU is lit,
+    /// as Enter needs no board then; DFU mode waits for the board.
+    #[test]
+    fn a_phone_for_the_board_is_asked_with_kdfu_lit() {
+        let kdfu = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
+        let install = || (program_of(App::Installer), &[("◆  System", "\r"), ("◆  Version", "\r")][..]);
+        let launch = || (program_of(App::Launcher), &[][..]);
+        let storage = &[("● A disk file on this computer", DOWN), ("● Skip this step", "\r")][..];
+        for (name, (program, before), after) in [("run", (guided(true), &[][..]), &[][..]), ("install", install(), storage), ("launch", launch(), &[][..])] {
+            let asked = [("◆  How to start it", ""), ("● kDFU", "\r")];
+            let steps: Vec<(&str, &str)> = before.iter().copied().chain(asked).chain(after.iter().copied()).chain([("effect:EnterKdfu", "")]).collect();
+            let played = plays_as(program, &kdfu, &steps);
+            assert_eq!(played.shown.join("\n").matches("How to start it").count(), 1, "{name}: {:#?}", played.shown);
+        }
+        let storage = &[storage[0], storage[1], ("● Don't skip", DOWN), ("● Skip", "\r")][..];
+        for (name, (program, before), after) in [("install", install(), storage), ("launch", launch(), &[][..])] {
+            let asked = [("● kDFU", UP), ("● DFU mode", "\r")];
+            let steps: Vec<(&str, &str)> = before.iter().copied().chain(asked).chain(after.iter().copied()).chain([("in pwned DFU mode with your board", "")]).collect();
+            let played = plays_as(program, &kdfu, &steps);
+            assert!(!played.effects.iter().any(|e| matches!(e, Effect::EnterKdfu { .. })), "{name}: {:#?}", played.effects);
+        }
+    }
+
+    /// A device with one way is asked nothing: the iPad, whatever its boot
+    /// route.
+    #[test]
+    fn one_way_is_no_question() {
+        for start in [None, Some(orchard_flow::Start::Ibss), Some(orchard_flow::Start::Palera1n), Some(orchard_flow::Start::Checkra1n)] {
+            let (program, mut options) = guided(true);
+            options.flow_options.start = start;
+            let played = plays_as((program, options), &[("ORCHARD_DEMO_FROM_DFU", "1")], &[("◆  How to enter DFU mode", "")]);
+            assert!(!played.shown.join("\n").contains("How to start it"), "{start:?} {:#?}", played.shown);
+        }
     }
 
     /// `--demo=missed` (`dfu enter --demo=back`): the buttons were missed

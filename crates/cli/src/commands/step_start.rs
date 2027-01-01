@@ -24,6 +24,9 @@ pub fn found(cx: &Cx) -> Step {
             step
         }
     };
+    if let Some(step) = super::step_dfu::start_way(cx) {
+        return step;
+    }
     if let Some(event) = flow.unasked(cx.program.app) {
         return found("launch goes on").sends([event]);
     }

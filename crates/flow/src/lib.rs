@@ -197,6 +197,9 @@ pub struct Routes {
     /// The device enters kDFU from its own jailbroken iOS: kloader starts a
     /// patched iBSS there (the board data's `[boot] entries` has `kdfu`).
     pub kdfu: bool,
+    /// On a board with `kdfu`: a tool of ours starts it from plain DFU mode
+    /// as well, with no board of the person's.
+    pub from_dfu: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2963,6 +2966,18 @@ impl Flow {
             }
             _ => None,
         }
+    }
+
+    /// Whether the device found in its own iOS starts in two ways, kDFU from
+    /// there or DFU mode (where the person's board opens it, or a tool of
+    /// ours: [`Routes::from_dfu`]), and nothing has chosen yet: the program
+    /// asks before it goes on. DFU mode is [`Options::kloader`] off.
+    /// Nothing says for sure that an iOS is not jailbroken (its SSH server
+    /// may only not be up yet), so the question is never left out for that;
+    /// where nothing goes on from here (an iOS that can't be resized), it is.
+    pub fn asks_start_way(&self, program: App) -> bool {
+        matches!(&self.state, State::Found { device, mode, confirm_skip: false, restart: false } if rules::kdfu_from_ios(&self.options, device, *mode)
+            && rules::found(self.app_for(program), &self.options, device, *mode, false).can_continue)
     }
 
     /// The device is ready for the install (or it has begun, with nothing

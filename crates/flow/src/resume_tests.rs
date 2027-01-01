@@ -27,6 +27,7 @@ fn ipad(version: &str) -> Device {
             ],
             boot: vec![Start::Palera1n, Start::Checkra1n, Start::Ibss],
             kdfu: false,
+            from_dfu: false,
         },
     }
 }
@@ -37,7 +38,7 @@ fn a12() -> Device {
     Device {
         id: DeviceId("0x9C9C".into()),
         board: "j171".into(),
-        routes: Routes { access: vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] }], boot: vec![Start::Ibss], kdfu: false },
+        routes: Routes { access: vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] }], boot: vec![Start::Ibss], kdfu: false, from_dfu: false },
         ..ipad("16.5")
     }
 }

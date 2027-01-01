@@ -84,6 +84,9 @@ fn asked(cx: &Cx, device: &Device, mode: UsbMode, confirm_skip: bool, restart: b
     if mode == UsbMode::Install && !restart && !flow.options.stop_in_dfu {
         return Step::waiting("found install", starting);
     }
+    if let Some(step) = super::step_dfu::start_way(cx) {
+        return step;
+    }
     // The one thing the screen offers goes without a question.
     // (Where only room is made, the way to make it is asked first.)
     if let Some(event) = flow.unasked(cx.program.app).filter(|_| !flow.options.only_room) {
@@ -470,7 +473,7 @@ mod tests {
         assert_eq!(rows(&found(UsbMode::Normal)), (names.map(str::to_owned).to_vec(), vec![true; 4], 0));
         // A 32-bit board in pwned DFU mode: nothing splits or erases it.
         let mut phone = found(UsbMode::PwnedDfu);
-        let old = Device { arm: true, routes: orchard_flow::Routes { access: Vec::new(), boot: vec![orchard_flow::Start::Ibss], kdfu: true }, ..device() };
+        let old = Device { arm: true, routes: orchard_flow::Routes { access: Vec::new(), boot: vec![orchard_flow::Start::Ibss], kdfu: true, from_dfu: false }, ..device() };
         phone.state = State::Found { device: old.clone(), mode: UsbMode::PwnedDfu, confirm_skip: false, restart: false };
         let (shown, can, on) = rows(&phone);
         assert_eq!((shown, can, on), (names.map(str::to_owned).to_vec(), vec![false, false, true, true], 2));
@@ -498,7 +501,7 @@ mod tests {
     fn an_ipad_no_helper_fits_is_asked_and_can_be_erased() {
         use orchard_flow::{Access, Helper, OsVersion, Routes, Start, Version};
         let access = vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(Version(15, 0, 0), Some(Version(18, 7, 1)))] }];
-        let pro = Device { os: OsVersion::Exact(Version(26, 2, 0)), routes: Routes { access, boot: vec![Start::Ibss], kdfu: false }, ..device() };
+        let pro = Device { os: OsVersion::Exact(Version(26, 2, 0)), routes: Routes { access, boot: vec![Start::Ibss], kdfu: false, from_dfu: false }, ..device() };
         for mode in [UsbMode::Normal, UsbMode::PwnedDfu] {
             let mut flow = found(mode);
             flow.state = State::Found { device: pro.clone(), mode, confirm_skip: false, restart: false };
@@ -642,6 +645,20 @@ mod tests {
         // In an install the same answer is the flow's.
         let cx = Cx { flow: &flow, program: &program(App::Installer), local: &Local::default() };
         assert!(act(&cx, &step, Answer::Row(app)).end.is_none());
+    }
+
+    /// A 32-bit board running iOS is asked how it starts for an install; a
+    /// resize that its iOS can't take is refused with no question before it.
+    #[test]
+    fn how_it_starts_is_asked_only_where_something_goes_on() {
+        use orchard_flow::{Options, Routes, Start, Version};
+        let phone = Device { arm: true, os: OsVersion::Exact(Version(10, 3, 4)), routes: Routes { access: Vec::new(), boot: vec![Start::Ibss], kdfu: true, from_dfu: false }, ..device() };
+        let mut flow = flow(State::Found { device: phone.clone(), mode: UsbMode::Normal, confirm_skip: false, restart: false });
+        flow.at = Some((phone.id.clone(), UsbMode::Normal));
+        flow.options = Options { wait_for_start: true, ..Default::default() };
+        assert!(flow.asks_start_way(App::Installer) && flow.asks_start_way(App::Launcher));
+        flow.options.only_room = true;
+        assert!(!flow.asks_start_way(App::Installer));
     }
 
     #[test]

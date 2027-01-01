@@ -16,6 +16,13 @@ line says which one is used. The example's build stays in the cached copy of
 the dev build and goes when that copy is replaced. An unknown name lists the
 examples. `orchard build NAME` builds one the same way.
 
+With a device that is not in DFU mode yet, `run` guides it there first, in
+the steps of [`orchard dfu enter`](low-level.md#dfu): with several connected it
+asks which one (`--device`, `--ecid` and `--location` answer that), and goes on
+with that one only. A jailbroken 32-bit board that enters by kDFU is taken
+there from its own iOS, or into DFU mode for your Raspberry Pi Pico: `run` asks
+"How to start it", and `--no-kloader` answers DFU mode.
+
 The device is started by its boot route
 ([install.md](install.md#how-the-device-is-entered)): `--boot ROUTE`, or
 `--ibss`, `--palera1n`, `--checkra1n`. m1n1 then boots the kernel, which

@@ -401,7 +401,10 @@ The same holds for `launch`.
   patch. `--kloader FILE` or `ORCHARD_KLOADER` (the file, or the folder
   `ios-kloader/build.sh` built it into) overrides the embedded build for
   development.
-- `--no-kloader` leaves it to you: the run waits for the device in kDFU.
+- In a terminal the run asks "How to start it" first: kDFU as above, or DFU
+  mode, where your board (a Raspberry Pi Pico with checkm8) opens the phone
+  and the run waits for it. `--no-kloader` answers DFU mode; `--yes` and
+  scripts take kDFU.
 - Where iOS still holds the whole disk, `--split` is the consent to shrink
   iOS's Data to 3 GiB first: over the same sign-in, `--ios-resize FILE` (or
   `ORCHARD_IOS_RESIZE`), the `resize-hfs-n42` helper, shrinks the filesystem

@@ -33,6 +33,7 @@ fn a10() -> Routes {
         ],
         boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
         kdfu: false,
+        from_dfu: false,
     }
 }
 
@@ -55,6 +56,7 @@ fn xr() -> Device {
             access: vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }],
             boot: vec![Start::Ibss],
             kdfu: false,
+            from_dfu: false,
         },
     }
 }
@@ -282,7 +284,7 @@ fn amethyst_takes_its_versions_in_the_datas_order() {
     assert_eq!(helper_fit(&below15, Helper::Amethyst), Fit::Later);
     assert_eq!(default_helper(&below15), Some(Helper::Checkra1n));
     // Where checkra1n doesn't reach (an A12), it is the one that may.
-    let a12 = Device { routes: Routes { access: vec![Access { named: false, helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] }], boot: vec![Start::Ibss], kdfu: false }, ..below15 };
+    let a12 = Device { routes: Routes { access: vec![Access { named: false, helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] }], boot: vec![Start::Ibss], kdfu: false, from_dfu: false }, ..below15 };
     assert_eq!(default_helper(&a12), Some(Helper::Amethyst));
     // Chosen where it can't work: the default.
     let amethyst = Options { helper: Some(Helper::Amethyst), ..Options::default() };
@@ -372,6 +374,7 @@ fn mini3() -> Device {
             access: vec![Access { named: false, helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] }],
             boot: vec![Start::Checkra1n, Start::Ibss],
             kdfu: false,
+            from_dfu: false,
         },
         ..ipad6()
     }
@@ -2982,7 +2985,7 @@ fn n42() -> Device {
         sequence: Sequence::HomePower,
         support: Support::Supported,
         os: OsVersion::Exact(Version(8, 4, 1)),
-        routes: Routes { access: vec![], boot: vec![Start::Ibss], kdfu: true },
+        routes: Routes { access: vec![], boot: vec![Start::Ibss], kdfu: true, from_dfu: false },
         arm: true,
         a11: false,
         passcode: None,
@@ -5573,7 +5576,7 @@ fn routed(os: &str, a11: bool, ramdisk: bool) -> Device {
     if ramdisk {
         access.insert(0, Access { named: true, helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] });
     }
-    Device { os: OsVersion::Exact(v(os)), a11, routes: Routes { access, boot: a10().boot, kdfu: false }, ..ipad6() }
+    Device { os: OsVersion::Exact(v(os)), a11, routes: Routes { access, boot: a10().boot, kdfu: false, from_dfu: false }, ..ipad6() }
 }
 
 #[test]

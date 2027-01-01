@@ -265,7 +265,7 @@ impl Routes {
     /// itself. Where it doesn't, the user brings the device into pwned DFU
     /// mode with a board of their own.
     pub fn needs_pwned(&self) -> bool {
-        !self.boot.is_empty() && !self.boot.iter().any(|s| matches!(s, Start::Palera1n | Start::Checkra1n))
+        !self.from_dfu && !self.boot.is_empty() && !self.boot.iter().any(|s| matches!(s, Start::Palera1n | Start::Checkra1n))
     }
 }
 

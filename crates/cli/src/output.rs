@@ -44,6 +44,16 @@ pub fn progress(global: &Global, text: &str) {
     }
 }
 
+/// The exit status of a command whose end a person has read already, in the
+/// steps it went through on the terminal; None: nothing was said yet.
+static SAID: std::sync::Mutex<Option<u8>> = std::sync::Mutex::new(None);
+
+/// The error the command returns next is on the terminal already: [`finish`]
+/// says nothing of it and exits with `status`.
+pub fn already_said(status: u8) {
+    *SAID.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+}
+
 pub fn finish(global: &Global, result: Result<Output, Error>) -> ExitCode {
     match result {
         Ok(out) if global.json => {
@@ -63,6 +73,10 @@ pub fn finish(global: &Global, result: Result<Output, Error>) -> ExitCode {
             }
         }
         Err(e) => {
+            if let Some(status) = SAID.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| !global.json) {
+                orchard_cache::runlog::line("orchard", &format!("error: {e}"));
+                return ExitCode::from(status);
+            }
             if global.json {
                 let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({ "error": e }));
             } else {
