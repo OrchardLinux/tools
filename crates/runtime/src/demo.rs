@@ -771,6 +771,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         if !on_steps && matches!(next.state, orchard_flow::State::DownloadSteps { .. }) {
             due.push((at(7.), Event::Attached { device: stick(), mode: UsbMode::PwnedDfu }));
         }
+        let fetches = effects.iter().any(|effect| matches!(effect, Effect::Fetch(_)));
         for effect in effects {
             observer.effect(&effect);
             match effect {
@@ -1172,6 +1173,11 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         if waits && !due.iter().any(|(_, e)| matches!(e, Event::Attached { .. })) {
             due.push((at(4.), Event::Detached { id: ipad().id }));
             due.push((at(8.), attached(UsbMode::Normal)));
+        }
+        // ORCHARD_DEMO_SLOW=SECONDS: each step that fetches takes that long
+        // before the program hears of it, as on a slow computer or line.
+        if let Some(slow) = std::env::var("ORCHARD_DEMO_SLOW").ok().and_then(|s| s.parse().ok()).filter(|_| fetches) {
+            std::thread::sleep(Duration::from_secs_f32(slow));
         }
         observer.changed(&next);
         next

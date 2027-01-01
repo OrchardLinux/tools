@@ -1840,7 +1840,7 @@ impl<O: Observer> Driver<O> {
             }
             // User input and work results, as they come; USB every half second.
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(_) if await_ios.is_some() => {}
+                Ok(event) if await_ios.is_some() && !matches!(event, Event::Told(_)) => drop(event),
                 Ok(Event::QuitUser) => {
                     if let Some((pid, name)) = &flow.used_by {
                         crate::using::quit(*pid, name);
