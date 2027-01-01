@@ -20,9 +20,13 @@ struct Cache {
     /// The recipes' work directories.
     work: Vec<Component>,
     kernel_trees: Vec<KernelTree>,
-    /// Bytes the build cache takes on disk, and its limit (0: none).
+    /// Bytes the build cache takes on disk, and the limit it keeps together
+    /// with the downloaded files (0: none).
     build_size: u64,
     build_limit: u64,
+    /// Bytes the downloaded files take on disk (partial ones included):
+    /// what counts against the limit besides the build cache.
+    downloads_size: u64,
     /// What a `rm` or `prune` deleted.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     removed: Vec<String>,
@@ -134,10 +138,11 @@ impl Report for Cache {
         };
         let _ = writeln!(
             text,
-            "{} build components, {} on disk with work directories, kernel trees and git objects ({limit}; \
-             ORCHARD_CACHE_BUDGET_GB)",
+            "{} build components, {} on disk with work directories, kernel trees and git objects; {} of downloaded \
+             files ({limit} for both together; ORCHARD_CACHE_BUDGET_GB)",
             self.components.len(),
-            human(self.build_size)
+            human(self.build_size),
+            human(self.downloads_size)
         );
         text.into_bytes()
     }
@@ -193,6 +198,7 @@ pub fn run(global: &Global, command: &CacheCommand) -> Result<Output> {
             })
             .collect(),
         build_size: manage::usage(&build),
+        downloads_size: orchard_cache::downloads::usage(build.root()),
         build_limit: manage::budget(),
         removed,
     }

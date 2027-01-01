@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Orchard's cache limit (20 GiB, `ORCHARD_CACHE_BUDGET_GB`) covers the
+  downloaded files too, not only the build cache: after each download, and
+  before each build, the least recently used go first, such as the root
+  images of older releases. A file a running command uses and a download in
+  progress always stay. `orchard cache ls` shows the downloads' size beside
+  the build cache's (`downloads_size` in `--json`).
 - A device that stops answering while it finishes the install (its last
   steps after the system is written) is reported within two minutes, on every
   device: "the install system stopped answering", in the terminal and the

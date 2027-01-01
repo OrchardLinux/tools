@@ -45,4 +45,8 @@ the first time it is used, when no `orchard` is there yet.
 | `private/` | this computer's keys for SSH into a system it installed or built |
 | `logs/` | run logs |
 
-The limit of the build's part is 20 GiB (`ORCHARD_CACHE_BUDGET_GB`; 0: none).
+The limit is 20 GiB (`ORCHARD_CACHE_BUDGET_GB`; 0: none) for the build's
+part and the downloads in `files/` together. After each download, and before
+each build, the least recently used go until both fit: downloads (fetched
+again when something needs them), and the build's entries as [build.md](build.md)
+says. A download a running command uses, and one still in progress, stay.
