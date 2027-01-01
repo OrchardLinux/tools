@@ -1147,18 +1147,37 @@ static size_t operation_json(char *out, size_t room)
 	                (unsigned long long)observed, (unsigned long long)sh->target);
 }
 
-/* The computer's key for requests that change the storage: it writes 64
- * characters behind the mark before it sends the program. A program nobody
- * wrote one into takes any hello (a build run by hand). */
-static volatile const char token_slot[] = "ORCHARD-TOKEN=0000000000000000000000000000000000000000000000000000000000000000";
+/* The computer's key for requests that change the storage: 64 characters
+ * behind the mark, which it writes after the program in the program's own
+ * file (outside its signature), as for the 64-bit program. A program with
+ * none takes any hello (a build run by hand). */
+#ifdef HOST_TEST
+#define SELF getenv("ORCHARD_TEST_SELF")
+#else
+#define SELF "/usr/local/bin/restored_external"
+#endif
+static char token[65];
+
+static void read_token(void)
+{
+	static char file[256 << 10];
+	static const char mark[] = "ORCHARD-TOKEN=";
+	const char *self = SELF;
+	int fd = self ? open(self, O_RDONLY) : -1;
+	if (fd < 0)
+		return;
+	long n = 0, got;
+	while (n < (long)sizeof file && (got = read(fd, file + n, sizeof file - n)) > 0)
+		n += got;
+	close(fd);
+	for (long i = 0; i + 14 + 64 <= n; i++)
+		if (!memcmp(file + i, mark, 14))
+			memcpy(token, file + i + 14, 64);
+}
 
 static int token_fits(const char *line)
 {
-	const volatile char *token = token_slot + 14;
-	int set = 0;
-	for (int i = 0; i < 64; i++)
-		set |= token[i] != '0';
-	if (!set)
+	if (!token[0])
 		return 1;
 	const char *given = strstr(line, "\"token\"");
 	given = given ? strchr(given + 7, '"') : 0;
@@ -1373,6 +1392,7 @@ int main(void)
 		sleep(1);
 #endif
 	read_bootargs();
+	read_token();
 	const char *asked = argument("orchard-data"), *with_table = argument("orchard-table");
 	say("32-bit resize; %s", asked ? "changing Data" : "report only, nothing is changed");
 	report();

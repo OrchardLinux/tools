@@ -50,10 +50,12 @@ def make(folder, data_blocks_fs, free_blocks, journal=True, third=None, count=4)
     return view, data, medium
 
 
-def ask(program, args, view, data, medium, requests):
+def ask(program, args, view, data, medium, requests, itself=None):
     """Report mode, then the requests as the computer sends them over the cable: the answers, as JSON."""
     import json
     env = dict(os.environ, ORCHARD_TEST_VIEW=view, ORCHARD_TEST_DATA=data, ORCHARD_TEST_MEDIUM=medium, ORCHARD_TEST_SYSTEM=data, ORCHARD_TEST_ARGS=args, ORCHARD_TEST_LINUX_NODE=view, ORCHARD_TEST_SERVE="1")
+    if itself:
+        env["ORCHARD_TEST_SELF"] = itself
     done = subprocess.run([program], env=env, input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True, text=True, timeout=60)
     return [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
 
@@ -208,6 +210,19 @@ def main(program):
         answers = ask(program, "rd=md0", *disks, [{"hello": {"token": "x", "protocol": 1}}, {"split": {"apfs_bytes": full, "revision": again["revision"], "replacing": ["p3"]}}, {"snapshot": {}}])
         back = answers[2]["ok"]["layout"]
         case("the whole room gives everything back", len(back["partitions"]) == 2 and back["partitions"][1]["lastLBA"] == DATA_LAST and back["containerBytes"] == full)
+
+    with tempfile.TemporaryDirectory() as folder:
+        disks = make(folder, fs_blocks, fs_blocks - 200_000)
+        key = "0123456789abcdef" * 4
+        itself = os.path.join(folder, "program")
+        with open(itself, "wb") as f:
+            f.write(open(program, "rb").read() + b"ORCHARD-TOKEN=" + key.encode())
+        revision = ask(program, "rd=md0", *disks, [{"hello": {"token": key, "protocol": 1}}, {"snapshot": {}}], itself)[1]["ok"]["layout"]["revision"]
+        split = {"split": {"apfs_bytes": three, "revision": revision, "replacing": []}}
+        answers = ask(program, "rd=md0", *disks, [{"hello": {"token": "f" * 64, "protocol": 1}}, {"snapshot": {}}, split], itself)
+        case("another computer's key: the storage is reported, a split refused", "layout" in answers[1]["ok"] and answers[2]["error"]["message"] == "This computer did not start the ramdisk." and entries_of(disks[0])[2] == bytes(128))
+        answers = ask(program, "rd=md0", *disks, [{"hello": {"token": key, "protocol": 1}}, split], itself)
+        case("the key written after the program allows the split", answers[1] == {"ok": {}})
 
     refusals = [
         ("too little room for what is used", dict(free=100_000), three, "at least"),
