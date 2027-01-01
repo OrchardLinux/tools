@@ -1417,7 +1417,7 @@ mod tests {
     #[test]
     fn the_32_bit_phone_is_asked_about_the_storage_with_its_rows_greyed() {
         let script = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
-        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r")].into_iter().chain(ACCOUNT).chain([("Enter install", "\r"), ("◆  Install Omarchy A?", "\r"), ("effect:StartInstall", "")]).collect();
+        let steps: Vec<(&str, &str)> = [("◆  System", "\r"), ("◆  Version", "\r"), ("● kDFU", "\r"), ("● A disk file on this computer", DOWN), ("● Skip this step", "\r")].into_iter().chain(ACCOUNT).chain([("Enter install", "\r"), ("◆  Install Omarchy A?", "\r"), ("effect:StartInstall", "")]).collect();
         let played = plays_as(terminal(), &script, &steps);
         eprintln!("{}", played.shown.join("\n"));
         // Taken as it is: into kDFU from its iOS, and the install on the
@@ -1433,7 +1433,7 @@ mod tests {
     #[test]
     fn the_32_bit_phones_question_shows_every_row() {
         let script = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
-        let played = plays_as(terminal(), &script, &[("◆  System", "\r"), ("◆  Version", "\r"), ("● A disk file on this computer", "")]);
+        let played = plays_as(terminal(), &script, &[("◆  System", "\r"), ("◆  Version", "\r"), ("● kDFU", "\r"), ("● A disk file on this computer", "")]);
         eprintln!("{}", played.shown.join("\n"));
         let from = played.shown.iter().position(|row| row == "◆  Storage").expect("the question");
         let rows: Vec<&str> = played.shown[from + 1..from + 5].iter().map(String::as_str).collect();
@@ -1649,6 +1649,10 @@ mod tests {
         const NAME: &str = "commands::flow_loop::tests::no_line_of_the_log_reaches_the_terminal";
         const ALONE: &str = "ORCHARD_TEST_FLOW_LOOP_LOG";
         if let Some(log) = std::env::var_os(ALONE) {
+            // The switches of a test that ran beside this one's start.
+            for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("ORCHARD_DEMO_")) {
+                std::env::remove_var(name);
+            }
             std::env::set_var("ORCHARD_DEMO_ENV", "fresh");
             let (program, options) = terminal();
             let ui = Ui::on(term::Term::new(Some(std::path::Path::new(&log))), "orchard install");
@@ -1834,13 +1838,34 @@ mod room_tests {
         assert!(!shown.contains("kDFU"), "{shown}");
     }
 
-    /// A device with one way is asked nothing: a kDFU phone that no tool of
-    /// ours starts from DFU mode, and the iPad whatever its boot route.
+    /// A kDFU phone that no tool of ours opens is asked too, in every
+    /// command: a board of the person's opens it from DFU mode. kDFU is lit,
+    /// as Enter needs no board then; DFU mode waits for the board.
+    #[test]
+    fn a_phone_for_the_board_is_asked_with_kdfu_lit() {
+        let kdfu = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
+        let install = || (program_of(App::Installer), &[("◆  System", "\r"), ("◆  Version", "\r")][..]);
+        let launch = || (program_of(App::Launcher), &[][..]);
+        let storage = &[("● A disk file on this computer", DOWN), ("● Skip this step", "\r")][..];
+        for (name, (program, before), after) in [("run", (guided(true), &[][..]), &[][..]), ("install", install(), storage), ("launch", launch(), &[][..])] {
+            let asked = [("◆  How to start it", ""), ("● kDFU", "\r")];
+            let steps: Vec<(&str, &str)> = before.iter().copied().chain(asked).chain(after.iter().copied()).chain([("effect:EnterKdfu", "")]).collect();
+            let played = plays_as(program, &kdfu, &steps);
+            assert_eq!(played.shown.join("\n").matches("How to start it").count(), 1, "{name}: {:#?}", played.shown);
+        }
+        let storage = &[storage[0], storage[1], ("● Don't skip", DOWN), ("● Skip", "\r")][..];
+        for (name, (program, before), after) in [("install", install(), storage), ("launch", launch(), &[][..])] {
+            let asked = [("● kDFU", UP), ("● DFU mode", "\r")];
+            let steps: Vec<(&str, &str)> = before.iter().copied().chain(asked).chain(after.iter().copied()).chain([("in pwned DFU mode with your board", "")]).collect();
+            let played = plays_as(program, &kdfu, &steps);
+            assert!(!played.effects.iter().any(|e| matches!(e, Effect::EnterKdfu { .. })), "{name}: {:#?}", played.effects);
+        }
+    }
+
+    /// A device with one way is asked nothing: the iPad, whatever its boot
+    /// route.
     #[test]
     fn one_way_is_no_question() {
-        let kdfu = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
-        let shown = plays_as(guided(true), &kdfu, &[("effect:EnterKdfu", "")]).shown.join("\n");
-        assert!(!shown.contains("How to start it"), "{shown}");
         for start in [None, Some(orchard_flow::Start::Ibss), Some(orchard_flow::Start::Palera1n), Some(orchard_flow::Start::Checkra1n)] {
             let (program, mut options) = guided(true);
             options.flow_options.start = start;

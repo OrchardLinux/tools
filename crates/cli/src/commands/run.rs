@@ -759,7 +759,10 @@ fn ask_ramdisk_program(socket: &Path, token: &str, deadline: &Deadline, say: &dy
 /// board whose data enters by `kdfu` goes into kDFU from its own iOS
 /// (kloader), unless `kloader` is off. Returns the device flags for what
 /// comes after: the device that was guided, and no other.
-pub(crate) fn guide_first(global: &Global, title: &str, wait: u64, kloader: bool) -> Result<Global> {
+///
+/// A 32-bit phone that went into DFU mode for the person's board is waited
+/// for until that has opened it, up to `board` (`say` says so).
+pub(crate) fn guide_first(global: &Global, title: &str, wait: u64, kloader: bool, board: Duration, say: &dyn Fn(&str)) -> Result<Global> {
     let mut global = global.clone();
     if global.json || !std::io::IsTerminal::is_terminal(&std::io::stdout()) || !find(&global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
         return Ok(global);
@@ -802,7 +805,26 @@ pub(crate) fn guide_first(global: &Global, title: &str, wait: u64, kloader: bool
     if let Some(ecid) = flow.state.device().and_then(|device| guided(&device.id.0)) {
         global.device.ecid = Some(ecid);
     }
+    if flow.state.device().is_some_and(|device| for_board(&device.routes, flow.options.kloader)) {
+        let found = find(&global, Duration::from_secs(30))?;
+        if closed(&found) {
+            say("Waiting for the device in pwned DFU mode");
+            wait_pwned(&found, board, || orchard_usb::list().map_err(usb::error))?;
+        }
+    }
     Ok(global)
+}
+
+/// Whether a device guided into DFU mode goes there for the person's board:
+/// kDFU was not chosen, and no tool of ours opens it.
+fn for_board(routes: &orchard_flow::Routes, kloader: bool) -> bool {
+    routes.kdfu && !routes.from_dfu && !kloader
+}
+
+/// Whether `device`, in DFU mode, is a boot ROM nothing has opened: it names
+/// its version (`SRTG`), which an iBSS in kDFU doesn't, and has no mark.
+fn closed(device: &Device) -> bool {
+    device.identity.iboot.is_some() && device.identity.pwned.is_none()
 }
 
 /// The ECID a flow knows a device by, as the device flags take it. None
@@ -899,13 +921,13 @@ fn firmware_origin(board: &str, recipe: &orchard_boards::catalog::Recipe) -> orc
 /// The one device in DFU mode, and the board its chip and board numbers
 /// name. A session follows it from here on, at its port, with its lock.
 fn from_dfu(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str)) -> Result<(Session<Host>, Device, orchard_flow::Device)> {
-    let global = &guide_first(global, "orchard run", args.wait, !args.no_kloader)?;
+    let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
+    let global = &guide_first(global, "orchard run", args.wait, !args.no_kloader, most, say)?;
     let found = find(global, Duration::from_secs(args.wait))?;
     // Where a board enters the boot ROM, the person brings the device into
     // pwned DFU mode; run waits for that, as install and launch do.
     let found = match board_enters(catalog, &found) {
         true => {
-            let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
             match global.json {
                 true => {
                     let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"}));

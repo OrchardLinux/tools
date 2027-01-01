@@ -20,7 +20,8 @@ With a device that is not in DFU mode yet, `run` guides it there first, in
 the steps of [`orchard dfu enter`](low-level.md#dfu): with several connected it
 asks which one (`--device`, `--ecid` and `--location` answer that), and goes on
 with that one only. A jailbroken 32-bit board that enters by kDFU is taken
-there from its own iOS; `--no-kloader` turns that off.
+there from its own iOS, or into DFU mode for your Raspberry Pi Pico: `run` asks
+"How to start it", and `--no-kloader` answers DFU mode.
 
 The device is started by its boot route
 ([install.md](install.md#how-the-device-is-entered)): `--boot ROUTE`, or

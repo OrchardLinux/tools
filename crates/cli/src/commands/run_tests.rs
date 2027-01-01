@@ -145,6 +145,19 @@ fn dfu(ecid: &str, pwned: Option<&str>) -> Device {
     }
 }
 
+/// A kDFU phone in DFU mode for the person's board is waited for while its
+/// boot ROM is closed; in kDFU, opened, or opened by us it goes on.
+#[test]
+fn a_phone_in_dfu_mode_waits_for_the_board_only_while_closed() {
+    let routes = |from_dfu| orchard_flow::Routes { kdfu: true, from_dfu, ..Default::default() };
+    assert!(for_board(&routes(false), false));
+    assert!(!for_board(&routes(false), true) && !for_board(&routes(true), false) && !for_board(&Default::default(), false));
+    let at = |serial: &str| Device { identity: orchard_usb::Identity::parse(serial), ..dfu("0x1a2b", None) };
+    assert!(closed(&at("CPID:8950 BDID:02 ECID:0011223344556677 SRTG:[iBoot-1145.3]")));
+    assert!(!closed(&at("CPID:8950 BDID:02 ECID:0011223344556677 SRTG:[iBoot-1145.3] PWND:[checkm8]")));
+    assert!(!closed(&at("CPID:8950 BDID:02 ECID:0011223344556677")));
+}
+
 #[test]
 fn a_device_not_in_pwned_dfu_mode_needs_the_person_without_waiting() {
     let found = dfu("0x1a2b", None);

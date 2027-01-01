@@ -23,6 +23,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   the same steps as every other command: with several connected they ask which
   one, in place of "More than one device connected", and go on with that one.
   `orchard run` takes `--no-kloader`, as `install` and `launch` do.
+- `install`, `launch` and `run` ask how a 32-bit iPhone, iPad or iPod that runs
+  iOS is started: kDFU, from its jailbroken iOS, or DFU mode, where a Raspberry
+  Pi Pico opens it. `--no-kloader` answers DFU mode, and the wait for the Pico
+  no longer asks for kDFU mode then.
 - `--device BOARD` no longer says that the named device "is not among these"
   while a connected device has yet to tell which one it is.
 - A device that stops answering while it finishes the install (its last

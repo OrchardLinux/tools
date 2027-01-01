@@ -78,13 +78,16 @@ pub fn step(cx: &Cx) -> Step {
 
 /// How a device that has both ways is started, asked before it leaves its
 /// own system. Not with --yes or in a script: kDFU, as without a question.
-/// (`--no-kloader` is DFU mode, and the flow asks nothing then.)
+/// (`--no-kloader` is DFU mode, and the flow asks nothing then.) The lit row
+/// is the one that needs nothing more than the cable: kDFU where DFU mode
+/// takes a board of the person's.
 pub fn start_way(cx: &Cx) -> Option<Step> {
     if !cx.flow.asks_start_way() || cx.local.kdfu || cx.yes() || cx.program.answers.script {
         return None;
     }
     let rows = vec![("DFU mode".to_owned(), String::new()), ("kDFU".to_owned(), "needs a jailbreak".to_owned())];
-    Some(Step::new(StepId::StartWay, "start way").ask(Ask::Select { title: "How to start it".into(), rows, on: 0 }))
+    let on = usize::from(!cx.device().is_some_and(|d| d.routes.from_dfu));
+    Some(Step::new(StepId::StartWay, "start way").ask(Ask::Select { title: "How to start it".into(), rows, on }))
 }
 
 /// The words of a step: its buttons in bold where the list is plain text.
