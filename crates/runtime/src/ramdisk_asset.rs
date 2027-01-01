@@ -147,4 +147,17 @@ mod tests {
         assert_eq!(from_archive(&tar).unwrap(), (b"starter".to_vec(), b"full".to_vec()));
         assert!(from_archive(&orchard_formats::tar::write(&entries[..1]).unwrap()).is_err());
     }
+
+    /// The 32-bit chips' program comes out of the same archive; one packed
+    /// before it was added has none, and says so.
+    #[test]
+    fn the_archive_holds_the_32_bit_program() {
+        let entry = |path, data| orchard_formats::tar::Entry { path, mode: 0o755, data };
+        let entries = [entry(FULL, b"full"), entry(STARTER, b"starter"), entry(ARM32, b"resize32")];
+        let tar = orchard_formats::tar::write(&entries).unwrap();
+        assert_eq!(arm32_from_archive(&tar).unwrap(), b"resize32".to_vec());
+        assert_eq!(from_archive(&tar).unwrap(), (b"starter".to_vec(), b"full".to_vec()));
+        let before = arm32_from_archive(&orchard_formats::tar::write(&entries[..2]).unwrap()).unwrap_err();
+        assert!(before.message.contains("no orchard-resize32"), "{}", before.message);
+    }
 }
