@@ -20,11 +20,12 @@ case "${1:-}" in
     echo "orchard-ramdisk-${key:0:16}.tar.zst" ;;
   pack)
     dir=${2:?usage: ramdisk.sh pack DIR FILE} file=${3:?usage: ramdisk.sh pack DIR FILE}
-    [[ -f "$dir/orchard-ramdisk-starter" && -f "$dir/orchard-ramdisk" ]] || { echo "ramdisk.sh: $dir holds no built programs" >&2; exit 1; }
+    [[ -f "$dir/orchard-ramdisk-starter" && -f "$dir/orchard-ramdisk" && -f "$dir/orchard-resize32" ]] || { echo "ramdisk.sh: $dir holds no built programs" >&2; exit 1; }
     command -v zstd >/dev/null || { echo "ramdisk.sh: zstd is needed" >&2; exit 1; }
     # Plain paths, no macOS metadata: what orchard's tar reader takes
-    # (crates/formats/src/tar.rs). Only the two programs.
-    COPYFILE_DISABLE=1 tar -C "$dir" --format pax --no-xattrs --no-mac-metadata --uid 0 --gid 0 -cf - orchard-ramdisk orchard-ramdisk-starter \
+    # (crates/formats/src/tar.rs). The three programs: the 64-bit starter and
+    # full program, and the 32-bit chips' orchard-resize32.
+    COPYFILE_DISABLE=1 tar -C "$dir" --format pax --no-xattrs --no-mac-metadata --uid 0 --gid 0 -cf - orchard-ramdisk orchard-ramdisk-starter orchard-resize32 \
       | zstd -q -19 -o "$file" -f
     ls -l "$file" ;;
   pin)
