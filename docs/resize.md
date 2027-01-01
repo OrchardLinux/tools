@@ -223,10 +223,11 @@ partition table. A passcode may be set.
 
 - **The ramdisk starts from pwned DFU mode.** No tool of ours enters the
   boot ROM of these chips: a Pico with checkm8 does (as for
-  `orchard install` there). Found running iOS, the device is waited for in
-  pwned DFU mode (`--no-kloader`), or taken into kDFU from its own
-  jailbroken iOS over SSH, as the install does there. The way through kDFU
-  has not been run on a device yet.
+  `orchard install` there). Found running iOS, the device is taken into
+  kDFU from its own jailbroken iOS over SSH, as the install does there;
+  that way has not been run on a device yet. A device that is not
+  jailbroken is put into pwned DFU mode with the Pico, before the command
+  or while it waits: it goes on from there.
 - Sizes go in steps of the storage's chunks (32 MB on an iPhone 4s).
 - After a run the screen can show a faint picture from before it (seen on
   an iPhone 4s: the clock of the last Lock Screen under the new one).
