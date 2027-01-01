@@ -39,7 +39,7 @@ pub fn confirm_a11() {
 
 /// The 32-bit chips with a board of ours, A5 to A6X. Their restore system
 /// is the board's own firmware's, with the one program in it from the start.
-const ARM32: [&str; 5] = ["s5l8940x", "s5l8942x", "s5l8945x", "s5l8950x", "s5l8955x"];
+const ARM32: [&str; 6] = ["s5l8940x", "s5l8942x", "s5l8945x", "s5l8947x", "s5l8950x", "s5l8955x"];
 
 /// Where the starter looks for the full program (ramdisk/orchard-ramdisk.c).
 const FULL: &str = "/mnt10/bin/orchard-ramdisk";
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn the_32_bit_chips_take_the_route() {
-        for soc in ["s5l8940x", "s5l8942x", "s5l8945x", "s5l8950x", "s5l8955x"] {
+        for soc in ["s5l8940x", "s5l8942x", "s5l8945x", "s5l8947x", "s5l8950x", "s5l8955x"] {
             assert!(super::fits(soc) && !super::through_pongo(soc));
         }
     }
