@@ -82,7 +82,7 @@ pub fn step(cx: &Cx) -> Step {
 /// is the one that needs nothing more than the cable: kDFU where DFU mode
 /// takes a board of the person's.
 pub fn start_way(cx: &Cx) -> Option<Step> {
-    if !cx.flow.asks_start_way() || cx.local.kdfu || cx.yes() || cx.program.answers.script {
+    if !cx.flow.asks_start_way(cx.program.app) || cx.local.kdfu || cx.yes() || cx.program.answers.script {
         return None;
     }
     let rows = vec![("DFU mode".to_owned(), String::new()), ("kDFU".to_owned(), "needs a jailbreak".to_owned())];

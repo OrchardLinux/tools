@@ -647,6 +647,20 @@ mod tests {
         assert!(act(&cx, &step, Answer::Row(app)).end.is_none());
     }
 
+    /// A 32-bit board running iOS is asked how it starts for an install; a
+    /// resize that its iOS can't take is refused with no question before it.
+    #[test]
+    fn how_it_starts_is_asked_only_where_something_goes_on() {
+        use orchard_flow::{Options, Routes, Start, Version};
+        let phone = Device { arm: true, os: OsVersion::Exact(Version(10, 3, 4)), routes: Routes { access: Vec::new(), boot: vec![Start::Ibss], kdfu: true, from_dfu: false }, ..device() };
+        let mut flow = flow(State::Found { device: phone.clone(), mode: UsbMode::Normal, confirm_skip: false, restart: false });
+        flow.at = Some((phone.id.clone(), UsbMode::Normal));
+        flow.options = Options { wait_for_start: true, ..Default::default() };
+        assert!(flow.asks_start_way(App::Installer) && flow.asks_start_way(App::Launcher));
+        flow.options.only_room = true;
+        assert!(!flow.asks_start_way(App::Installer));
+    }
+
     #[test]
     fn what_is_usually_there_at_once_is_said_late() {
         let mut flow = found(UsbMode::Normal);
