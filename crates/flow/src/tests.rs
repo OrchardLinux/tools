@@ -6592,7 +6592,7 @@ fn review_5_a_run_that_only_makes_room_never_installs() {
     assert!(matches!(flow.state, State::Found { restart: true, .. }));
     // A 32-bit board never gets back into pwned DFU mode by itself: the
     // ramdisk route starts from where it is, whatever its iOS.
-    let routes = Routes { access: vec![Access { named: true, helper: Helper::Ramdisk, versions: vec![(v("1.0"), Some(v("10.2.1")))] }], boot: vec![Start::Ibss], kdfu: false };
+    let routes = Routes { access: vec![Access { named: true, helper: Helper::Ramdisk, versions: vec![(v("1.0"), Some(v("10.2.1")))] }], boot: vec![Start::Ibss], kdfu: false, from_dfu: false };
     let phone = Device { arm: true, routes, ..ipad6() };
     let options = Options { only_room: true, helper: Some(Helper::Ramdisk), ..Options::default() };
     let view = rules::found(App::Installer, &options, &phone, UsbMode::PwnedDfu, false);
