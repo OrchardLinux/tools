@@ -317,6 +317,15 @@ pub fn default_helper(device: &Device) -> Option<Helper> {
     fits(Fit::Yes).or_else(|| fits(Fit::Later))
 }
 
+/// Whether a run that only makes room starts the ramdisk route from the
+/// pwned DFU mode `device` is in, with no restart into its own system first:
+/// on the 32-bit boards, where no tool of ours enters the boot ROM, so a
+/// restarted one would never get back (a Pico's checkm8 or kDFU brought it
+/// here). The others are restarted: every helper starts from there.
+pub fn ramdisk_from_pwned(app: App, options: &Options, device: &Device, mode: UsbMode) -> bool {
+    app == App::Installer && options.only_room && mode == UsbMode::PwnedDfu && device.arm && helper(options, device) == Some(Helper::Ramdisk)
+}
+
 /// The helpers that can make room on `device`, the recommended one first:
 /// the ramdisk route wherever it fits, except on the A11, where the data's
 /// default goes first ([`default_helper`]) and the ramdisk route is offered
@@ -522,6 +531,7 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
     // restarted into its own system for the helper instead.
     let room_only = app == App::Installer && options.only_room;
     match mode {
+        UsbMode::PwnedDfu if ramdisk_from_pwned(app, options, device, mode) => acting(Next::RoomFromDfu, OptionsFor::Helper),
         UsbMode::PwnedDfu | UsbMode::M1n1 if room_only => FoundView { can_make_room: mode == UsbMode::PwnedDfu || (options.from_proxy && !device.arm), ..waiting(Next::RestartNormally) },
         UsbMode::Normal if room_only && kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => waiting(Next::VersionUnsupported),
         // A running Linux of ours, for a program that settles the storage

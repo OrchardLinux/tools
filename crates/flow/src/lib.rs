@@ -7123,6 +7123,11 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode, pressed: bool) -> (
     if app == App::Installer && mode == UsbMode::M1n1 {
         return install_from_dfu(device);
     }
+    // A 32-bit board in pwned DFU mode, where only room is made: the
+    // ramdisk route starts from there.
+    if rules::ramdisk_from_pwned(app, &ctx.options, &device, mode) {
+        return reached_dfu(app, ctx, device, Again::Prepare);
+    }
     if app == App::Launcher || mode == UsbMode::PwnedDfu || rules::kdfu_from_ios(&ctx.options, &device, mode) {
         return match mode {
             // Pongo is where a start from DFU mode gets to: it goes on from there.

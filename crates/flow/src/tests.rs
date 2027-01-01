@@ -6590,6 +6590,17 @@ fn review_5_a_run_that_only_makes_room_never_installs() {
     // From pwned DFU mode it makes room the way it does: restarted for the helper.
     let (flow, _) = steps_in(App::Installer, Flow { options: Options { only_room: true, ..Options::default() }, ..Flow::new() }, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::PwnedDfu), Event::MakeRoom]);
     assert!(matches!(flow.state, State::Found { restart: true, .. }));
+    // A 32-bit board never gets back into pwned DFU mode by itself: the
+    // ramdisk route starts from where it is, whatever its iOS.
+    let routes = Routes { access: vec![Access { named: true, helper: Helper::Ramdisk, versions: vec![(v("1.0"), Some(v("10.2.1")))] }], boot: vec![Start::Ibss], kdfu: false };
+    let phone = Device { arm: true, routes, ..ipad6() };
+    let options = Options { only_room: true, helper: Some(Helper::Ramdisk), ..Options::default() };
+    let view = rules::found(App::Installer, &options, &phone, UsbMode::PwnedDfu, false);
+    assert_eq!((view.next, view.can_continue, view.can_make_room), (rules::Next::RoomFromDfu, true, false));
+    let (flow, e) = steps_in(App::Installer, Flow { options: options.clone(), ..Flow::new() }, vec![Event::Started, seen(phone.clone(), UsbMode::PwnedDfu), Event::Continue]);
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }) && e.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))) && !e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{:?}: {e:?}", flow.state);
+    // An install from there is the install, as before.
+    assert_eq!(rules::found(App::Installer, &Options { only_room: false, ..options }, &phone, UsbMode::PwnedDfu, false).next, rules::Next::Install);
 }
 
 /// Review 6. A cancel's answer that comes late ends nothing but the

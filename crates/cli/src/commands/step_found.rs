@@ -75,8 +75,9 @@ fn asked(cx: &Cx, device: &Device, mode: UsbMode, confirm_skip: bool, restart: b
     }
     let view = rules::found(orchard_flow::App::Installer, &flow.options, device, mode, restart);
     let starting = cx.says("Starting your iPad");
-    // Less than the system needs is no size for it.
-    if let Some(Some(gb)) = answers.split.filter(|size| size.is_some_and(|gb| gb < flow.space.minimum_gb())) {
+    // Less than the system needs is no size for it. (A run that only makes
+    // room has no system: any size goes, 0 gives it all back.)
+    if let Some(Some(gb)) = answers.split.filter(|size| !flow.options.only_room && size.is_some_and(|gb| gb < flow.space.minimum_gb())) {
         return Step::fails(Error::new(Code::InvalidInput, format!("{name} needs {} GB, not {gb}", flow.space.minimum_gb())).hint("Nothing was changed."));
     }
     // The install's worker opens its install system by itself. (One the
@@ -659,6 +660,41 @@ mod tests {
         assert!(flow.asks_start_way(App::Installer) && flow.asks_start_way(App::Launcher));
         flow.options.only_room = true;
         assert!(!flow.asks_start_way(App::Installer));
+    }
+
+    /// A resize takes any size, 0 for the whole disk back; an install takes
+    /// none under what its system needs.
+    #[test]
+    fn a_resize_takes_a_size_under_what_a_system_needs() {
+        use super::super::flow_view::EndsAt;
+        let mut flow = found(UsbMode::Normal);
+        let mut install = program(App::Installer);
+        install.answers.split = Some(Some(0));
+        assert!(matches!(view(&flow, &install, &Local::default()).end, Some(End::Failed(_))));
+        flow.options = orchard_flow::Options { only_room: true, wait_for_start: true, ..Default::default() };
+        flow.release = None;
+        let room = Program { ends: EndsAt::Room, ..install };
+        let step = view(&flow, &room, &Local::default());
+        assert!(!matches!(step.end, Some(End::Failed(_))), "{step:?}");
+    }
+
+    /// A 32-bit board in pwned DFU mode: the ramdisk starts from there, with
+    /// no restart into iOS that it would never come back from.
+    #[test]
+    fn a_resize_starts_the_ramdisk_from_a_32_bit_boards_pwned_dfu_mode() {
+        use super::super::flow_view::EndsAt;
+        use orchard_flow::{Access, Routes, Start, Version};
+        let access = vec![Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(1, 0, 0), Some(Version(10, 2, 1)))] }];
+        let phone = Device { arm: true, os: OsVersion::Unknown, routes: Routes { access, boot: vec![Start::Ibss], kdfu: false, from_dfu: false }, ..device() };
+        let mut flow = flow(State::Found { device: phone.clone(), mode: UsbMode::PwnedDfu, confirm_skip: false, restart: false });
+        flow.at = Some((phone.id.clone(), UsbMode::PwnedDfu));
+        flow.options = orchard_flow::Options { only_room: true, wait_for_start: true, recommend_named: true, ..Default::default() };
+        flow.release = None;
+        let mut room = Program { ends: EndsAt::Room, ..program(App::Installer) };
+        room.answers.access = Some(Helper::Ramdisk);
+        room.answers.split = Some(Some(0));
+        let step = view(&flow, &room, &Local::default());
+        assert!(step.end.is_none() && step.send.last() == Some(&Event::Continue), "{step:?}");
     }
 
     #[test]
