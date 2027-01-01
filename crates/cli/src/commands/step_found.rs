@@ -697,6 +697,35 @@ mod tests {
         assert!(step.end.is_none() && step.send.last() == Some(&Event::Continue), "{step:?}");
     }
 
+    /// Running iOS, such a board is asked how it starts, as in every command:
+    /// kDFU goes on to the way to make room, DFU mode waits for the board.
+    /// An iOS that can't be resized is refused with no question before it.
+    #[test]
+    fn a_resize_asks_how_a_32_bit_board_starts_where_it_can_be_resized() {
+        use super::super::flow_view::EndsAt;
+        use orchard_flow::{Access, Options, Routes, Start, Version};
+        let access = vec![Access { named: true, helper: Helper::Ramdisk, versions: vec![(Version(1, 0, 0), Some(Version(10, 2, 1)))] }];
+        let at = |version, kloader| {
+            let phone = Device { arm: true, os: OsVersion::Exact(version), routes: Routes { access: access.clone(), boot: vec![Start::Ibss], kdfu: true, from_dfu: false }, ..device() };
+            let mut flow = flow(State::Found { device: phone.clone(), mode: UsbMode::Normal, confirm_skip: false, restart: false });
+            flow.at = Some((phone.id.clone(), UsbMode::Normal));
+            flow.options = Options { only_room: true, wait_for_start: true, recommend_named: true, kloader, ..Default::default() };
+            flow.release = None;
+            flow
+        };
+        let room = Program { ends: EndsAt::Room, ..program(App::Installer) };
+        let flow = at(Version(9, 3, 5), true);
+        let step = view(&flow, &room, &Local::default());
+        assert!(matches!(&step.ask, Ask::Select { title, on: 1, .. } if title == "How to start it"), "{step:?}");
+        let local = super::super::step_dfu::act(&Cx { flow: &flow, program: &room, local: &Local::default() }, &step, Answer::Row(1)).local.expect("kDFU");
+        assert_ne!(view(&flow, &room, &local).id, StepId::StartWay, "asked once");
+        let sent = super::super::step_dfu::act(&Cx { flow: &flow, program: &room, local: &Local::default() }, &step, Answer::Row(0)).send;
+        assert!(matches!(&sent[..], [Event::SetOptions(Options { kloader: false, .. })]), "{sent:?}");
+        for asks_nothing in [at(Version(9, 3, 5), false), at(Version(10, 3, 4), true)] {
+            assert_ne!(view(&asks_nothing, &room, &Local::default()).id, StepId::StartWay);
+        }
+    }
+
     #[test]
     fn what_is_usually_there_at_once_is_said_late() {
         let mut flow = found(UsbMode::Normal);

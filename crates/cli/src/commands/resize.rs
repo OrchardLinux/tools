@@ -38,6 +38,10 @@ pub struct AccessFlags {
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Don't take a 32-bit device running iOS into kDFU: wait for it in pwned
+    /// DFU mode, where your board (a Raspberry Pi Pico) opens it.
+    #[arg(long)]
+    no_kloader: bool,
     /// The access route (ramdisk, palera1n, checkra1n, dopamine, amethyst).
     /// With none named, the connected device's own: ramdisk on A7 to A10X
     /// with iOS 12 or later, which puts no app on the device (iOS is resized
@@ -347,6 +351,7 @@ fn by_flow(global: &Global, args: &Args, ramdisk: bool, started: Instant) -> Res
     let options = orchard_flow::Options {
         helper: ramdisk.then_some(Helper::Ramdisk),
         only_room: true,
+        kloader: !args.no_kloader,
         wait_for_start: true,
         restart_linux: true,
         asks_linux_password: true,
