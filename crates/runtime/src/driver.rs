@@ -617,6 +617,22 @@ struct Driver<O: Observer> {
     observer: O,
 }
 
+/// Whether a device in its own iOS may still turn out to be the one the
+/// flags name (by ECID, by board): it has told neither yet. One that told
+/// its ECID and no board is of none we know.
+fn may_be_named(by_ecid: bool, by_board: bool, told_ecid: bool, told_board: bool) -> bool {
+    !told_ecid && (by_ecid || (by_board && !told_board))
+}
+
+#[cfg(test)]
+#[test]
+fn a_device_that_told_nothing_yet_may_be_the_named_one() {
+    assert!(may_be_named(true, false, false, false) && may_be_named(false, true, false, false));
+    assert!(!may_be_named(false, true, false, true), "its board is known: it is compared");
+    assert!(!may_be_named(false, true, true, false) && !may_be_named(true, true, true, true), "it told which one it is");
+    assert!(!may_be_named(false, false, false, false), "nothing was named");
+}
+
 impl<O: Observer> Driver<O> {
     /// Whether the device with this UDID is in Apple's restore ramdisk, where
     /// the ramdisk route put it: it lists like a device running iOS.
@@ -1502,10 +1518,9 @@ impl<O: Observer> Driver<O> {
                         // shows up: until then it is not known to be another.
                         let asked = |d: &orchard_usb::Device| {
                             d.mode == orchard_usb::Mode::Normal
-                                && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
-                                && watcher.ecid(d).is_none()
+                                && self.only.as_ref().is_some_and(|only| may_be_named(only.ecid.is_some(), only.board.is_some(), watcher.ecid(d).is_some(), watcher.board_of(&catalog, d).is_some()))
                         };
-                        // A device in iOS that has yet to tell its ECID may be the
+                        // A device in iOS that has yet to tell its ECID or board may be the
                         // named one: until it has, the others are not reported as
                         // all there is ("the device you named is not among these").
                         let unidentified = devices.iter().any(|d| asked(d));

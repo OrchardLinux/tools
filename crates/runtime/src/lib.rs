@@ -118,7 +118,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         // Board data older than routes.toml: palera1n, as it was.
         if !routes::present(catalog) {
             let any = vec![(Version(0, 0, 0), None)];
-            return Some(Routes { access: vec![Access { named: false, helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false });
+            return Some(Routes { access: vec![Access { named: false, helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false, from_dfu: false });
         }
         let all = routes::read(catalog).ok()?;
         let version = |v: &routes::Version| Version::parse(&v.to_string());
@@ -177,7 +177,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
             .collect();
         // Entered from its own jailbroken iOS (kloader), where the board says so.
         let kdfu = board.entries.iter().any(|e| e == "kdfu");
-        Some(Routes { access, boot, kdfu })
+        Some(Routes { access, boot, kdfu, from_dfu: false })
     };
     let routes = read().unwrap_or_default();
     READ.lock().expect("routes lock").insert(board.name.clone(), routes.clone());

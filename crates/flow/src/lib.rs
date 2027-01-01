@@ -197,6 +197,9 @@ pub struct Routes {
     /// The device enters kDFU from its own jailbroken iOS: kloader starts a
     /// patched iBSS there (the board data's `[boot] entries` has `kdfu`).
     pub kdfu: bool,
+    /// On a board with `kdfu`: a tool of ours starts it from plain DFU mode
+    /// as well, so there are two ways to choose from.
+    pub from_dfu: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2963,6 +2966,13 @@ impl Flow {
             }
             _ => None,
         }
+    }
+
+    /// Whether the device found in its own iOS starts in two ways, kDFU from
+    /// there or DFU mode, and nothing has chosen yet: the program asks
+    /// before it goes on. DFU mode is [`Options::kloader`] off.
+    pub fn asks_start_way(&self) -> bool {
+        matches!(&self.state, State::Found { device, mode, confirm_skip: false, restart: false } if device.routes.from_dfu && rules::kdfu_from_ios(&self.options, device, *mode))
     }
 
     /// The device is ready for the install (or it has begun, with nothing

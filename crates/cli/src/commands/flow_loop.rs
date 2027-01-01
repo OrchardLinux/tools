@@ -1243,7 +1243,7 @@ pub fn dfu_enter(global: &crate::args::Global, wait: u64, demo: Option<crate::ar
         if let Some(case) = demo {
             demo_dfu(case);
         }
-        into_dfu(&ui, global, wait, demo.is_some())
+        into_dfu(&ui, global, wait, true, demo.is_some()).0
     })();
     if let Ended::Failed(error) = &ended {
         ui.failed(error);
@@ -1268,12 +1268,14 @@ pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> 
 }
 
 /// The launcher's flow up to DFU mode, where nothing is started, in a
-/// frame that is there already.
-pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, demo: bool) -> Ended {
-    let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, picks_device: true, quiet_fetches: true, ..Default::default() };
+/// frame that is there already; and the flow as it ended, which knows the
+/// device. A jailbroken 32-bit one goes into kDFU from its own iOS, unless
+/// `kloader` is off.
+pub fn into_dfu(ui: &Ui, global: &crate::args::Global, wait: u64, kloader: bool, demo: bool) -> (Ended, Flow) {
+    let options = orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, reconnects: true, picks_device: true, quiet_fetches: true, ..Default::default() };
     let driver = install::driver_options(orchard_flow::App::Launcher, global, None, None, None, false, None, None, None, None, options);
     let program = Program { app: orchard_flow::App::Launcher, answers: flow_view::Answers::default(), ends: flow_view::EndsAt::Dfu, demo, ready: 0 };
-    play(ui, &program, driver, wait).0
+    play(ui, &program, driver, wait)
 }
 
 /// Why the driver didn't start, in the words the steps have for it.
@@ -1776,6 +1778,64 @@ mod room_tests {
         assert!(!played.effects.iter().any(|e| matches!(e, Effect::ListEntries(_) | Effect::BootEntry(_) | Effect::EnterRecovery(_))), "{:#?}", played.effects);
         let shown = played.shown.join("\n");
         assert!(shown.contains("◇  DFU mode\n│  Ready, let go of the buttons\n│\n└  iPad is in DFU mode"), "{shown}");
+    }
+
+    /// The iPhone 5 in its own iOS beside another phone, startable from DFU
+    /// mode and by kDFU.
+    const BOTH_WAYS: [(&str, &str); 4] = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1"), ("ORCHARD_DEMO_FROM_DFU", "1"), ("ORCHARD_DEMO_SECOND", "1")];
+
+    /// `dfu enter` as `run` and `launch --disk` have it: with the picker.
+    fn guided(kloader: bool) -> (Program, driver::Options) {
+        let (program, mut options) = dfu_enter();
+        options.flow_options.picks_device = true;
+        options.flow_options.kloader = kloader;
+        (program, options)
+    }
+
+    /// Two phones: the one is picked, then how it starts, and DFU mode leads
+    /// to the same question as on every device. kloader is not run.
+    #[test]
+    fn a_phone_with_both_ways_is_picked_and_then_asked_how_it_starts() {
+        let steps = [("◆  Device", DOWN), ("● iPhone 5", "\r"), ("◆  How to start it", ""), ("● DFU mode", "\r"), ("◆  How to enter DFU mode", "\r"), ("effect:EnterRecovery", "")];
+        let played = plays_as(guided(true), &BOTH_WAYS, &steps);
+        let shown = played.shown.join("\n");
+        eprintln!("{shown}");
+        assert!(shown.contains("◇  Device\n│  iPhone 5"), "{shown}");
+        assert!(shown.contains("◇  How to start it\n│  DFU mode\n│\n◇  How to enter DFU mode\n│  Through recovery"), "{shown}");
+        assert!(!played.effects.iter().any(|e| matches!(e, Effect::EnterKdfu { .. })), "{:#?}", played.effects);
+    }
+
+    /// kDFU chosen: kloader runs, once asked.
+    #[test]
+    fn kdfu_chosen_goes_in_from_ios() {
+        let steps = [("◆  Device", DOWN), ("● iPhone 5", "\r"), ("● DFU mode", DOWN), ("● kDFU", "\r"), ("effect:EnterKdfu", "")];
+        let played = plays_as(guided(true), &BOTH_WAYS, &steps);
+        let shown = played.shown.join("\n");
+        assert_eq!(shown.matches("How to start it").count(), 1, "{shown}");
+        assert!(!shown.contains("How to enter DFU mode") && !played.effects.iter().any(|e| matches!(e, Effect::EnterRecovery(_))), "{shown}");
+    }
+
+    /// `--no-kloader` has answered it: straight to the way into DFU mode.
+    #[test]
+    fn no_kloader_answers_how_it_starts() {
+        let steps = [("◆  Device", DOWN), ("● iPhone 5", "\r"), ("◆  How to enter DFU mode", "")];
+        let shown = plays_as(guided(false), &BOTH_WAYS, &steps).shown.join("\n");
+        assert!(!shown.contains("How to start it"), "{shown}");
+    }
+
+    /// A device with one way is asked nothing: a kDFU phone that no tool of
+    /// ours starts from DFU mode, and the iPad whatever its boot route.
+    #[test]
+    fn one_way_is_no_question() {
+        let kdfu = [("ORCHARD_DEMO_DEVICE", "n42"), ("ORCHARD_DEMO_KDFU", "1")];
+        let shown = plays_as(guided(true), &kdfu, &[("effect:EnterKdfu", "")]).shown.join("\n");
+        assert!(!shown.contains("How to start it"), "{shown}");
+        for start in [None, Some(orchard_flow::Start::Ibss), Some(orchard_flow::Start::Palera1n), Some(orchard_flow::Start::Checkra1n)] {
+            let (program, mut options) = guided(true);
+            options.flow_options.start = start;
+            let played = plays_as((program, options), &[("ORCHARD_DEMO_FROM_DFU", "1")], &[("◆  How to enter DFU mode", "")]);
+            assert!(!played.shown.join("\n").contains("How to start it"), "{start:?} {:#?}", played.shown);
+        }
     }
 
     /// `--demo=missed` (`dfu enter --demo=back`): the buttons were missed

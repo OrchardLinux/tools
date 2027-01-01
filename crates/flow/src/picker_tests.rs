@@ -12,7 +12,7 @@ fn pad() -> Device {
         sequence: Sequence::HomePower,
         support: Support::Supported,
         os: OsVersion::Exact(Version(12, 5, 5)),
-        routes: Routes { access: vec![Access { named: false, helper: Helper::Checkra1n, versions: vec![(Version(12, 0, 0), Some(Version(12, 5, 8)))] }], boot: vec![Start::Ibss, Start::Checkra1n], kdfu: false },
+        routes: Routes { access: vec![Access { named: false, helper: Helper::Checkra1n, versions: vec![(Version(12, 0, 0), Some(Version(12, 5, 8)))] }], boot: vec![Start::Ibss, Start::Checkra1n], kdfu: false, from_dfu: false },
         arm: false,
         a11: false,
         passcode: None,
@@ -22,7 +22,7 @@ fn pad() -> Device {
 
 /// An iPhone 4s running a Linux of ours: it tells its board, no ECID.
 fn phone() -> Device {
-    let routes = Routes { access: Vec::new(), boot: vec![Start::Ibss], kdfu: true };
+    let routes = Routes { access: Vec::new(), boot: vec![Start::Ibss], kdfu: true, from_dfu: false };
     Device { id: DeviceId("board-n94".into()), board: "n94".into(), name: "iPhone 4s".into(), model: Model::IphoneHome, os: OsVersion::Unknown, routes, arm: true, ..pad() }
 }
 

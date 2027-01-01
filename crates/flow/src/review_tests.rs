@@ -25,6 +25,7 @@ fn ipad6() -> Device {
             ],
             boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
             kdfu: false,
+            from_dfu: false,
         },
         arm: false,
         a11: false,

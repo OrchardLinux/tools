@@ -76,6 +76,17 @@ pub fn step(cx: &Cx) -> Step {
     }
 }
 
+/// How a device that has both ways is started, asked before it leaves its
+/// own system. Not with --yes or in a script: kDFU, as without a question.
+/// (`--no-kloader` is DFU mode, and the flow asks nothing then.)
+pub fn start_way(cx: &Cx) -> Option<Step> {
+    if !cx.flow.asks_start_way() || cx.local.kdfu || cx.yes() || cx.program.answers.script {
+        return None;
+    }
+    let rows = vec![("DFU mode".to_owned(), String::new()), ("kDFU".to_owned(), "needs a jailbreak".to_owned())];
+    Some(Step::new(StepId::StartWay, "start way").ask(Ask::Select { title: "How to start it".into(), rows, on: 0 }))
+}
+
 /// The words of a step: its buttons in bold where the list is plain text.
 fn words(parts: &[Part], bold: bool) -> String {
     parts
@@ -270,6 +281,8 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
     let flow = cx.flow;
     let buttons = || Event::SetOptions(Options { skip_recovery: true, ..flow.options.clone() });
     match (step.id, answer) {
+        (StepId::StartWay, Answer::Row(0)) => Act::send([Event::SetOptions(Options { kloader: false, ..flow.options.clone() })]),
+        (StepId::StartWay, Answer::Row(_)) => Act::local(Local { kdfu: true, ..cx.local.clone() }),
         // Through recovery, also after the buttons were the way before.
         (StepId::DfuWay, Answer::Row(0)) if flow.options.skip_recovery => Act::send([Event::SetOptions(Options { skip_recovery: false, ..flow.options.clone() }), Event::Continue]),
         (StepId::DfuWay, Answer::Row(0)) => Act::send([Event::Continue]),

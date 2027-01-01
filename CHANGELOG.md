@@ -19,6 +19,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   images of older releases. A file a running command uses and a download in
   progress always stay. `orchard cache ls` shows the downloads' size beside
   the build cache's (`downloads_size` in `--json`).
+- `orchard run` and `orchard launch --disk` guide a device into DFU mode in
+  the same steps as every other command: with several connected they ask which
+  one, in place of "More than one device connected", and go on with that one.
+  `orchard run` takes `--no-kloader`, as `install` and `launch` do.
+- `--device BOARD` no longer says that the named device "is not among these"
+  while a connected device has yet to tell which one it is.
 - A device that stops answering while it finishes the install (its last
   steps after the system is written) is reported within two minutes, on every
   device: "the install system stopped answering", in the terminal and the

@@ -84,6 +84,9 @@ fn asked(cx: &Cx, device: &Device, mode: UsbMode, confirm_skip: bool, restart: b
     if mode == UsbMode::Install && !restart && !flow.options.stop_in_dfu {
         return Step::waiting("found install", starting);
     }
+    if let Some(step) = super::step_dfu::start_way(cx) {
+        return step;
+    }
     // The one thing the screen offers goes without a question.
     // (Where only room is made, the way to make it is asked first.)
     if let Some(event) = flow.unasked(cx.program.app).filter(|_| !flow.options.only_room) {
@@ -470,7 +473,7 @@ mod tests {
         assert_eq!(rows(&found(UsbMode::Normal)), (names.map(str::to_owned).to_vec(), vec![true; 4], 0));
         // A 32-bit board in pwned DFU mode: nothing splits or erases it.
         let mut phone = found(UsbMode::PwnedDfu);
-        let old = Device { arm: true, routes: orchard_flow::Routes { access: Vec::new(), boot: vec![orchard_flow::Start::Ibss], kdfu: true }, ..device() };
+        let old = Device { arm: true, routes: orchard_flow::Routes { access: Vec::new(), boot: vec![orchard_flow::Start::Ibss], kdfu: true, from_dfu: false }, ..device() };
         phone.state = State::Found { device: old.clone(), mode: UsbMode::PwnedDfu, confirm_skip: false, restart: false };
         let (shown, can, on) = rows(&phone);
         assert_eq!((shown, can, on), (names.map(str::to_owned).to_vec(), vec![false, false, true, true], 2));
@@ -498,7 +501,7 @@ mod tests {
     fn an_ipad_no_helper_fits_is_asked_and_can_be_erased() {
         use orchard_flow::{Access, Helper, OsVersion, Routes, Start, Version};
         let access = vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(Version(15, 0, 0), Some(Version(18, 7, 1)))] }];
-        let pro = Device { os: OsVersion::Exact(Version(26, 2, 0)), routes: Routes { access, boot: vec![Start::Ibss], kdfu: false }, ..device() };
+        let pro = Device { os: OsVersion::Exact(Version(26, 2, 0)), routes: Routes { access, boot: vec![Start::Ibss], kdfu: false, from_dfu: false }, ..device() };
         for mode in [UsbMode::Normal, UsbMode::PwnedDfu] {
             let mut flow = found(mode);
             flow.state = State::Found { device: pro.clone(), mode, confirm_skip: false, restart: false };

@@ -33,9 +33,14 @@ fn ipad() -> Device {
     // one does; =password: iOS wants its root password first.
     let mut device = device;
     if arm && std::env::var_os("ORCHARD_DEMO_KDFU").is_some() {
-        device.routes = Routes { kdfu: true, boot: vec![Start::Ibss], access: Vec::new() };
+        device.routes = Routes { kdfu: true, from_dfu: from_dfu(), boot: vec![Start::Ibss], access: Vec::new() };
     }
     Device { board: board.into(), name: name.into(), model, sequence, arm, ..device }
+}
+
+/// ORCHARD_DEMO_FROM_DFU=1: the 32-bit phones start from DFU mode too.
+fn from_dfu() -> bool {
+    std::env::var_os("ORCHARD_DEMO_FROM_DFU").is_some()
 }
 
 /// The second device of ORCHARD_DEMO_SECOND was picked.
@@ -53,7 +58,7 @@ fn phone() -> Device {
         sequence: Sequence::HomePower,
         support: Support::Supported,
         os: OsVersion::Unknown,
-        routes: Routes { kdfu: true, boot: vec![Start::Ibss], access: Vec::new() },
+        routes: Routes { kdfu: true, from_dfu: from_dfu(), boot: vec![Start::Ibss], access: Vec::new() },
         arm: true,
         a11: false,
         passcode: None,
@@ -154,6 +159,7 @@ fn ipad6() -> Device {
             ],
             boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
             kdfu: false,
+            from_dfu: false,
         },
     }
 }

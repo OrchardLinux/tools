@@ -21,6 +21,7 @@ fn air() -> Device {
             ],
             boot: vec![Start::Ibss, Start::Checkra1n],
             kdfu: false,
+            from_dfu: false,
         },
         arm: false,
         a11: false,

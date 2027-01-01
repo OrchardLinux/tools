@@ -24,6 +24,7 @@ fn ipad() -> Device {
             ],
             boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
             kdfu: false,
+            from_dfu: false,
         },
         arm: false,
         a11: false,
@@ -40,13 +41,13 @@ fn a11() -> Device {
 /// An iPad Pro 11-inch (A12X): only the resize app gets in, only iBSS
 /// starts it, from pwned DFU mode. `os`: what it runs.
 fn j317(os: &str) -> Device {
-    let routes = Routes { access: vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }], boot: vec![Start::Ibss], kdfu: false };
+    let routes = Routes { access: vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }], boot: vec![Start::Ibss], kdfu: false, from_dfu: false };
     Device { id: DeviceId("0x317".into()), board: "j317".into(), name: "iPad Pro (11-inch)".into(), model: Model::IpadNoHome, os: OsVersion::Exact(v(os)), routes, ..ipad() }
 }
 
 /// An iPhone 4s: 32-bit, no helper, started by iBSS, kDFU from its own iOS.
 fn phone32() -> Device {
-    let routes = Routes { access: Vec::new(), boot: vec![Start::Ibss], kdfu: true };
+    let routes = Routes { access: Vec::new(), boot: vec![Start::Ibss], kdfu: true, from_dfu: false };
     Device { id: DeviceId("0x4594".into()), board: "n94".into(), name: "iPhone 4s".into(), model: Model::IphoneHome, os: OsVersion::Exact(v("9.3.6")), routes, arm: true, ..ipad() }
 }
 

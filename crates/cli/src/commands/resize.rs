@@ -208,7 +208,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         Err(e) if e.code == Code::NoDevice => {
             if super::term::interactive() && !global.json {
                 let ui = Ui::start("orchard resize", false);
-                match super::flow_loop::into_dfu(&ui, global, args.wait, false) {
+                match super::flow_loop::into_dfu(&ui, global, args.wait, true, false).0 {
                     super::flow_loop::Ended::Done => {}
                     ended => {
                         if let super::flow_loop::Ended::Failed(e) = &ended {
