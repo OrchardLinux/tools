@@ -230,12 +230,17 @@ partition table. A passcode may be set.
   cable or a closed terminal doesn't stop it either.
 - **iOS 10.3 and later** (iPhone 5, 5c and iPad 4 only) use APFS on these
   devices. This route doesn't handle that: it isn't offered there.
+- **Apple TV (3rd generation, 2013, AppleTV3,2)**: not offered. No keys
+  for its firmware are published, so its restore system can't be prepared.
+  The 2012 model (AppleTV3,1) is covered.
 
 Run on one iPhone 4s (32 GB, iOS 9.3.6, passcode set): iOS made smaller to
 4 GB in 108 seconds with its files moved, iOS starting and its photos and
 videos intact afterwards, and made larger again to the whole disk in 25
 seconds by `orchard resize --ramdisk --size 0 --erase-linux` from a Mac. The
-other devices have not been run.
+other devices have not been run on a device: for each, orchard's board data
+names Apple's restore system with its keys, each checked by decrypting the
+file, and the command is offered where that data is.
 
 ## Options
 

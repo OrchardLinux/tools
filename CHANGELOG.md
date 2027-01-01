@@ -19,7 +19,7 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   to be in pwned DFU mode (checkm8 from a Pico); the command starts Apple's
   restore system from there, resizes iOS with its files moved and restarts
   into it. Run on an iPhone 4s, smaller and larger again. iOS 10.3 and later
-  on these devices isn't handled. `--size` takes any size on every device:
+  on these devices isn't handled, nor is the Apple TV 3 of 2013. `--size` takes any size on every device:
   `--size 0`, the whole disk back to iOS, was refused.
 - `orchard install` and the other guided commands ask each question once. While
   downloads ran, an answer could take seconds to count, and Device, System and
