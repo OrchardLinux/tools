@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard run` on the Fire TV Stick (tank) stopped with "the CDC data
+  interface has no bulk endpoints". Its preloader lists the two USB download
+  interfaces in the reverse of the usual order, and Orchard claimed them by
+  position, so it took the control interface for the data one. It now claims
+  each by class, as the Odin and fastboot ports already do, so either order
+  works.
 - Orchard's cache limit (20 GiB, `ORCHARD_CACHE_BUDGET_GB`) covers the
   downloaded files too, not only the build cache: after each download, and
   before each build, the least recently used go first, such as the root
