@@ -6200,7 +6200,7 @@ channels = [{ name = "stable" }]
 
     fn split_progress(released: u64) -> orchard_flow::SplitProgress {
         let mb = 1_000_000u64;
-        orchard_flow::SplitProgress { before_bytes: 64_000 * mb, target_bytes: 62_200 * mb, measured_bytes: 64_000 * mb - released * mb, step_target_bytes: Some(63_000 * mb), confirmed_at: None, started_at: None }
+        orchard_flow::SplitProgress { before_bytes: 64_000 * mb, target_bytes: 62_200 * mb, measured_bytes: 64_000 * mb - released * mb, step_target_bytes: Some(63_000 * mb), confirmed_at: None, started_at: None, step_started_at: None }
     }
 
     /// "Shrink iPadOS  [bar]  0%  0 of 1.8 GB released  2:00": drawn again
@@ -6510,6 +6510,7 @@ channels = [{ name = "stable" }]
             step_target_bytes: Some(128 * gb - 30_800_000_000),
             confirmed_at: None,
             started_at: None,
+            step_started_at: None,
         };
         let line = shrink_line("Shrink iPadOS", &p, None);
         let text: String = line.iter().map(|(t, _)| t.as_str()).collect();

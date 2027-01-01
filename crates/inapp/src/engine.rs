@@ -105,9 +105,9 @@ fn now() -> f64 {
 /// How far a running shrink has got, from the engine's operation record: the
 /// container's size before, its latest measured size, the target and the
 /// running step's target. The engine runs on this device, so its times are
-/// this clock's (CONFIRMED and STARTED, Unix seconds). None for a growth, a
-/// finished split or an older record without the sizes.
-fn shrink_progress(op: &Value, status: OperationStatus, confirmed: Option<f64>, started: Option<f64>) -> Option<orchard_flow::SplitProgress> {
+/// this clock's (CONFIRMED, STARTED and the step's STEP, Unix seconds).
+/// None for a growth, a finished split or an older record without the sizes.
+fn shrink_progress(op: &Value, status: OperationStatus, confirmed: Option<f64>, started: Option<f64>, step: Option<f64>) -> Option<orchard_flow::SplitProgress> {
     if status != OperationStatus::Running {
         return None;
     }
@@ -120,6 +120,7 @@ fn shrink_progress(op: &Value, status: OperationStatus, confirmed: Option<f64>, 
         step_target_bytes: op["apfsStep"]["targetBytes"].as_u64(),
         confirmed_at: confirmed.map(|t| t.max(0.) as u64),
         started_at: started.map(|t| t.max(0.) as u64),
+        step_started_at: step.map(|t| t.max(0.) as u64),
     })
 }
 
@@ -317,12 +318,19 @@ impl Engine {
                 let steps = op["plan"]["steps"].as_array().cloned().unwrap_or_default();
                 let at = steps.get(op["stepIndex"].as_u64().unwrap_or(0) as usize).and_then(Value::as_str).unwrap_or("verifyLayout");
                 let unix = |key: &str| op[key].as_f64().map(|t| t + REFERENCE_DATE);
-                let status = match op["status"].as_str() {
+                let mut status = match op["status"].as_str() {
                     Some("running") => OperationStatus::Running,
                     Some("completed") => OperationStatus::Completed,
                     _ => OperationStatus::Stopped,
                 };
-                let unknown = unknown_outcome(op, &self.config.kind);
+                let progress = shrink_progress(op, status, unix("lastConfirmedAt"), unix("startedAt"), unix("stepStartedAt"));
+                // A step past the bound no real step reaches is stuck: the split
+                // has failed, as one whose outcome is unknown.
+                let stuck = progress.as_ref().and_then(|p| p.stuck(now() as u64)).map(|why| format!("{why} Restart your {}, then try again.", self.config.kind));
+                if stuck.is_some() {
+                    status = OperationStatus::Stopped;
+                }
+                let unknown = stuck.or_else(|| unknown_outcome(op, &self.config.kind));
                 *self.unknown_outcome.lock().expect("unknown outcome lock") = unknown.clone();
                 let message = unknown.or_else(|| op["message"].as_str().map(str::to_owned));
                 Some(Operation {
@@ -337,7 +345,7 @@ impl Engine {
                     },
                     elapsed_seconds: unix("startedAt").map_or(0.0, |t| (now() - t).max(0.0)),
                     confirmed_seconds_ago: unix("lastConfirmedAt").map(|t| (now() - t).max(0.0)),
-                    progress: shrink_progress(op, status, unix("lastConfirmedAt"), unix("startedAt")),
+                    progress: progress.filter(|_| status == OperationStatus::Running),
                 })
             }
         };
@@ -694,21 +702,24 @@ mod tests {
             "apfsStep": {"number": 3, "plannedCount": 9, "fromBytes": 115_600_000_000u64, "targetBytes": 113_500_000_000u64},
             "plan": {"targetBytes": 96_000_000_000u64, "before": {"containerBytes": 128_000_000_000u64}}
         });
-        let p = shrink_progress(&op, OperationStatus::Running, Some(1_000.4), Some(280.0)).unwrap();
+        let p = shrink_progress(&op, OperationStatus::Running, Some(1_000.4), Some(280.0), Some(960.0)).unwrap();
         assert_eq!(p.released_text(), "12.4 of 32 GB released");
-        assert_eq!((p.step_target_bytes, p.confirmed_at, p.started_at), (Some(113_500_000_000), Some(1_000), Some(280)));
-        assert!(shrink_progress(&op, OperationStatus::Completed, None, None).is_none());
+        assert_eq!((p.step_target_bytes, p.confirmed_at, p.started_at, p.step_started_at), (Some(113_500_000_000), Some(1_000), Some(280), Some(960)));
+        // The step runs: stuck only past the bound.
+        assert!(p.stuck(960 + orchard_flow::progress::STEP_STUCK_SECONDS - 1).is_none());
+        assert!(p.stuck(960 + orchard_flow::progress::STEP_STUCK_SECONDS).is_some());
+        assert!(shrink_progress(&op, OperationStatus::Completed, None, None, None).is_none());
         // Growing, or a record without the size before: none.
         let mut grow = op.clone();
         grow["plan"]["targetBytes"] = json!(140_000_000_000u64);
-        assert!(shrink_progress(&grow, OperationStatus::Running, None, None).is_none());
+        assert!(shrink_progress(&grow, OperationStatus::Running, None, None, None).is_none());
         let mut old = op.clone();
         old["plan"].as_object_mut().unwrap().remove("before");
-        assert!(shrink_progress(&old, OperationStatus::Running, None, None).is_none());
+        assert!(shrink_progress(&old, OperationStatus::Running, None, None, None).is_none());
         // Nothing measured yet.
         let mut fresh = op;
         fresh.as_object_mut().unwrap().remove("observedCapacityBytes");
-        assert_eq!(shrink_progress(&fresh, OperationStatus::Running, None, None).unwrap().percent(), 0);
+        assert_eq!(shrink_progress(&fresh, OperationStatus::Running, None, None, None).unwrap().percent(), 0);
     }
 
     #[test]

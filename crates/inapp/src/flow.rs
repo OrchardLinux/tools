@@ -763,6 +763,7 @@ mod tests {
             step_target_bytes: Some(128 * GB - 14_500_000_000),
             confirmed_at: None,
             started_at: None,
+            step_started_at: None,
         };
         let measured = Operation { progress: Some(progress), ..operation(OperationStatus::Running) };
         flow.handle(Event::Storage { storage: storage(128, 0), operation: Some(measured) }).unwrap();

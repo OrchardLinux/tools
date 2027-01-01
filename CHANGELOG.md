@@ -506,6 +506,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- While iPadOS shrinks, the status line shows how long the current step has
+  run ("current step 35 s"). A shrink step that runs for 45 minutes without
+  finishing is reported as a failed split ("A shrink step has run for 45 min
+  without finishing. Restart your iPad, then try again."), in the window, the
+  terminal and the in-app installer, in place of "still working" without
+  end. Real steps take about 40 seconds; the largest one resize-apfs can
+  start ends within 27 minutes even on the slowest storage it has measured.
 - "Use the whole iPad instead" also stands where the storage isn't prepared
   yet, for an iPad whose storage can't be split.
 - The installer's run log no longer contains your Apple ID, its password or
