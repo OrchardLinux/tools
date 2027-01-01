@@ -1,10 +1,13 @@
 #!/bin/bash
-# Builds the ramdisk route's two programs (arm64, ad-hoc signed with
-# entitlements.plist) into a folder, out/ by default: what
+# Builds the ramdisk route's programs into a folder, out/ by default: what
 # packaging/ramdisk.sh packs and publishes.
-# One source, two builds: the starter goes into Apple's restore ramdisk and
-# has to fit the file it replaces there (ORCHARD_SLOT leaves the split out);
-# the full program is put into the ramdisk's RAM folder once it runs.
+# The 64-bit chips (A7 and later) take two arm64 builds of one source
+# (orchard-ramdisk.c, ad-hoc signed with entitlements.plist): the starter goes
+# into Apple's restore ramdisk and has to fit the file it replaces there
+# (ORCHARD_SLOT leaves the split out); the full program is put into the
+# ramdisk's RAM folder once it runs. The 32-bit chips (A5/A6) take one armv7
+# build of ramdisk/arm32/resize.c (orchard-resize32), built by arm32/build.sh
+# into the same folder.
 # Needs Xcode's iOS SDK and ldid.
 #   ramdisk/build.sh [OUT]
 set -euo pipefail
@@ -32,3 +35,6 @@ for build in "orchard-ramdisk-starter 14.0 -DORCHARD_SLOT $small" "orchard-ramdi
   ldid -Sentitlements.plist "$out/$1"
   echo "Built $out/$1 ($(wc -c < "$out/$1" | tr -d ' ') bytes)"
 done
+# The 32-bit chips' one program (armv7): its own script signs it with the
+# same restored_external entitlements and leaves it beside the other two.
+./arm32/build.sh "$out/orchard-resize32"

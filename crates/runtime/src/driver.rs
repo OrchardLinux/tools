@@ -1078,7 +1078,13 @@ impl<O: Observer> Driver<O> {
                     // `launch --disk`): nothing starts the installed system's
                     // entries, so any m1n1 that starts on the board will do.
                     let launches = self.app == App::Launcher && !next.options.stop_in_dfu;
-                    let purpose = if launches { crate::ibss::ArmUse::Launch } else { crate::ibss::ArmUse::Install };
+                    // A round for the helper (the 32-bit resize): Apple's
+                    // restore system follows kDFU, not m1n1.
+                    let after = match &next.state {
+                        orchard_flow::State::EnteringKdfu { why, .. } | orchard_flow::State::KdfuPassword { why, .. } if !why.installs() => crate::kloader::After::Ramdisk,
+                        _ if launches => crate::kloader::After::M1n1(crate::ibss::ArmUse::Launch),
+                        _ => crate::kloader::After::M1n1(crate::ibss::ArmUse::Install),
+                    };
                     let (executor, events, password) = (self.executor.clone(), self.events.clone(), password.clone());
                     std::thread::spawn(move || {
                         let (Some(udid), Some(board)) = (udid, board) else {
@@ -1092,7 +1098,7 @@ impl<O: Observer> Driver<O> {
                             lines.push(step.to_owned());
                             let _ = events.send(Event::StartLog("kloader".into(), lines.clone()));
                         };
-                        let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, purpose, password.map(|p| p.expose().to_owned()), &say);
+                        let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, after, password.map(|p| p.expose().to_owned()), &say);
                         orchard_cache::note!("{} kdfu: {outcome:?}", crate::install::stamp());
                         let _ = events.send(match outcome {
                             crate::kloader::Outcome::Launched => Event::KdfuLaunched,

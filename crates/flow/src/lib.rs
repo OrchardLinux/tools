@@ -7123,7 +7123,15 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode, pressed: bool) -> (
     if app == App::Installer && mode == UsbMode::M1n1 {
         return install_from_dfu(device);
     }
-    if app == App::Launcher || mode == UsbMode::PwnedDfu || rules::kdfu_from_ios(&ctx.options, &device, mode) {
+    // A 32-bit board in pwned DFU mode, where only room is made: the
+    // ramdisk route starts from there.
+    if rules::ramdisk_from_pwned(app, &ctx.options, &device, mode) {
+        return reached_dfu(app, ctx, device, Again::Prepare);
+    }
+    // kDFU from its own iOS leads into the install only where nothing makes
+    // room on the device first ([`rules::found`]).
+    let installs_through_kdfu = rules::kdfu_from_ios(&ctx.options, &device, mode) && rules::helper(&ctx.options, &device).is_none();
+    if app == App::Launcher || mode == UsbMode::PwnedDfu || installs_through_kdfu {
         return match mode {
             // Pongo is where a start from DFU mode gets to: it goes on from there.
             UsbMode::Dfu | UsbMode::PwnedDfu | UsbMode::Pongo => reached_dfu(app, ctx, device, Again::Install),
@@ -7188,6 +7196,16 @@ fn round(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>, go: bool) -
     // A device that enters kDFU from its own iOS goes there from iOS.
     if why.installs() && at == Some(UsbMode::Normal) && rules::kdfu_from_ios(&ctx.options, &device, UsbMode::Normal) {
         return enter_kdfu(device, why);
+    }
+    // A 32-bit board's ramdisk starts from a patched iBSS: the device's own
+    // iOS takes it into kDFU where the Options allow it, else the user's
+    // board takes it into pwned DFU mode. Nothing is restarted for it.
+    if !why.installs() && rules::ramdisk_needs_pwned(&ctx.options, &device) {
+        if at == Some(UsbMode::Normal) && rules::kdfu_from_ios(&ctx.options, &device, UsbMode::Normal) {
+            return enter_kdfu(device, why);
+        }
+        let failed = u32::from(why == Again::RetryPrepare && at == Some(UsbMode::Normal));
+        return (State::WaitPwned { device, why, failed, left: at != Some(UsbMode::Normal), restarting: false }, Vec::new());
     }
     // `orchard dfu enter` ends in plain DFU mode, where the user's board
     // takes over: Linux is restarted into recovery mode as on any board.

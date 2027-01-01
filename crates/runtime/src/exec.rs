@@ -902,15 +902,24 @@ impl Executor {
             Need::Img3DeviceTree => iboot(Some("DeviceTree")),
             Need::RamdiskPrograms => {
                 let files = self.ramdisk.lock().expect("ramdisk lock").1.clone();
-                self.ramdisk_programs(files.as_deref()).map(drop)
+                match self.ramdisk_arm32()? {
+                    Some(_) => self.ramdisk_program_arm32(files.as_deref()).map(drop),
+                    None => self.ramdisk_programs(files.as_deref()).map(drop),
+                }
             }
             // Which one: the model's newest, as the start looks it up.
             Need::RestoreSystem => {
                 let device = self.ramdisk_device.lock().expect("ramdisk device lock").clone().ok_or_else(|| Error::new(Code::NotFound, "no device known yet"))?;
                 let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
                 let entry = catalog.board(&device.board)?;
-                let restore = crate::ramdisk_access::firmware(&catalog, &device)?;
                 let store = orchard_cache::store::Store::open(Some(&self.cache))?;
+                // A 32-bit board's is its own firmware's, which its patched
+                // iBoot is from too.
+                if catalog.board_chip(&entry)?.image_format == "img3" {
+                    orchard_cache::note!("fetch ahead: Apple's restore system of the {}'s firmware", entry.name);
+                    return orchard_cache::http::while_needed(still_needed(), || orchard_boards::boot_firmware::Plan::restore(&catalog, &entry)?.fetch_restore32(&entry, &store));
+                }
+                let restore = crate::ramdisk_access::firmware(&catalog, &device)?;
                 orchard_cache::note!("fetch ahead: Apple's restore system of iOS {} ({})", restore.version, restore.build);
                 orchard_boards::ramdisk::fetch_url_while(&store, &entry, &restore.url, &mut fetched, &still_needed()).map(drop)
             }
@@ -1182,6 +1191,26 @@ impl Executor {
         let pin = asset::pinned().ok_or_else(asset::missing)?;
         let file = self.download(&pin.receipt())?;
         asset::from_archive(&crate::companion_asset::unpack(&std::fs::read(&file)?)?)
+    }
+
+    /// The ramdisk route's program for the 32-bit chips, found as
+    /// [`Executor::ramdisk_programs`] finds the others.
+    pub fn ramdisk_program_arm32(&self, dir: Option<&Path>) -> Result<Vec<u8>> {
+        use crate::ramdisk_asset as asset;
+        if let Some(dir) = dir.map(Path::to_owned).or_else(asset::checkout_arm32) {
+            return asset::arm32_from_dir(&dir);
+        }
+        let pin = asset::pinned().ok_or_else(asset::missing)?;
+        let file = self.download(&pin.receipt())?;
+        asset::arm32_from_archive(&crate::companion_asset::unpack(&std::fs::read(&file)?)?)
+    }
+
+    /// The ramdisk route's device where its chip is a 32-bit one.
+    fn ramdisk_arm32(&self) -> Result<Option<orchard_flow::Device>> {
+        let Some(device) = self.ramdisk_device.lock().expect("ramdisk device lock").clone() else { return Ok(None) };
+        let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+        let chip = catalog.board_chip(&catalog.board(&device.board)?)?;
+        Ok((chip.image_format == "img3").then_some(device))
     }
 
     /// The iPad companion, as [`Executor::companion_archive`] finds it.

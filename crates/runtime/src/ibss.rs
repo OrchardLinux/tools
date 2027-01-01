@@ -99,7 +99,15 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     };
     if chip.image_format == "img3" {
         let Some(image) = image else {
-            return Err(Error::new(Code::Unsupported, "Apple's ramdisk is started on the 64-bit chips only"));
+            // For a test: a folder that holds the three IMG3 files, already
+            // unencrypted, in place of the board's own restore system.
+            let from = match (std::env::var_os("ORCHARD_ARM_RAMDISK_DIR"), program) {
+                (Some(_), Some(_)) => return Err(Error::new(Code::InvalidInput, "ORCHARD_ARM_RAMDISK_DIR names a ramdisk that has its program already")),
+                (Some(folder), None) => Restore32From::Folder(folder.into()),
+                (None, Some(program)) => Restore32From::Firmware(program),
+                (None, None) => return Err(Error::new(Code::Unsupported, "on a 32-bit chip Apple's ramdisk is started with our program in it only")),
+            };
+            return start_arm_ramdisk(session, &catalog, &board, &store, keys, from, &mut say);
         };
         // The m1n1 of the release the run has (the system's own), else
         // Orchard's published build for the board.
@@ -701,6 +709,74 @@ fn start_arm(
     say("Sending m1n1");
     recovery.send(&kernel, session.timeout(Duration::from_secs(120))?).map_err(usb::error)?;
     say("Starting m1n1");
+    recovery.command("bootx", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+    Ok(())
+}
+
+/// Where a 32-bit board's restore system comes from.
+enum Restore32From<'a> {
+    /// The board's firmware, with this program in the ramdisk.
+    Firmware(&'a orchard_boards::ramdisk::Program<'a>),
+    /// `ramdisk.img3`, `devicetree.img3` and `kernelcache.img3` of a
+    /// folder, each unencrypted, the ramdisk with its program.
+    Folder(std::path::PathBuf),
+}
+
+/// What Apple's restore kernel is told on a 32-bit board: its root is the
+/// ramdisk, and a program that Apple didn't sign runs. The string every
+/// run on the iPhone 4s had (iOS 8.4.1's restore kernel). Never `nand-enable-reformat`, which Apple's own restore
+/// arguments carry and which lets the flash driver erase and reformat the
+/// storage.
+const RESTORE_BOOTARGS: &str = "rd=md0 -v wdt=-1 amfi=0xff amfi_get_out_of_my_way=1 cs_enforcement_disable=1 pio-error=0 debug=0x14";
+
+/// [`start_arm`] with Apple's restore ramdisk, device tree and restore
+/// kernel in place of m1n1, in the order a restore sends them. The kernel's
+/// boot arguments are [`RESTORE_BOOTARGS`], or for a test
+/// `ORCHARD_IBOOT32_BOOTARGS`, which has to name the ramdisk.
+fn start_arm_ramdisk(session: &mut Session<Host>, catalog: &Catalog, board: &Board, store: &Store, keys: Option<&Path>, from: Restore32From, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let bootargs = std::env::var("ORCHARD_IBOOT32_BOOTARGS").unwrap_or_else(|_| RESTORE_BOOTARGS.into());
+    if !bootargs.split(' ').any(|a| a == "rd=md0") || bootargs.contains("nand-enable-reformat") {
+        return Err(Error::new(Code::InvalidInput, "ORCHARD_IBOOT32_BOOTARGS must name rd=md0 and must not have nand-enable-reformat"));
+    }
+    let plan = boot_firmware::Plan::restore(catalog, board)?.with_boot_args(&bootargs);
+    let restore = match from {
+        Restore32From::Firmware(program) => {
+            say("Preparing Apple's restore system");
+            plan.img3_restore(board, store, keys, program.binary, program.token)?
+        }
+        Restore32From::Folder(folder) => {
+            let read = |name: &str, kind: &[u8; 4]| -> Result<Vec<u8>> {
+                let path = folder.join(name);
+                let bytes = std::fs::read(&path).map_err(|e| fail(format!("{}: {e}", path.display())))?;
+                let image = orchard_formats::img3::Image::parse(&bytes).map_err(|e| Error::new(Code::Format, format!("{}: {e}", path.display())))?;
+                let tag: Vec<u8> = kind.iter().rev().copied().collect();
+                if image.encrypted || bytes[16..20] != tag[..] {
+                    return Err(Error::new(Code::Format, format!("{}: not an unencrypted IMG3 of type {}", path.display(), String::from_utf8_lossy(kind))));
+                }
+                Ok(bytes)
+            };
+            boot_firmware::Restore32 { ramdisk: read("ramdisk.img3", b"rdsk")?, devicetree: read("devicetree.img3", b"dtre")?, kernel: read("kernelcache.img3", b"krnl")? }
+        }
+    };
+    let (ramdisk, devicetree, kernel) = (restore.ramdisk, restore.devicetree, restore.kernel);
+
+    say("Preparing the patched iBoot");
+    let firmware = plan.prepare(board, store, &Boot { chain: Some("iboot"), keys, im4m: None })?;
+    if firmware.needs_device() {
+        return Err(Error::new(Code::NotFound, "the firmware's keys are not in the board data"));
+    }
+    let images = firmware.finish(store)?;
+
+    let mut recovery = into_ibec(session, &images, say)?;
+    say("Sending Apple's restore ramdisk");
+    recovery.send(&ramdisk, session.timeout(Duration::from_secs(300))?).map_err(usb::error)?;
+    acknowledged(recovery.command("ramdisk", session.timeout(Duration::from_secs(30))?).map_err(usb::error)?, "ramdisk")?;
+    say("Sending Apple's device tree");
+    recovery.send(&devicetree, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+    acknowledged(recovery.command("devicetree", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?, "devicetree")?;
+    say("Sending Apple's restore kernel");
+    recovery.send(&kernel, session.timeout(Duration::from_secs(120))?).map_err(usb::error)?;
+    say("Starting Apple's restore kernel");
     recovery.command("bootx", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     Ok(())
 }

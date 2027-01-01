@@ -276,6 +276,14 @@ pub fn kdfu_from_ios(options: &Options, device: &Device, mode: UsbMode) -> bool 
     mode == UsbMode::Normal && options.kloader && device.routes.kdfu && device.routes.boot.contains(&Start::Ibss)
 }
 
+/// Whether the helper that makes room on `device` is the ramdisk of a
+/// 32-bit board, which only a patched iBSS starts: the round for it ends
+/// in kDFU from the device's own iOS or in pwned DFU mode from the user's
+/// board, never in plain DFU mode.
+pub fn ramdisk_needs_pwned(options: &Options, device: &Device) -> bool {
+    device.arm && device.routes.needs_pwned() && helper(options, device) == Some(Helper::Ramdisk)
+}
+
 /// Whether `device` can take a system on its whole disk, iPadOS erased
 /// ("Use the whole iPad instead", 8.1 to 8.21): only where iBSS starts it,
 /// since palera1n and checkra1n start nothing once iPadOS is gone (orchard#714:
@@ -315,6 +323,15 @@ pub fn default_helper(device: &Device) -> Option<Helper> {
     }
     let fits = |want: Fit| device.routes.access.iter().find(|a| !a.named && a.fit(device.os) == want).map(|a| a.helper);
     fits(Fit::Yes).or_else(|| fits(Fit::Later))
+}
+
+/// Whether a run that only makes room starts the ramdisk route from the
+/// pwned DFU mode `device` is in, with no restart into its own system first:
+/// on the 32-bit boards, where no tool of ours enters the boot ROM, so a
+/// restarted one would never get back (a Pico's checkm8 or kDFU brought it
+/// here). The others are restarted: every helper starts from there.
+pub fn ramdisk_from_pwned(app: App, options: &Options, device: &Device, mode: UsbMode) -> bool {
+    app == App::Installer && options.only_room && mode == UsbMode::PwnedDfu && device.arm && helper(options, device) == Some(Helper::Ramdisk)
 }
 
 /// The helpers that can make room on `device`, the recommended one first:
@@ -522,6 +539,7 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
     // restarted into its own system for the helper instead.
     let room_only = app == App::Installer && options.only_room;
     match mode {
+        UsbMode::PwnedDfu if ramdisk_from_pwned(app, options, device, mode) => acting(Next::RoomFromDfu, OptionsFor::Helper),
         UsbMode::PwnedDfu | UsbMode::M1n1 if room_only => FoundView { can_make_room: mode == UsbMode::PwnedDfu || (options.from_proxy && !device.arm), ..waiting(Next::RestartNormally) },
         UsbMode::Normal if room_only && kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => waiting(Next::VersionUnsupported),
         // A running Linux of ours, for a program that settles the storage

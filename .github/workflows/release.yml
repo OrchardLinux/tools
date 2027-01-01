@@ -514,6 +514,15 @@ jobs:
           ORCHARD_TEST_DATA: ${{ github.workspace }}/orchard-data
         run: cargo test --workspace
 
+      # The 32-bit chips' ramdisk program (ramdisk/arm32/resize.c) against
+      # made-up disks: built for the host with cc (-DHOST_TEST), no iOS SDK.
+      - name: Test the 32-bit ramdisk program
+        if: env.TEST == 'true'
+        timeout-minutes: 2
+        run: |
+          cc -DHOST_TEST -Wall ramdisk/arm32/resize.c -o "$RUNNER_TEMP/orchard-resize32-hosttest"
+          python3 -u ramdisk/arm32/test-resize.py "$RUNNER_TEMP/orchard-resize32-hosttest"
+
       - name: Try the install scripts
         if: env.TEST == 'true'
         timeout-minutes: 2
