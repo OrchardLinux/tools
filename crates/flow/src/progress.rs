@@ -15,6 +15,10 @@ pub struct SplitProgress {
     pub measured_bytes: u64,
     /// The running step's target (apfsStep.targetBytes), while one runs.
     pub step_target_bytes: Option<u64>,
+    /// The size the running step started from (apfsStep.fromBytes): what
+    /// the step moves is the difference. The ramdisk route's one step is
+    /// the whole shrink, from plan.before.
+    pub step_from_bytes: Option<u64>,
     /// When the engine last confirmed the operation (lastConfirmedAt) and
     /// when it started (startedAt), in Unix seconds on this computer's
     /// clock: the device's own times, taken relative to the snapshot's.
@@ -32,8 +36,14 @@ pub struct SplitProgress {
 /// most 8 GiB, `maximumBudget`), and the slowest storage its code names
 /// moves 256 MiB in about 25 s (`firstBudget`), so 100 s per GiB: even a
 /// 16 GiB step there ends within 27 minutes. A step still running at 45
-/// minutes is stuck, not slow.
+/// minutes is stuck, not slow. A larger step (the ramdisk route shrinks
+/// the whole container in one APFSContainerResize call) gets the same time
+/// per byte: see [`SplitProgress::stuck_after`].
 pub const STEP_STUCK_SECONDS: u64 = 45 * 60;
+
+/// The largest step [`STEP_STUCK_SECONDS`] was measured against: 16 GiB,
+/// resize-apfs's `maximumFallbackStepBytes`.
+pub const LARGEST_STEP_BYTES: u64 = 16 << 30;
 
 impl SplitProgress {
     /// What the whole shrink releases.
@@ -92,10 +102,24 @@ impl SplitProgress {
         self.step_started_at.map(|t| now.saturating_sub(t))
     }
 
-    /// The step has run past [`STEP_STUCK_SECONDS`] at NOW: why the split
-    /// is given up ("A shrink step has run for 47 min without finishing.").
+    /// Seconds the running step may run before it counts as stuck:
+    /// [`STEP_STUCK_SECONDS`] for a step of up to [`LARGEST_STEP_BYTES`],
+    /// and as long again for every further 16 GiB it moves (about 169 s per
+    /// GiB, against the 100 s per GiB of the slowest storage resize-apfs
+    /// names: the same margin). A step whose size isn't known gets 45 min.
+    pub fn stuck_after(&self) -> u64 {
+        let moved = match (self.step_from_bytes, self.step_target_bytes) {
+            (Some(from), Some(target)) => from.saturating_sub(target),
+            _ => 0,
+        };
+        let scaled = u128::from(moved) * u128::from(STEP_STUCK_SECONDS) / u128::from(LARGEST_STEP_BYTES);
+        STEP_STUCK_SECONDS.max(u64::try_from(scaled).unwrap_or(u64::MAX))
+    }
+
+    /// The step has run past [`SplitProgress::stuck_after`] at NOW: why the
+    /// split is given up ("A shrink step has run for 47 min without finishing.").
     pub fn stuck(&self, now: u64) -> Option<String> {
-        let ran = self.step_running_for(now).filter(|&s| s >= STEP_STUCK_SECONDS)?;
+        let ran = self.step_running_for(now).filter(|&s| s >= self.stuck_after())?;
         Some(format!("A shrink step has run for {} without finishing.", minutes_text(ran)))
     }
 }
@@ -162,6 +186,7 @@ mod tests {
             target_bytes: 96 * GB,
             measured_bytes: 128 * GB - 12_400_000_000,
             step_target_bytes: Some(128 * GB - 14_500_000_000),
+            step_from_bytes: None,
             confirmed_at: Some(1_000_000),
             started_at: Some(1_000_000 - 12 * 60),
             step_started_at: Some(1_000_000 - 31),
@@ -250,5 +275,24 @@ mod tests {
         assert_eq!(before_first.stuck(start + 5 * 3600), None);
         let older = SplitProgress { step_started_at: None, ..p };
         assert_eq!(older.stuck(start + 5 * 3600), None);
+    }
+
+    #[test]
+    fn the_bound_grows_with_what_the_step_moves() {
+        const GIB: u64 = 1 << 30;
+        let p = ipad();
+        // A step of unknown size, or of up to 16 GiB (every resize-apfs
+        // step): 45 min.
+        assert_eq!(p.stuck_after(), STEP_STUCK_SECONDS);
+        let step = |from: u64, target: u64| SplitProgress { step_from_bytes: Some(from), step_target_bytes: Some(target), measured_bytes: from, ..p };
+        assert_eq!(step(120 * GIB, 104 * GIB).stuck_after(), STEP_STUCK_SECONDS);
+        assert_eq!(step(120 * GIB, 118 * GIB).stuck_after(), STEP_STUCK_SECONDS);
+        // The ramdisk route's one call for a whole 64 GiB shrink: 3 h, the
+        // same time per byte.
+        let whole = step(120 * GIB, 56 * GIB);
+        assert_eq!(whole.stuck_after(), 4 * STEP_STUCK_SECONDS);
+        let start = whole.step_started_at.unwrap();
+        assert_eq!(whole.stuck(start + 3 * 3600 - 1), None);
+        assert_eq!(whole.stuck(start + 3 * 3600).as_deref(), Some("A shrink step has run for 3 h 0 min without finishing."));
     }
 }

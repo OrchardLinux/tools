@@ -1502,7 +1502,7 @@ fn no_split_starts_while_the_companion_reconnects() {
 
 #[test]
 fn the_splitting_screen_keeps_the_latest_progress() {
-    let progress = SplitProgress { before_bytes: 128_000_000_000, target_bytes: 96_000_000_000, measured_bytes: 115_600_000_000, step_target_bytes: Some(113_500_000_000), confirmed_at: Some(100), started_at: Some(10), step_started_at: None };
+    let progress = SplitProgress { before_bytes: 128_000_000_000, target_bytes: 96_000_000_000, measured_bytes: 115_600_000_000, step_target_bytes: Some(113_500_000_000), step_from_bytes: None, confirmed_at: Some(100), started_at: Some(10), step_started_at: None };
     let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue]);
     let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: fresh() });
     // Not splitting yet: nothing to show it on.
@@ -7210,7 +7210,7 @@ fn the_flow_knows_whether_touch_ids_calibration_goes_with_the_own_system() {
 fn what_another_units_helper_says_counts_for_nothing() {
     let app = App::Installer;
     let of = |device: &Device, event: Event| Event::Of(device.id.clone(), Box::new(event));
-    let progress = SplitProgress { before_bytes: 128 * GB, target_bytes: 64 * GB, measured_bytes: 100 * GB, step_target_bytes: None, confirmed_at: None, started_at: None, step_started_at: None };
+    let progress = SplitProgress { before_bytes: 128 * GB, target_bytes: 64 * GB, measured_bytes: 100 * GB, step_target_bytes: None, step_from_bytes: None, confirmed_at: None, started_at: None, step_started_at: None };
     let splitting = steps_in(app, split_flow(fresh()), vec![Event::SetIpadosBytes(64 * GB), Event::Approve(true), Event::Continue]).0;
     // A second unit's helper, still answering: its split's end, its
     // progress, its refusals and its connection are not this split's.
