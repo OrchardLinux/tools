@@ -228,6 +228,10 @@ partition table. A passcode may be set.
   jailbroken iOS over SSH, as the install does there. The way through kDFU
   has not been run on a device yet.
 - Sizes go in steps of the storage's chunks (32 MB on an iPhone 4s).
+- After a run the screen can show a faint picture from before it (seen on
+  an iPhone 4s: the clock of the last Lock Screen under the new one).
+  Turning the device off and on again cleared it. Why it stays is not
+  known.
 - A resize that runs can't be cancelled: the kernel finishes it. A lost
   cable or a closed terminal doesn't stop it either.
 - **iOS 10.3 and later** (iPhone 5, 5c and iPad 4 only) use APFS on these
