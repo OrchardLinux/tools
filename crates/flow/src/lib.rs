@@ -6530,7 +6530,8 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::Found { device, mode, confirm_skip: false, restart: true }, none())
         }
         (S::Found { device, mode, restart, .. }, E::Skip) => {
-            let confirm_skip = rules::found(app, &ctx.options, &device, mode, restart).can_skip;
+            let view = rules::found(app, &ctx.options, &device, mode, restart);
+            let confirm_skip = view.can_skip || view.disk_goes_on(ctx.disk);
             (S::Found { device, mode, confirm_skip, restart }, none())
         }
         (S::Found { device, mode, restart, .. }, E::CancelSkip) => (S::Found { device, mode, confirm_skip: false, restart }, none()),

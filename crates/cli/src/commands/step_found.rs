@@ -103,7 +103,7 @@ fn asked(cx: &Cx, device: &Device, mode: UsbMode, confirm_skip: bool, restart: b
             return Step::new(StepId::Wish, "found place").ask(Ask::Place(place, false));
         }
     }
-    if !view.can_continue && rows.is_none() {
+    if !view.can_continue && rows.is_none() && !view.disk_goes_on(answers.disk) {
         let waits = Step::waiting(format!("found waits {mode:?} {restart}"), cx.says("Waiting for it to start iPadOS")).for_device();
         return match view.next {
             Next::PasscodeBlocksPalera1n => Step::fails(Error::new(Code::NeedsInput, "Turn off the passcode to use palera1n").hint(rules::passcode_message(device))),
@@ -542,6 +542,18 @@ mod tests {
         let Some(End::Failed(error)) = view(&flow, &yes, &done).end else { panic!() };
         assert_eq!(error.message, "Omarchy A couldn't be installed: Storage did not come up within 30 s");
         assert_eq!(error.hint.as_deref(), Some("Nothing was written to the iPad."));
+    }
+
+    /// tools#438: a disk file resizes nothing, so a device no way of making
+    /// room fits goes on with --disk instead of waiting to be restarted.
+    #[test]
+    fn a_disk_file_goes_on_where_no_helper_fits() {
+        let old = Device { arm: true, routes: orchard_flow::Routes { access: Vec::new(), boot: vec![orchard_flow::Start::Ibss], kdfu: false }, ..device() };
+        let mut flow = found(UsbMode::Normal);
+        flow.disk_install = true;
+        flow.state = State::Found { device: old, mode: UsbMode::Normal, confirm_skip: false, restart: false };
+        let disk = Program { answers: Answers { disk: true, ..Default::default() }, ..program(App::Installer) };
+        assert_eq!(view(&flow, &disk, &Local::default()).send, [Event::Skip, Event::ConfirmSkip]);
     }
 
     #[test]

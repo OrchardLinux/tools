@@ -412,19 +412,9 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
     out.term.line(vec![s(format!("  {}  ", device.name), SUB), s(found_in(mode), YELLOW)]);
     match view.next {
         Then::VersionUnsupported => {
-            let ranges: Vec<String> = device
-                .routes
-                .access
-                .iter()
-                .flat_map(|a| &a.versions)
-                .map(|(from, to)| match to {
-                    Some(to) => format!("{from} to {to}"),
-                    None => format!("{from} or later"),
-                })
-                .collect();
             let said = orchard_flow::for_device("This iPadOS version isn't supported yet");
             out.fail(said);
-            out.sub(orchard_flow::for_device(&format!("Making room on this iPad needs iPadOS {}.", ranges.join(" or "))).to_owned());
+            out.sub(orchard_flow::for_device(&orchard_flow::rules::no_room_text(device)).to_owned());
             out.muted("Supported devices: https://github.com/OrchardLinux/orchard/blob/main/docs/compatibility.md");
             return Some((Exit::Unsupported, "unsupported-version", said.to_owned()));
         }
@@ -2668,7 +2658,10 @@ impl Shared {
             // A device the flow can't go on with as it is: its own steps
             // into DFU mode, once per device and mode.
             State::Found { device, mode, restart, .. }
-                if !orchard_flow::rules::found(self.app, &flow.options, device, *mode, *restart).can_continue =>
+                if {
+                    let view = orchard_flow::rules::found(self.app, &flow.options, device, *mode, *restart);
+                    !view.can_continue && !view.disk_goes_on(flow.disk_install)
+                } =>
             {
                 let now = (device.id.0.clone(), *mode, *restart);
                 // The options can arrive after the device: show the steps for
@@ -3403,7 +3396,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
             }
             // One the flow can't go on with shows its steps (Shared::see).
-            State::Found { device, mode, restart, .. } if orchard_flow::rules::found(App::Installer, &flow.options, device, *mode, *restart).can_continue => {
+            State::Found { device, mode, restart, .. } if {
+                let view = orchard_flow::rules::found(App::Installer, &flow.options, device, *mode, *restart);
+                view.can_continue || view.disk_goes_on(flow.disk_install)
+            } => {
                 // The kernel built here is one platform's: on a board of
                 // another the release's own would go in without a word.
                 if let Some(layer) = kernel.as_ref().filter(|layer| !layer.boards.contains(&device.board)) {
@@ -5822,6 +5818,26 @@ channels = [{ name = "stable" }]
         assert!(shown.contains("Face ID / Touch ID & Passcode"), "{shown:?}");
         assert!(shown.contains("since the last restore"), "{shown:?}");
         assert!(shown.contains("--dopamine"), "{shown:?}");
+    }
+
+    /// tools#438: where nothing makes room on a device, a disk file install
+    /// goes on; a resize stops, in a whole sentence where no iPadOS version
+    /// would do.
+    #[test]
+    fn no_helper_stops_a_resize_and_not_a_disk_file() {
+        use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "install"]).unwrap();
+        let device = Device { id: DeviceId("e".into()), board: "p101".into(), name: "iPad 4 (Wi-Fi)".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: true, a11: false, passcode: None, whole_device: false };
+        let found = Flow { state: State::Found { device, mode: UsbMode::Normal, confirm_skip: false, restart: false }, ..Flow::new() };
+        let mut shared = Shared::new(App::Installer, 900, &cli.global);
+        assert!(matches!(shared.see(&mut out, &Flow { disk_install: true, ..found.clone() }), Next::Go { .. }));
+        assert!(!screen.take().contains("supported yet"));
+        let mut shared = Shared::new(App::Installer, 900, &cli.global);
+        assert!(matches!(shared.see(&mut out, &found), Next::Exit(_)));
+        let shown = screen.take();
+        assert!(shown.contains("resize") && !shown.contains(" ."), "{shown:?}");
     }
 
     #[test]

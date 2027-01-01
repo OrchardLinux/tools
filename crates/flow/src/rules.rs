@@ -491,6 +491,32 @@ pub struct FoundView {
     pub options: Option<OptionsFor>,
 }
 
+impl FoundView {
+    /// Whether an install into a disk file (`disk`) goes on (Skip) though no
+    /// helper fits: nothing on the device is resized (tools#438).
+    pub fn disk_goes_on(&self, disk: bool) -> bool {
+        disk && self.next == Next::VersionUnsupported
+    }
+}
+
+/// Why nothing makes room on `device`, written for an iPad.
+pub fn no_room_text(device: &Device) -> String {
+    let ranges: Vec<String> = device
+        .routes
+        .access
+        .iter()
+        .flat_map(|a| &a.versions)
+        .map(|(from, to)| match to {
+            Some(to) => format!("{from} to {to}"),
+            None => format!("{from} or later"),
+        })
+        .collect();
+    match ranges.is_empty() {
+        true => "iPadOS on this iPad can't be resized.".to_owned(),
+        false => format!("Making room on this iPad needs iPadOS {}.", ranges.join(" or ")),
+    }
+}
+
 /// `restart`: the user was asked to restart the device normally (for a
 /// helper that needs iOS running, from a mode the installer can't leave).
 pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restart: bool) -> FoundView {
@@ -556,6 +582,11 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         // Its own iOS takes it into kDFU, and the install follows; making
         // room first is for a helper that works on it.
         UsbMode::Normal if kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => acting(Next::Install, OptionsFor::Start),
+        // In recovery mode nothing of ours starts it, but its own iOS would:
+        // it is restarted first.
+        UsbMode::Recovery if !room_only && kdfu_from_ios(options, device, UsbMode::Normal) && helper(options, device).is_none() => {
+            FoundView { can_skip: settles, can_erase: erase, ..waiting(Next::RestartNormally) }
+        }
         mode => {
             // Nothing makes room on it: it can still be installed on as it
             // is, or with its own system erased, where the program asks.
