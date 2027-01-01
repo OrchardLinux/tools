@@ -5,7 +5,8 @@
 //! Each line runs a program on the device (`exec`), looked up in the
 //! ramdisk's folders and in /mnt10, the program's folder in RAM. Built in:
 //! `put LOCAL REMOTE`, `get REMOTE LOCAL`, `log`, `snapshot`, `prepare`,
-//! `spacemap`, `resize BYTES` (writes: Apple's APFSContainerResize), `exit`.
+//! `spacemap`, `resize BYTES` (writes: Apple's APFSContainerResize),
+//! `restart`, `ping`, `status`, `request JSON` (any request), `exit`.
 use crate::args::Global;
 use crate::output::Output;
 use orchard_cache::store::Store;
@@ -63,6 +64,12 @@ pub fn run(global: &Global, line: &[String]) -> Result<Output> {
 
 /// Runs one command line; the program's exit status (0 for the built-ins).
 fn one(client: &mut Client, command: &str) -> Result<i32> {
+    // Any request of the program's protocol, as JSON: the line as it is,
+    // since its quotes are the JSON's own.
+    if let Some(body) = request_of(command) {
+        let body: Value = serde_json::from_str(body).map_err(|e| Error::new(Code::InvalidInput, format!("not JSON: {e}")))?;
+        return print_json(client.call(body)?);
+    }
     let words = split(command)?;
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["put", local, remote] => {
@@ -113,11 +120,10 @@ fn one(client: &mut Client, command: &str) -> Result<i32> {
         // Every APFS volume the kernel has and what the disk says of the
         // container's; changes nothing.
         ["volumes"] => print_json(client.call(json!({"volumes": {}}))?),
-        // Any request of the program's protocol, as JSON.
-        ["request", rest @ ..] => {
-            let body: Value = serde_json::from_str(&rest.join(" ")).map_err(|e| Error::new(Code::InvalidInput, format!("not JSON: {e}")))?;
-            print_json(client.call(body)?)
-        }
+        // Out of the ramdisk into iOS; refused while a resize runs.
+        ["restart"] => print_json(client.call(json!({"restart": {}}))?),
+        ["ping"] => print_json(client.call(json!({"ping": {}}))?),
+        ["status"] => print_json(client.call(json!({"status": {}}))?),
         ["resize", bytes] => {
             let bytes: i64 = bytes.parse().map_err(|_| Error::new(Code::InvalidInput, "resize takes a size in bytes"))?;
             print_json(client.call(json!({"resize": {"bytes": bytes}}))?)
@@ -133,6 +139,12 @@ fn one(client: &mut Client, command: &str) -> Result<i32> {
             Ok(status)
         }
     }
+}
+
+/// The JSON of a `request JSON` line.
+fn request_of(command: &str) -> Option<&str> {
+    let rest = command.trim_start().strip_prefix("request")?;
+    rest.starts_with([' ', '\t']).then(|| rest.trim())
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -214,6 +226,14 @@ mod tests {
             assert_eq!(super::b64_decode(&super::b64_encode(data)).unwrap(), data);
         }
         assert_eq!(super::b64_encode(b"foo"), "Zm9v");
+    }
+
+    /// A request's JSON keeps its quotes, which the words of a line lose.
+    #[test]
+    fn a_request_is_the_line_as_it_is() {
+        assert_eq!(super::request_of(r#"request {"restart":{}}"#), Some(r#"{"restart":{}}"#));
+        assert_eq!(super::request_of(r#"  request  {"log": {}} "#), Some(r#"{"log": {}}"#));
+        assert_eq!((super::request_of("requests x"), super::request_of("restart")), (None, None));
     }
 
     #[test]
