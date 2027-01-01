@@ -519,6 +519,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   terminal and the in-app installer, in place of "still working" without
   end. Real steps take about 40 seconds; the largest one resize-apfs can
   start ends within 27 minutes even on the slowest storage it has measured.
+- The shrink through Apple's restore ramdisk, which shrinks iPadOS in one
+  step, shows that step's time and is reported as failed once it runs past
+  a bound that grows with how much it shrinks: 45 minutes for up to 16 GiB
+  and as long again for every further 16 GiB (3 hours for 64 GiB). Before,
+  it said "still working" without end.
 - "Use the whole iPad instead" also stands where the storage isn't prepared
   yet, for an iPad whose storage can't be split.
 - The installer's run log no longer contains your Apple ID, its password or

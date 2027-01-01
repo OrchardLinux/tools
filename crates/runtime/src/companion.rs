@@ -166,6 +166,9 @@ pub struct PlanBefore {
 #[serde(rename_all = "camelCase")]
 pub struct ApfsStep {
     pub target_bytes: i64,
+    /// The size the step started from: what it moves is the difference.
+    #[serde(default)]
+    pub from_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -202,6 +205,7 @@ impl Snapshot {
             target_bytes: bytes(plan.target_bytes),
             measured_bytes: bytes(op.observed_capacity_bytes.unwrap_or(before)),
             step_target_bytes: op.apfs_step.as_ref().map(|s| bytes(s.target_bytes)),
+            step_from_bytes: op.apfs_step.as_ref().and_then(|s| s.from_bytes).map(bytes),
             confirmed_at: here(op.last_confirmed_at),
             started_at: here(op.started_at),
             step_started_at: here(op.step_started_at),
@@ -1438,6 +1442,30 @@ mod tests {
                      "steps": ["checking", "resizingContainer", "shrinkPartition", "verifyLayout"]}
         });
         raw
+    }
+
+    /// The ramdisk route's record (ramdisk/orchard-ramdisk.c, operation_write):
+    /// the whole shrink is one step, from plan.before, started at
+    /// stepStartedAt, and its bound grows with it.
+    #[test]
+    fn the_ramdisk_route_shrink_is_bounded_by_its_size() {
+        let gib = 1i64 << 30;
+        let before = 120 * gib;
+        let mut raw = snapshot();
+        raw["capturedAt"] = json!(786_000_100.5);
+        raw["operation"] = json!({
+            "id": "ramdisk", "status": "running", "message": null,
+            "plan": {"targetBytes": 56 * gib, "before": {"containerBytes": before}}, "observedCapacityBytes": 100 * gib,
+            "startedAt": 786_000_000.0, "lastConfirmedAt": 786_000_090.0,
+            "apfsStep": {"fromBytes": before, "targetBytes": 56 * gib}, "stepStartedAt": 786_000_030.0
+        });
+        let now = 1_765_000_000.;
+        let p = parse(raw).progress(now).unwrap();
+        assert_eq!((p.step_from_bytes, p.step_running_for(now as u64)), (Some(before as u64), Some(71)));
+        // 64 GiB in one call: 3 h, not 45 min.
+        assert_eq!(p.stuck_after(), 3 * 3600);
+        assert_eq!(p.stuck(now as u64 + 46 * 60), None);
+        assert_eq!(p.stuck(now as u64 + 3 * 3600).as_deref(), Some("A shrink step has run for 3 h 1 min without finishing."));
     }
 
     #[test]

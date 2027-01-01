@@ -1042,19 +1042,28 @@ static void operation_path(char *out, size_t max, const char *ext) {
 #endif
 }
 
+// When the split's one step (Apple's resize call) started, in seconds since
+// 2001: stepStartedAt, from which the installer tells a stuck shrink from a
+// slow one (orchard_flow::SplitProgress::stuck_after). 0 until it starts.
+static double step_began;
+
+static double since_2001(void) { return (double)time(NULL) - 978307200.0; }
+
 // The engine's `Operation`, the parts the installer reads (dates as seconds
-// since 2001).
+// since 2001). The whole shrink is one step, from BEFORE to TARGET.
 static void operation_write(const char *status, const char *message, long long target, long long before, long long observed) {
     static double began;
-    double now = (double)time(NULL) - 978307200.0;
+    double now = since_2001();
     if (!began) began = now;
     buf b = {0};
     putf(&b, "{\"id\":\"ramdisk\",\"status\":\"%s\",\"message\":", status);
     if (message) putstr(&b, message, strlen(message));
     else puts_(&b, "null");
     putf(&b, ",\"plan\":{\"targetBytes\":%lld,\"before\":{\"containerBytes\":%lld}},\"observedCapacityBytes\":%lld,"
-             "\"startedAt\":%.1f,\"lastConfirmedAt\":%.1f,\"apfsStep\":{\"targetBytes\":%lld}}",
-         target, before, observed, began, now, target);
+             "\"startedAt\":%.1f,\"lastConfirmedAt\":%.1f,\"apfsStep\":{\"fromBytes\":%lld,\"targetBytes\":%lld}",
+         target, before, observed, began, now, before, target);
+    if (step_began) putf(&b, ",\"stepStartedAt\":%.1f", step_began);
+    puts_(&b, "}");
     char path[96], tmp[96];
     operation_path(path, sizeof path, "json");
     operation_path(tmp, sizeof tmp, "tmp");
@@ -1913,6 +1922,8 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
         // from where it was to where it goes. Where APFS doesn't answer,
         // the disk says how far it is (shrink_fraction).
         int (*asked)(const char *, uint32_t *) = apfs ? (int (*)(const char *, uint32_t *))dlsym(apfs, "APFSContainerGetResizeProgress") : NULL;
+        // The step starts here, for the watcher's reports and the ones after.
+        step_began = since_2001();
         pid_t watcher = fork();
         if (watcher == 0) {
             shrink_watch w = {0};
