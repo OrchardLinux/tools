@@ -1182,6 +1182,10 @@ impl Usbmuxd {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// The program's own mark behind an answer it sent, counted up: a flow
+    /// that has it ([`Flow::told`]) is one the answer has reached. It
+    /// changes nothing else.
+    Told(u64),
     // User
     /// The launcher never starts an entry by itself (see `Flow::ask_entry`).
     AskEntry,
@@ -1668,6 +1672,9 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flow {
     pub state: State,
+    /// The last [`Event::Told`]: everything the program sent before it has
+    /// reached this flow.
+    pub told: u64,
     pub assets: Assets,
     /// The install environment asked to write, but an asset was not ready yet.
     pub write_waiting: bool,
@@ -2911,7 +2918,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, storage_unreadable: None, dfu_spent: None, last_by_hand: false, storage_taken: None, open_held: None, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, linux_restart_sent: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, devices_waited: false, running: Vec::new(), beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, after_system_for: None, disk_started: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { told: 0, used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, storage_unreadable: None, dfu_spent: None, last_by_hand: false, storage_taken: None, open_held: None, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, linux_restart_sent: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, devices_waited: false, running: Vec::new(), beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, after_system_for: None, disk_started: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -3518,6 +3525,9 @@ pub fn for_device(text: &str) -> &'static str {
 }
 
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
+    if let Event::Told(told) = event {
+        return (Flow { told, ..flow }, Vec::new());
+    }
     // What a device's helper said counts for that device alone.
     let event = match event {
         Event::Of(device, said) => match flow.state.device() {

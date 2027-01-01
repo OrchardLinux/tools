@@ -75,7 +75,7 @@ fn run_with(program: &Program, fed: Fed) -> (Ended, Vec<Event>, Duration) {
         ending: None,
         clash: None,
         since: (String::new(), Instant::now()),
-        answered: None,
+        answers: 0,
     };
     let since = Instant::now();
     let ended = run.run();
@@ -224,7 +224,7 @@ fn a_demo_never_leaves_the_flow() {
         let (ui, _written, _input) = asked();
         let (events, sent) = std::sync::mpsc::channel();
         let (_tx, rx) = std::sync::mpsc::channel();
-        let mut the = Loop { ui: &ui, program: &demo, events, flows: &rx, quit: Arc::new(AtomicBool::new(true)), flow: Flow::new(), local: Local::default(), said: HashSet::new(), noticed: HashSet::new(), sent: None, clock: (None, Instant::now()), began: HashMap::new(), waits: None, wait: None, warned: false, ending: None, clash: None, since: (String::new(), Instant::now()), answered: None };
+        let mut the = Loop { ui: &ui, program: &demo, events, flows: &rx, quit: Arc::new(AtomicBool::new(true)), flow: Flow::new(), local: Local::default(), said: HashSet::new(), noticed: HashSet::new(), sent: None, clock: (None, Instant::now()), began: HashMap::new(), waits: None, wait: None, warned: false, ending: None, clash: None, since: (String::new(), Instant::now()), answers: 0 };
         let ended = the.end(End::Route(Helper::Palera1n));
         (ended, sent.try_iter().collect::<Vec<_>>())
     };

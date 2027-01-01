@@ -460,9 +460,9 @@ pub struct Loop<'a> {
     clash: Option<Sender<Clash>>,
     /// The step that is voiced, and since when.
     since: (String, Instant),
-    /// The question whose answer went to the flow, and when: it doesn't
-    /// open again on the flow as it was before that answer reached it.
-    answered: Option<(String, Instant)>,
+    /// The answers given so far. Nothing is asked on a flow that hasn't
+    /// heard the last of them yet ([`Event::Told`]).
+    answers: u64,
 }
 
 impl<'a> Loop<'a> {
@@ -485,7 +485,7 @@ impl<'a> Loop<'a> {
             warned: false,
             ending: None,
             clash,
-            answered: None,
+            answers: 0,
             since: (String::new(), Instant::now()),
         }
     }
@@ -494,17 +494,12 @@ impl<'a> Loop<'a> {
         let _ = self.events.send(event);
     }
 
-    /// Whether `step` is the question that was just answered, on a flow
-    /// the answer hasn't reached yet (for at most two seconds: an answer
-    /// the flow ignores leaves the question as it was).
-    fn settling(&mut self, step: &Step) -> bool {
-        match &self.answered {
-            Some((key, since)) if *key == step.key && since.elapsed() < Duration::from_secs(2) => true,
-            _ => {
-                self.answered = None;
-                false
-            }
-        }
+    /// Whether the flow is still one from before the last answer: what it
+    /// would ask now is the question just answered, or one for the choice
+    /// before it. However long the driver takes: an answer the flow ignores
+    /// is asked again once it was heard.
+    fn settling(&self) -> bool {
+        self.flow.told < self.answers
     }
 
     /// The next flow that came, taken as the loop's; false: none did.
@@ -841,9 +836,12 @@ impl<'a> Loop<'a> {
                     None => continue,
                 }
             }
-            // A question waits for the flow's answer to what was sent.
-            if step.ask != Ask::Nothing && self.settling(&step) {
-                std::thread::sleep(Duration::from_millis(10));
+            // A question waits until the flow has heard the last answer.
+            // (A key pressed meanwhile is for no question, least of all for
+            // the next one, which nobody has seen yet.)
+            if step.ask != Ask::Nothing && self.settling() {
+                let _ = self.ui.key(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
             let coloured = self.ui.coloured();
@@ -941,12 +939,13 @@ impl<'a> Loop<'a> {
                     orchard_cache::runlog::secret(typed);
                 }
                 let act = act(&self.flow, self.program, &self.local, &step, answer);
-                if !act.send.is_empty() {
-                    self.answered = Some((step.key.clone(), Instant::now()));
-                }
                 if let Some(end) = self.apply(act) {
                     return self.end(end);
                 }
+                // (Behind what was sent, and behind the rows that were lit
+                // on the way to the answer, each of which was sent too.)
+                self.answers += 1;
+                self.send(Event::Told(self.answers));
             }
         }
     }
@@ -1782,6 +1781,24 @@ mod room_tests {
         assert!(!played.effects.iter().any(|e| matches!(e, Effect::ListEntries(_) | Effect::BootEntry(_) | Effect::EnterRecovery(_))), "{:#?}", played.effects);
         let shown = played.shown.join("\n");
         assert!(shown.contains("◇  DFU mode\n│  Ready, let go of the buttons\n│\n└  iPad is in DFU mode"), "{shown}");
+    }
+
+    /// A driver that takes its time with every choice (2027-01-01: each took
+    /// one to three seconds): a question that was answered is never asked
+    /// again, struck out or answered for another system meanwhile.
+    #[test]
+    fn a_slow_driver_asks_nothing_twice() {
+        let script = [("ORCHARD_DEMO_SECOND", "1"), ("ORCHARD_DEMO_SLOW", "2.4")];
+        let steps = [("◆  Device", DOWN), ("● iPad", "\r"), ("◆  System", DOWN), ("● Minimal Alpine", UP), ("● Omarchy A", "\r"), ("◆  Version", "\r"), ("◆  Storage", "")];
+        let played = plays_as(program_of(App::Installer), &script, &steps);
+        let shown = played.shown.join("\n");
+        eprintln!("{shown}");
+        assert!(!shown.contains('■'), "{shown}");
+        // The version is the lit one of the system that was taken.
+        for (title, answer) in [("Device", "iPad"), ("System", "Omarchy A"), ("Version", "Stable")] {
+            assert_eq!(played.shown.iter().filter(|row| row.ends_with(&format!("  {title}"))).count(), 1, "{title}: {shown}");
+            assert!(shown.contains(&format!("◇  {title}\n│  {answer}")), "{title}: {shown}");
+        }
     }
 
     /// The iPhone 5 in its own iOS beside another phone, startable from DFU

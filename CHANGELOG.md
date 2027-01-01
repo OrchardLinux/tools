@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard install` and the other guided commands ask each question once. While
+  downloads ran, an answer could take seconds to count, and Device, System and
+  Version were asked again meanwhile, with the one before struck out. An answer
+  now counts at once, whatever is being downloaded.
 - Orchard's cache limit (20 GiB, `ORCHARD_CACHE_BUDGET_GB`) covers the
   downloaded files too, not only the build cache: after each download, and
   before each build, the least recently used go first, such as the root
