@@ -438,7 +438,9 @@ mod tests {
         let other = unsafe { libc::getuid() } + 1;
         let (path, _run) = served(dir.path(), Box::new(FakeBus), options(other, Duration::from_secs(600), || false));
         let mut s = UnixStream::connect(&path).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // The server may have hung up already, and macOS then refuses the
+        // timeout (EINVAL): the receive below errors at once either way.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = send(&mut s, 1, message("ListDevices", &[]));
         assert!(receive(&mut s).is_err(), "no answer, the socket is closed");
     }
