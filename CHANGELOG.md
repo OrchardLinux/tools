@@ -13,6 +13,14 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard resize --ramdisk` resizes the 32-bit devices too (A5 to A6X:
+  iPhone 4s, 5 and 5c, iPad 2, 3 and 4, iPad mini, iPod touch 5, Apple TV 3)
+  on iOS up to 10.2.1, whose storage is HFS+ instead of APFS. The device has
+  to be in pwned DFU mode (checkm8 from a Pico); the command starts Apple's
+  restore system from there, resizes iOS with its files moved and restarts
+  into it. Run on an iPhone 4s, smaller and larger again. iOS 10.3 and later
+  on these devices isn't handled. `--size` takes any size on every device:
+  `--size 0`, the whole disk back to iOS, was refused.
 - `orchard install` and the other guided commands ask each question once. While
   downloads ran, an answer could take seconds to count, and Device, System and
   Version were asked again meanwhile, with the one before struck out. An answer

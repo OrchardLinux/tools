@@ -153,7 +153,7 @@ the installer app ([install.md](install.md)).
 Apple's own restore system from DFU mode with a program of ours in it, and
 the computer does the resize, as `install --split` does. Nothing is restored
 or updated, and no jailbreak is used. For A7 to A11 devices with iOS 12 or
-later. On A7 to A10X it is the route taken when none is named; on the A11
+later, and for the [32-bit devices](#32-bit-devices-a5-to-a6x). On A7 to A10X it is the route taken when none is named; on the A11
 only when named.
 
 A7 (iPad Air, iPad mini 2 and 3, iPhone 5s): the restore system starts
@@ -210,6 +210,32 @@ more; the second press cancels it: APFS gives the shrink up and puts iOS back
 at the size it had, and the device restarts into iOS.
 The installer does the same. A computer that didn't start it can only
 restart the device into iOS, once no resize runs.
+
+### 32-bit devices (A5 to A6X)
+
+The same command resizes the 32-bit devices, whose storage is HFS+ on
+Apple's LwVM partition table instead of APFS: iPhone 4s, 5 and 5c, iPad 2,
+3 and 4, iPad mini, iPod touch 5 and the Apple TV 3, on iOS up to 10.2.1.
+It starts the restore system of Apple's that orchard's board data names
+for the device (iOS 8.4.1 on the iPhone 4s) with a program of ours in place of Apple's restore program; the
+kernel's own HFS resize moves the files, and the program writes the
+partition table. A passcode may be set.
+
+- **The device has to be in pwned DFU mode already.** No tool of ours
+  enters the boot ROM of these chips: a Pico with checkm8 does (as for
+  `orchard install` there). The command starts the ramdisk from there.
+  Starting from the device's running iOS is not there yet.
+- Sizes go in steps of the storage's chunks (32 MB on an iPhone 4s).
+- A resize that runs can't be cancelled: the kernel finishes it. A lost
+  cable or a closed terminal doesn't stop it either.
+- **iOS 10.3 and later** (iPhone 5, 5c and iPad 4 only) use APFS on these
+  devices. This route doesn't handle that: it isn't offered there.
+
+Run on one iPhone 4s (32 GB, iOS 9.3.6, passcode set): iOS made smaller to
+4 GB in 108 seconds with its files moved, iOS starting and its photos and
+videos intact afterwards, and made larger again to the whole disk in 25
+seconds by `orchard resize --ramdisk --size 0 --erase-linux` from a Mac. The
+other devices have not been run.
 
 ## Options
 
