@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A wall-clock stamp for timing lines (HH:MM:SS.mmm, UTC), so the
 /// installer's and the app's lines line up.
@@ -82,6 +82,54 @@ fn idle_keepalive(arm32: bool, done: bool) -> Option<Duration> {
     (arm32 && !done).then_some(ARM32_KEEPALIVE)
 }
 
+/// How often the worker looks at a device that is finishing the install.
+const FINISH_WATCH: Duration = Duration::from_secs(5);
+/// How often the run log says which finishing step the device is on and
+/// when it was last heard, so a log of a long step shows whether the device
+/// still sent its heartbeats.
+const FINISH_NOTE_EVERY: Duration = Duration::from_secs(60);
+/// The longest one finishing step may take while the device still sends its
+/// heartbeats. Nothing on the device ends Orchard's own finishing program
+/// (orchard-install-usb.c, OWN_FINISH_LIMIT), and its slowest step installs
+/// the kernel package on the slowest boards in minutes: half an hour is far
+/// above that and still an end, not a wait for good (orchard#1141).
+const FINISH_STEP_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// The finishing step the device is on (None: not named yet, as after a
+/// fresh session), and since when. Set from the session's events.
+type Finishing = Arc<Mutex<Option<(Option<String>, Instant)>>>;
+
+/// What a look at a finishing device finds.
+#[derive(Debug, PartialEq)]
+enum Watch {
+    Fine,
+    /// Time for a line in the run log.
+    Note,
+    /// Nothing heard for [`proto::SILENCE`]: the device stopped answering.
+    Silent,
+    /// Heard, but the step has run for [`FINISH_STEP_LIMIT`].
+    TooLong,
+}
+
+/// `silent`: since the device was last heard; `step_for`: since its step
+/// started; `since_note`: since the last line in the run log.
+fn watch(silent: Duration, step_for: Duration, since_note: Duration) -> Watch {
+    if silent >= proto::SILENCE {
+        Watch::Silent
+    } else if step_for >= FINISH_STEP_LIMIT {
+        Watch::TooLong
+    } else if since_note >= FINISH_NOTE_EVERY {
+        Watch::Note
+    } else {
+        Watch::Fine
+    }
+}
+
+/// A step's name for people: `firmware`, or `finishing` while unnamed.
+fn step_name(step: &Option<String>) -> &str {
+    step.as_deref().unwrap_or("finishing")
+}
+
 fn same_enumeration(current: &orchard_usb::Device, next: &orchard_usb::Device) -> bool {
     current.location == next.location
         && current.address == next.address
@@ -136,7 +184,7 @@ fn may_take_whole(approval: Option<&Approval>, device: Option<&Device>, plain: &
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, approval: None, read: None, said: None, table: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, approval: None, read: None, said: None, table: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), finishing: Arc::default(), finish_noted: None, unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
     tx
 }
 
@@ -183,6 +231,11 @@ struct Worker {
     /// The session's install system said done (set from its events): the
     /// device leaving after that is the restart, not a failure.
     done: Arc<AtomicBool>,
+    /// The finishing step the session's install system is on, once the
+    /// root is written, until done or failed ([`Worker::watch_finishing`]).
+    finishing: Finishing,
+    /// When the run log last said where the finishing stands.
+    finish_noted: Option<Instant>,
     /// The phone's own firmware files (its recipe's `unit` section), copied
     /// from its iOS volumes once per install, by the device's ECID: the
     /// firmware staged and the plan's hash of it both carry them.
@@ -449,15 +502,28 @@ impl Worker {
             // After the receiver's terminal failure nothing more goes to it:
             // any request there could cancel the phone's reboot.
             // A whole-eMMC install asks the receiver nothing after the start: no keep-alive.
-            let keepalive = self.session.as_ref().filter(|_| !self.receiver_failed.load(Ordering::Acquire) && !self.emmc).and_then(|_| idle_keepalive(self.arm32, self.done()));
-            let job = match keepalive {
+            let live = self.session.is_some() && !self.receiver_failed.load(Ordering::Acquire) && !self.emmc;
+            let keepalive = live.then(|| idle_keepalive(self.arm32, self.done())).flatten();
+            // A device finishing the install is asked nothing (on 32-bit
+            // boards, only the keep-alive): its heartbeats alone say it is
+            // there, so they are looked at, on every board.
+            let watching = live && !self.done() && self.finishing.lock().unwrap().is_some();
+            let job = match keepalive.or(watching.then_some(FINISH_WATCH)) {
                 Some(every) => match jobs.recv_timeout(every) {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         // A read-only request keeps both directions active.
-                        if let Some(session) = self.session.as_mut() {
-                            if let Err(error) = session.info() {
-                                self.report_failure(Fail::Proto(error));
+                        if keepalive.is_some() {
+                            if let Some(session) = self.session.as_mut() {
+                                if let Err(error) = session.info() {
+                                    self.report_failure(Fail::Proto(error));
+                                    continue;
+                                }
+                            }
+                        }
+                        if watching {
+                            if let Some(silent) = self.session.as_ref().map(Session::silent_for) {
+                                self.watch_finishing(silent);
                             }
                         }
                         continue;
@@ -580,6 +646,49 @@ impl Worker {
 
     fn done(&self) -> bool {
         self.done.load(Ordering::SeqCst)
+    }
+
+    /// One look at a device finishing the install, last heard `silent`
+    /// ago: a device that stopped sending its heartbeats is silent as a
+    /// request's timeout is (one fresh session, then "stopped answering");
+    /// a step that doesn't end while they come is reported at
+    /// [`FINISH_STEP_LIMIT`]. Either way nothing waits for good.
+    fn watch_finishing(&mut self, silent: Duration) {
+        let Some((step, since)) = self.finishing.lock().unwrap().clone() else { return };
+        let noted = self.finish_noted.map_or(Duration::MAX, |t| t.elapsed());
+        let name = step_name(&step).to_owned();
+        match watch(silent, since.elapsed(), noted) {
+            Watch::Fine => {}
+            Watch::Note => {
+                orchard_cache::note!("{} install: finishing step {name} for {} s; the install system was last heard {:.1} s ago", stamp(), since.elapsed().as_secs(), silent.as_secs_f64());
+                self.finish_noted = Some(Instant::now());
+            }
+            Watch::Silent => {
+                orchard_cache::note!("{} install: nothing heard from the install system for {} s, in finishing step {name} (for {} s)", stamp(), silent.as_secs(), since.elapsed().as_secs());
+                self.report_failure(Fail::Proto(Failure::Usb(orchard_usb::Error {
+                    action: "finishing",
+                    kind: orchard_usb::Kind::Timeout,
+                    detail: format!("the install system went silent in finishing step {name}"),
+                })));
+            }
+            Watch::TooLong => {
+                orchard_cache::note!("{} install: finishing step {name} has not ended in {} s; the install system was last heard {:.1} s ago", stamp(), since.elapsed().as_secs(), silent.as_secs_f64());
+                *self.finishing.lock().unwrap() = None;
+                self.send(Event::InstallRefused(format!(
+                    "the install system's finishing step {name} has not ended in {} minutes",
+                    FINISH_STEP_LIMIT.as_secs() / 60
+                )));
+            }
+        }
+    }
+
+    /// The root is written: the device finishes the install from here.
+    fn finishing_starts(&mut self) {
+        let mut finishing = self.finishing.lock().unwrap();
+        if finishing.is_none() {
+            *finishing = Some((None, Instant::now()));
+        }
+        self.finish_noted = Some(Instant::now());
     }
 
     fn report_failure(&mut self, e: Fail) {
@@ -915,6 +1024,8 @@ impl Worker {
         // A new session: done is this one's to say.
         self.done = Arc::default();
         let done = self.done.clone();
+        self.finishing = Arc::default();
+        let finishing = self.finishing.clone();
         // A release that names a ready file: once installed and started, the
         // system says when it is ready (not a disk file: that system doesn't start).
         let ready_from = match (self.disk.is_none(), self.executor.release_for(&device.board).ok().and_then(|r| r.ready)) {
@@ -932,11 +1043,13 @@ impl Worker {
                 }
                 proto::Event::Step(step) => {
                     orchard_cache::note!("{} timing: finishing step {step}", stamp());
+                    *finishing.lock().unwrap() = Some((Some(step.clone()), Instant::now()));
                     Event::InstallStep(step.clone())
                 }
                 proto::Event::Done(_) => {
                     orchard_cache::note!("{} timing: done", stamp());
                     done.store(true, Ordering::SeqCst);
+                    *finishing.lock().unwrap() = None;
                     // A disk file goes on being served: the installed system
                     // starts from it now, as every install's does (orchard's
                     // install/run), until it shuts down and lets it go.
@@ -946,6 +1059,7 @@ impl Worker {
                     Event::InstallFinished { ok: true }
                 }
                 proto::Event::Failed(f) => {
+                    *finishing.lock().unwrap() = None;
                     receiver_failed.store(n42, Ordering::Release);
                     Event::InstallRefused(f.message.clone())
                 }
@@ -1044,6 +1158,7 @@ impl Worker {
                 }
             }
             Phase::Finishing => {
+                self.finishing_starts();
                 self.send(Event::Reconnected { stream_incomplete: false });
                 self.send(Event::Streamed);
             }
@@ -1445,6 +1560,7 @@ impl Worker {
         })?;
         timed("write root image into the disk file", release.root.bytes, t);
         self.session()?.prewritten(release.root.bytes, &release.root.sha256)?;
+        self.finishing_starts();
         self.send(Event::Streamed);
         Ok(())
     }
@@ -1461,6 +1577,7 @@ impl Worker {
         if let Some(writer) = answer.get("writer") {
             orchard_cache::note!("{} timing: {}", stamp(), writer_timing(writer));
         }
+        self.finishing_starts();
         self.send(Event::Streamed);
         Ok(())
     }
@@ -1797,6 +1914,73 @@ mod tests {
     }
 
     #[test]
+    fn a_finishing_device_is_judged_by_its_heartbeats_and_its_step() {
+        let short = Duration::from_secs(1);
+        assert_eq!(watch(short, short, short), Watch::Fine);
+        assert_eq!(watch(short, short, FINISH_NOTE_EVERY), Watch::Note);
+        assert_eq!(watch(proto::SILENCE, short, short), Watch::Silent);
+        // Silence is the stronger finding: the step's time says nothing then.
+        assert_eq!(watch(proto::SILENCE, FINISH_STEP_LIMIT, short), Watch::Silent);
+        assert_eq!(watch(short, FINISH_STEP_LIMIT, short), Watch::TooLong);
+    }
+
+    fn finishing_in(worker: &Worker, step: &str, for_: Duration) {
+        *worker.finishing.lock().unwrap() = Some((Some(step.into()), Instant::now() - for_));
+    }
+
+    /// orchard#1141: the iPhone 6 sent nothing more once its finishing
+    /// step firmware started, and the installer waited 25 minutes. Silent
+    /// after one fresh session already, the install says it stopped answering.
+    #[test]
+    fn a_device_silent_in_a_finishing_step_is_reported() {
+        let (mut worker, rx, _cache) = worker(false);
+        worker.silence_retried = true;
+        finishing_in(&worker, "firmware", Duration::from_secs(70));
+        worker.watch_finishing(proto::SILENCE);
+        match rx.try_recv() {
+            Ok(Event::InstallRefused(why)) => {
+                assert!(why.contains("stopped answering") && why.contains("firmware"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The first silence gets one fresh session, as a request's timeout does.
+    #[test]
+    fn the_first_silence_in_a_finishing_step_tries_a_fresh_session() {
+        let (mut worker, rx, _cache) = worker(false);
+        finishing_in(&worker, "firmware", Duration::from_secs(70));
+        worker.watch_finishing(proto::SILENCE);
+        assert!(worker.silence_retried);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_step_that_does_not_end_while_heartbeats_come_is_reported_once() {
+        let (mut worker, rx, _cache) = worker(false);
+        finishing_in(&worker, "kernel", FINISH_STEP_LIMIT);
+        worker.watch_finishing(Duration::from_secs(1));
+        match rx.try_recv() {
+            Ok(Event::InstallRefused(why)) => assert!(why.contains("kernel") && why.contains("30 minutes"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        worker.watch_finishing(Duration::from_secs(1));
+        assert!(rx.try_recv().is_err(), "reported once");
+    }
+
+    #[test]
+    fn a_finishing_device_that_is_heard_is_left_to_finish() {
+        let (mut worker, rx, _cache) = worker(false);
+        finishing_in(&worker, "kernel", Duration::from_secs(300));
+        for _ in 0..3 {
+            worker.watch_finishing(Duration::from_secs(1));
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(worker.finish_noted.is_some(), "the run log says where it stands");
+        assert!(worker.finishing.lock().unwrap().is_some());
+    }
+
+    #[test]
     fn no_keepalive_after_done() {
         assert_eq!(idle_keepalive(true, true), None);
         assert_eq!(idle_keepalive(false, true), None);
@@ -1889,6 +2073,8 @@ mod tests {
             disk: None,
             disk_chosen: None,
             done: Arc::new(AtomicBool::new(done)),
+            finishing: Arc::default(),
+            finish_noted: None,
             unit_files: None,
             emmc: false,
             in_place: None,

@@ -443,6 +443,23 @@ fn slow_heartbeats_keep_a_delayed_answer_alive() {
     device.join().unwrap();
 }
 
+/// With no request in flight (the finishing steps) only heartbeats say the
+/// device is there: each one it sends counts, and their end shows.
+#[test]
+fn heartbeats_without_a_request_keep_the_device_heard() {
+    let (host_tx, _dev_rx) = mpsc::channel::<Vec<u8>>();
+    let (dev_tx, host_rx) = mpsc::channel();
+    let session = Session::new(FakeOut(host_tx), FakeIn(host_rx));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(300));
+        reply(&dev_tx, 0x83, &json!({"event": "heartbeat", "phase": "finishing"}));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(session.silent_for() < Duration::from_millis(300), "{:?}", session.silent_for());
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(session.silent_for() >= Duration::from_millis(600), "{:?}", session.silent_for());
+}
+
 #[test]
 fn a_disconnected_reader_is_a_lost_session() {
     let (host_tx, _dev_rx) = mpsc::channel();

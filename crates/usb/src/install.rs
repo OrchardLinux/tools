@@ -376,6 +376,13 @@ impl Session {
         Ok(Session::new_for(out, input, arm32))
     }
 
+    /// How long ago the device was last heard: any message, its heartbeats
+    /// included (every second, in every phase). With no request in flight
+    /// (the finishing steps after the stream) this is the only sign of life.
+    pub fn silent_for(&self) -> Duration {
+        self.heard.lock().unwrap().elapsed()
+    }
+
     /// Called for every event, also while a request waits for its answer.
     pub fn on_event(&mut self, f: impl FnMut(&Event) + Send + 'static) {
         *self.on_event.lock().unwrap() = Box::new(f);

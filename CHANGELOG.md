@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- A device that stops answering while it finishes the install (its last
+  steps after the system is written) is reported within two minutes, on every
+  device: "the install system stopped answering", in the terminal and the
+  installer app. On 64-bit devices the install waited for it without end.
+  A finishing step that runs for half an hour without ending is reported
+  too, and the run log says every minute which step the device is on.
 - `orchard install omarchy-a --channel dev` takes the system's `edge` channel
   (and `edge` its `dev`) in a terminal too, in place of "Omarchy A has no dev
   channel".
