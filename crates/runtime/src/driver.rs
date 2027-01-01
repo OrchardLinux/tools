@@ -321,7 +321,7 @@ fn take_system<'a>(executor: &Executor, listed: &'a [crate::distributions::Distr
         orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("orchard lists no system {id} (it lists {})", known.join(", ")))
     })?;
     let picked = found.system.pick(channel);
-    if channel.is_some_and(|c| c != picked) {
+    if channel.is_some_and(|c| found.system.named(c).is_none()) {
         return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, channel.unwrap_or_default().name())));
     }
     executor.set_system(&found.repository, found.tags.as_deref(), picked);
@@ -2150,5 +2150,29 @@ mod demo_tests {
         options.system = Some("omarchy-a".into());
         options.index = Some("file:///x/index.toml".into());
         assert_eq!(start_demo(options, Quiet).unwrap().executor.index(), "file:///x/index.toml");
+    }
+
+    /// tools#439: `--channel dev` and `edge` name the system's newest build,
+    /// whichever of the two it calls it.
+    #[test]
+    fn dev_and_edge_name_the_same_channel_of_a_named_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = Options::new(App::Installer);
+        options.cache = dir.path().to_owned();
+        options.system = Some("omarchy-a".into());
+        let taken = |options: &mut Options, has: &str, asked: &str| {
+            let list = format!("schema = 1\n[[distribution]]\nid = \"omarchy-a\"\nname = \"Omarchy A\"\nrepository = \"OrchardLinux/omarchy-a\"\nchannels = [{{ name = \"stable\" }}{has}]\n");
+            options.channel = orchard_flow::Channel::parse(asked);
+            executor_for(options, &crate::distributions::parse(&list).unwrap()).map(|e| e.index()).map_err(|e| e.to_string())
+        };
+        for (own, asked, channel) in [("edge", "dev", orchard_flow::Channel::Edge), ("dev", "edge", orchard_flow::Channel::Dev)] {
+            let index = crate::distributions::index_ref("OrchardLinux/omarchy-a", None, channel);
+            assert_eq!(taken(&mut options, &format!(", {{ name = \"{own}\" }}"), asked), Ok(index));
+        }
+        // One it really lacks is still refused.
+        for (has, asked) in [(", { name = \"edge\" }", "nightly"), ("", "dev")] {
+            let refused = taken(&mut options, has, asked).unwrap_err();
+            assert!(refused.contains(&format!("Omarchy A has no {asked} channel")), "{refused}");
+        }
     }
 }
