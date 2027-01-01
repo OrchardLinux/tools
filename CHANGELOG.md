@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard resize` asks how a 32-bit iPhone, iPad or iPod that runs iOS is
+  started, as `install` does: kDFU, from its jailbroken iOS, or DFU mode, where
+  a Raspberry Pi Pico opens it. `--no-kloader` answers DFU mode.
 - `orchard resize --ramdisk` resizes the 32-bit devices too (A5 to A6X:
   iPhone 4s, 5 and 5c, iPad 2, 3 and 4, iPad mini, iPod touch 5, Apple TV 3)
   on iOS up to 10.2.1, whose storage is HFS+ instead of APFS. The device
