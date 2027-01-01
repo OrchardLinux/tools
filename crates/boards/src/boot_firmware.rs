@@ -25,6 +25,20 @@ use std::fs::File;
 
 const MAX_IMAGE: u64 = 64 << 20;
 const MAX_MANIFEST: u64 = 1 << 20;
+/// A 32-bit restore ramdisk; real ones are 20 to 60 MiB.
+const MAX_RAMDISK: u64 = 256 << 20;
+/// The program launchd starts in a 32-bit restore ramdisk, which drives
+/// Apple's restore. Ours takes its place (ramdisk/arm32/resize.c).
+pub const RESTORED: &str = "usr/local/bin/restored_external";
+
+/// What a 32-bit iBEC is sent to start Apple's restore system, each an
+/// IMG3 file that is not encrypted ([`Plan::img3_restore`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restore32 {
+    pub ramdisk: Vec<u8>,
+    pub devicetree: Vec<u8>,
+    pub kernel: Vec<u8>,
+}
 /// The boot arguments iBoot32Patcher writes, as Project Cascadia's build
 /// scripts pass them.
 const BOOTARGS: &str = "cs_enforcement_disable=1 debug=0x14";
@@ -175,6 +189,9 @@ pub struct Plan {
     /// SHA-256 of a built image by file name, where one has been measured.
     outputs: BTreeMap<String, String>,
     public_keys: BTreeMap<String, crate::catalog::PublicKey>,
+    /// The boot arguments a 32-bit iBoot is built with, in place of
+    /// [`boot_args32`]'s ([`Plan::with_boot_args`]).
+    boot_args: Option<String>,
 }
 
 /// Inputs retained across the device-key step; finishing never fetches again.
@@ -429,6 +446,7 @@ impl Plan {
             loaded_by_iboot,
             outputs: recipe.outputs.clone(),
             public_keys: data.firmware[&recipe.firmware].keys.clone(),
+            boot_args: None,
         })
     }
 
@@ -453,20 +471,93 @@ impl Plan {
     /// iBEC that a boot ROM entered by checkm8 still decrypts it.
     pub fn img3_devicetree(&self, board: &Board, store: &Store, keys: Option<&std::path::Path>) -> Result<(Vec<u8>, bool)> {
         let bytes = self.input(board, store, "DeviceTree")?;
-        let image = img3::Image::parse(&bytes).context("DeviceTree")?;
-        if !image.encrypted {
-            return Ok((bytes, true));
+        match self.img3_payload(&bytes, "DeviceTree", keys, store)? {
+            Some(tree) => Ok((img3::Image::parse(&bytes).context("DeviceTree")?.plain(&tree).context("DeviceTree")?, true)),
+            None => Ok((bytes, false)),
         }
-        let member = member(&self.recipe, "DeviceTree")?;
+    }
+
+    /// What the IMG3 file `bytes` (the input `name`) carries, decrypted
+    /// where it is encrypted: with the key file's key, else the board
+    /// data's public one. None where it is encrypted and no key is known.
+    fn img3_payload(&self, bytes: &[u8], name: &str, keys: Option<&std::path::Path>, store: &Store) -> Result<Option<Vec<u8>>> {
+        let image = img3::Image::parse(bytes).context(name.to_owned())?;
+        if !image.encrypted {
+            return Ok(Some(image.decode(None).context(name.to_owned())?));
+        }
+        let member = member(&self.recipe, name)?;
         let key = match Keys::new(keys, store.dir()).lookup(&self.recipe.ipsw.sha256, member, "img3")? {
             Some(key) => key,
             None => match self.public_keys.get(member) {
                 Some(public) => public.decode("img3")?,
-                None => return Ok((bytes, false)),
+                None => return Ok(None),
             },
         };
-        let tree = image.decode(Some(&key)).context("DeviceTree")?;
-        Ok((image.plain(&tree).context("DeviceTree")?, true))
+        Ok(Some(image.decode(Some(&key)).context(name.to_owned())?))
+    }
+
+    /// Fetches what [`Plan::img3_restore`] reads, where the board data names
+    /// it: nothing is decrypted or built.
+    pub fn fetch_restore32(&self, board: &Board, store: &Store) -> Result<()> {
+        for (name, most) in [("RestoreRamDisk", MAX_RAMDISK), ("DeviceTree", MAX_IMAGE), ("RestoreKernelCache", MAX_IMAGE)] {
+            if self.recipe.inputs.contains_key(name) {
+                Inputs::new(store, board, &self.recipe).get(name, most)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apple's restore system of the board's firmware for a 32-bit iBEC:
+    /// the restore ramdisk, the device tree and the restore kernel, each an
+    /// IMG3 file that is not encrypted (an iBEC takes nothing else where
+    /// iOS has turned the device's key off, and the ramdisk is changed).
+    /// `program` takes the place of [`RESTORED`] in the ramdisk, the
+    /// program launchd starts there, in that file's own blocks; `token` is
+    /// written after it, where the program reads it.
+    ///
+    /// The board data names the two files (`RestoreRamDisk`,
+    /// `RestoreKernelCache`) and gives their public keys.
+    pub fn img3_restore(&self, board: &Board, store: &Store, keys: Option<&std::path::Path>, program: &[u8], token: &str) -> Result<Restore32> {
+        let plain = |name: &str, most: u64| -> Result<(Vec<u8>, Vec<u8>)> {
+            if !self.recipe.inputs.contains_key(name) {
+                return Err(Error::new(Code::NotFound, format!("the board data names no {name} for the {}", board.name)).hint("update: orchard data update"));
+            }
+            let bytes = Inputs::new(store, board, &self.recipe).get(name, most)?.bytes;
+            match self.img3_payload(&bytes, name, keys, store)? {
+                Some(payload) => Ok((bytes, payload)),
+                None => Err(Error::new(Code::NotFound, format!("the board data has no key for the {name} of the {}", board.name))),
+            }
+        };
+        let wrap = |name: &str, (bytes, payload): (Vec<u8>, Vec<u8>)| -> Result<Vec<u8>> { Ok(img3::Image::parse(&bytes).context(name.to_owned())?.plain(&payload).context(name.to_owned())?) };
+        let (ramdisk, mut disk) = plain("RestoreRamDisk", MAX_RAMDISK)?;
+        let with_token = [program, b"ORCHARD-TOKEN=", token.as_bytes()].concat();
+        orchard_formats::hfs_edit::replace(&mut disk, RESTORED, &with_token).map_err(|refusal| match refusal {
+            orchard_formats::hfs_edit::Refusal::Format(e) => Error::from(e).context(RESTORED).context("the restore ramdisk"),
+            orchard_formats::hfs_edit::Refusal::TooLarge { needs, has, free } => {
+                Error::new(Code::TooLarge, format!("the program takes {needs} bytes in the restore ramdisk; the file it replaces has {has}, and the ramdisk {free} free"))
+            }
+        })?;
+        let back = orchard_formats::hfs::Volume::open(&disk[..], 0).and_then(|mut volume| volume.read(RESTORED)).map_err(Error::from).context(RESTORED)?;
+        if back != with_token {
+            return Err(Error::new(Code::Format, "does not read back as the program").context(RESTORED));
+        }
+        Ok(Restore32 {
+            ramdisk: wrap("RestoreRamDisk", (ramdisk, disk))?,
+            devicetree: wrap("DeviceTree", plain("DeviceTree", MAX_IMAGE)?)?,
+            kernel: wrap("RestoreKernelCache", plain("RestoreKernelCache", MAX_IMAGE)?)?,
+        })
+    }
+
+    /// The same plan for a 32-bit iBoot that gives its kernel `args`, such
+    /// as Apple's restore kernel the ramdisk's (`rd=md0`). The built files
+    /// are kept apart from those with other arguments.
+    pub fn with_boot_args(mut self, args: &str) -> Self {
+        self.boot_args = Some(args.to_owned());
+        self
+    }
+
+    fn boot_args32(&self) -> String {
+        self.boot_args.clone().unwrap_or_else(boot_args32)
     }
 
     pub fn chain(&self) -> &str {
@@ -653,7 +744,7 @@ impl Plan {
                     lines.push(format!("loaded by iBoot {name}, {}", input(name)));
                 }
             }
-            None => lines.push(format!("boot arguments {}", boot_args32())),
+            None => lines.push(format!("boot arguments {}", self.boot_args32())),
         }
         lines.join("\n")
     }
@@ -736,14 +827,14 @@ impl Plan {
         let image = img3::Image::parse(ibss).context("iBSS")?;
         let key = self.img3_key(keys, &image, "iBSS")?;
         let ibss =
-            apply_steps(&image.decode(key.as_ref())?, ibss_steps, &boot_args32()).context("iBSS")?;
+            apply_steps(&image.decode(key.as_ref())?, ibss_steps, &self.boot_args32()).context("iBSS")?;
 
         let ibec_steps = self.steps("iBEC");
         let ibec = &inputs["iBEC"];
         let image = img3::Image::parse(ibec).context("iBEC")?;
         let key = self.img3_key(keys, &image, "iBEC")?;
         let patched =
-            apply_steps(&image.decode(key.as_ref())?, ibec_steps, &boot_args32()).context("iBEC")?;
+            apply_steps(&image.decode(key.as_ref())?, ibec_steps, &self.boot_args32()).context("iBEC")?;
 
         let mut files = vec![
             ("ibss.raw".into(), ibss),
@@ -980,6 +1071,8 @@ mod tests {
     const FW: &str = r#""12H321":{"version":"8.4.1","url":"https://e/x.ipsw","bytes":1,"sha256":"00","inputs":{
         "iBSS":{"ipsw":{"zip":"Firmware/dfu/iBSS"}},
         "iBEC":{"ipsw":{"zip":"Firmware/dfu/iBEC"}},
+        "RestoreRamDisk":{"ipsw":{"zip":"ramdisk.dmg"}},
+        "RestoreKernelCache":{"ipsw":{"zip":"kernelcache"}},
         "DeviceTree":{"ipsw":{"zip":"Firmware/DeviceTree"}}}}"#;
 
     /// A data directory with one chip and a board whose `boot.json` offers an
@@ -1511,6 +1604,119 @@ mod tests {
         let image = img3::Image::parse(&plain).unwrap();
         assert!(!image.encrypted);
         assert_eq!(image.decode(None).unwrap(), vec![b'a'; 16]);
+    }
+
+    /// An IMG3 file of type `kind` (as stored, reversed) with `data`,
+    /// encrypted with `key` where one is given.
+    fn img3_of(kind: &[u8; 4], data: &[u8], key: Option<&Key>) -> Vec<u8> {
+        let mut payload = data.to_vec();
+        payload.resize(data.len().div_ceil(16) * 16, 0);
+        let mut body = Vec::new();
+        if let Some(key) = key {
+            key.encrypt(&mut payload).unwrap();
+            body.extend(b"GABK");
+            body.extend(68u32.to_le_bytes());
+            body.extend(56u32.to_le_bytes());
+            body.extend(1u32.to_le_bytes());
+            body.extend(256u32.to_le_bytes());
+            body.extend([2; 48]);
+        }
+        body.extend(b"ATAD");
+        body.extend((12 + payload.len() as u32).to_le_bytes());
+        body.extend((data.len() as u32).to_le_bytes());
+        body.extend(payload);
+        let mut image = b"3gmI".to_vec();
+        image.extend((20 + body.len() as u32).to_le_bytes());
+        image.extend((body.len() as u32).to_le_bytes());
+        image.extend([0; 4]);
+        image.extend(kind);
+        image.extend(body);
+        image
+    }
+
+    /// A 32-bit board's restore system: each file decrypted with the board
+    /// data's public key and not encrypted any more, the program with the
+    /// token behind it where restored_external was, the rest of the ramdisk
+    /// as it was. Without a key, or with a program that finds no room,
+    /// nothing is made.
+    #[test]
+    fn the_32_bit_restore_system_carries_the_program_unencrypted() {
+        use orchard_formats::hfs::{Entry, Kind, Meta, Volume};
+        let (dir, catalog, board) = catalog(r#"["iBSS","iBEC"]"#, "img3");
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let mut plan = Plan::new(&catalog, &board, Some("iboot32")).unwrap();
+        let key = Key { iv: [9; 16], key: vec![7; 32] };
+        let meta = Meta { mode: 0o755, ..Meta::default() };
+        let entry = |path: &str, kind| Entry { path: path.into(), meta, kind };
+        let entries = [
+            entry("/", Kind::Folder),
+            entry("/usr", Kind::Folder),
+            entry("/usr/local", Kind::Folder),
+            entry("/usr/local/bin", Kind::Folder),
+            entry("/usr/local/bin/other", Kind::File(vec![9; 5000])),
+            entry("/usr/local/bin/restored_external", Kind::File(vec![1; 20_000])),
+        ];
+        let options = orchard_formats::hfs_write::Options { name: "Restore".into(), block_size: 4096, created: 1, modified: 2, finder: [0; 32], min_size: 0, slack: 0 };
+        let disk = orchard_formats::hfs_write::write(&entries, &options).unwrap();
+        let files = [("RestoreRamDisk", b"ksdr", disk.clone()), ("DeviceTree", b"ertd", vec![b'd'; 33]), ("RestoreKernelCache", b"lnrk", vec![b'k'; 100])];
+        for (name, kind, data) in &files {
+            let image = img3_of(kind, data, Some(&key));
+            let hash = store::sha256(&image);
+            plan.recipe.inputs.get_mut(*name).unwrap().sha256 = Some(hash.clone());
+            store.put(&CacheKey::Sha256(hash), &image).unwrap();
+        }
+        let token = "0123456789abcdef".repeat(4);
+        let program = vec![5; 9000];
+        let no_key = plan.img3_restore(&board, &store, None, &program, &token).unwrap_err();
+        assert!(no_key.to_string().contains("no key for the RestoreRamDisk"), "{no_key}");
+
+        let encode = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        for member in ["ramdisk.dmg", "Firmware/DeviceTree", "kernelcache"] {
+            let public = crate::catalog::PublicKey { kind: "img3".into(), key: encode(&key.key), iv: encode(&key.iv), source: "generated test".into() };
+            plan.public_keys.insert(member.into(), public);
+        }
+        let made = plan.img3_restore(&board, &store, None, &program, &token).unwrap();
+        let payload = |bytes: &[u8], kind: &[u8; 4]| {
+            let image = img3::Image::parse(bytes).unwrap();
+            assert!(!image.encrypted && &bytes[16..20] == kind);
+            image.decode(None).unwrap()
+        };
+        assert_eq!(payload(&made.devicetree, b"ertd"), vec![b'd'; 33]);
+        assert_eq!(payload(&made.kernel, b"lnrk"), vec![b'k'; 100]);
+        let ramdisk = payload(&made.ramdisk, b"ksdr");
+        assert_eq!(ramdisk.len(), disk.len());
+        let mut volume = Volume::open(&ramdisk[..], 0).unwrap();
+        assert_eq!(volume.read(RESTORED).unwrap(), [&program[..], b"ORCHARD-TOKEN=", token.as_bytes()].concat());
+        assert_eq!(volume.read("usr/local/bin/other").unwrap(), vec![9; 5000]);
+
+        // A program larger than the file it replaces, in a ramdisk with no
+        // free block.
+        let large = plan.img3_restore(&board, &store, None, &vec![5; 40_000], &token).unwrap_err();
+        assert_eq!(large.code, Code::TooLarge, "{large}");
+    }
+
+    /// With a real restore ramdisk (`ORCHARD_TEST_RAMDISK32`, an IMG3 file
+    /// that is not encrypted) and the built program
+    /// (`ORCHARD_TEST_PROGRAM32`): the program goes in, with the token, and
+    /// reads back. `ORCHARD_TEST_RAMDISK32_OUT` keeps the changed volume.
+    #[test]
+    fn a_real_32_bit_restore_ramdisk_takes_the_program() {
+        let (Ok(ramdisk), Ok(program)) = (std::env::var("ORCHARD_TEST_RAMDISK32"), std::env::var("ORCHARD_TEST_PROGRAM32")) else {
+            eprintln!("ORCHARD_TEST_RAMDISK32 and ORCHARD_TEST_PROGRAM32 are not set; no real ramdisk to change");
+            return;
+        };
+        let (bytes, program) = (fs::read(ramdisk).unwrap(), fs::read(program).unwrap());
+        let mut disk = img3::Image::parse(&bytes).unwrap().decode(None).unwrap();
+        let before = disk.clone();
+        let with_token = [&program[..], b"ORCHARD-TOKEN=", "0123456789abcdef".repeat(4).as_bytes()].concat();
+        let replaced = orchard_formats::hfs_edit::replace(&mut disk, RESTORED, &with_token).unwrap_or_else(|_| panic!("the program finds no room"));
+        eprintln!("compressed: {}, takes {} of {} bytes, {} added", replaced.compressed.is_some(), replaced.takes, replaced.had, replaced.added);
+        let mut volume = orchard_formats::hfs::Volume::open(&disk[..], 0).unwrap();
+        assert_eq!(volume.read(RESTORED).unwrap(), with_token);
+        assert_eq!(disk.len(), before.len());
+        if let Ok(out) = std::env::var("ORCHARD_TEST_RAMDISK32_OUT") {
+            fs::write(out, &disk).unwrap();
+        }
     }
 
     #[test]

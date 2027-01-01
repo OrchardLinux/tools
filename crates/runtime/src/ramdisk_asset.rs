@@ -25,6 +25,9 @@ pub const SLOT: usize = 160;
 /// put there once it runs: their names in the archive and in a folder.
 pub const STARTER: &str = "orchard-ramdisk-starter";
 pub const FULL: &str = "orchard-ramdisk";
+/// The one program of the 32-bit chips (ramdisk/arm32/resize.c), which
+/// takes the place of Apple's restore program in the ramdisk.
+pub const ARM32: &str = "orchard-resize32";
 
 #[used]
 static STAMP: [u8; 24 + SLOT] = {
@@ -78,6 +81,12 @@ pub fn checkout() -> Option<PathBuf> {
     (pinned().is_none() && dir.join(STARTER).is_file() && dir.join(FULL).is_file()).then_some(dir)
 }
 
+/// The same for the 32-bit chips' program.
+pub fn checkout_arm32() -> Option<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ramdisk/out");
+    (pinned().is_none() && dir.join(ARM32).is_file()).then_some(dir)
+}
+
 /// Why there are no programs to take.
 pub fn missing() -> Error {
     Error::new(Code::NotFound, "this build of Orchard pins no programs for the ramdisk route (a development build)")
@@ -88,6 +97,17 @@ pub fn missing() -> Error {
 pub fn from_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", dir.join(name).display())));
     Ok((read(STARTER)?, read(FULL)?))
+}
+
+/// The 32-bit chips' program in a folder.
+pub fn arm32_from_dir(dir: &Path) -> Result<Vec<u8>> {
+    std::fs::read(dir.join(ARM32)).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", dir.join(ARM32).display())))
+}
+
+/// The 32-bit chips' program in the published archive (its tar).
+pub fn arm32_from_archive(tar: &[u8]) -> Result<Vec<u8>> {
+    let archive = orchard_formats::tar::read(tar)?;
+    archive.files.iter().find(|f| f.path == ARM32).map(|f| f.data.to_vec()).ok_or_else(|| Error::new(Code::Format, format!("the ramdisk route's programs: no {ARM32}")))
 }
 
 /// The starter and the full program in the published archive (its tar).

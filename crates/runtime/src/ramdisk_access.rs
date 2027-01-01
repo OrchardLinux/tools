@@ -37,6 +37,10 @@ pub fn confirm_a11() {
     A11_CONFIRMED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// The 32-bit chips with a board of ours, A5 to A6X. Their restore system
+/// is the board's own firmware's, with the one program in it from the start.
+const ARM32: [&str; 5] = ["s5l8940x", "s5l8942x", "s5l8945x", "s5l8950x", "s5l8955x"];
+
 /// Where the starter looks for the full program (ramdisk/orchard-ramdisk.c).
 const FULL: &str = "/mnt10/bin/orchard-ramdisk";
 
@@ -69,7 +73,13 @@ pub fn fits(chip: &str) -> bool {
     //   passcode ever set since the restore. With one set once and removed,
     //   the phone left USB where the data volume is mounted, and iOS came
     //   back by itself.
+    //
+    // The A5 to A6X (HFS+ on LwVM, ramdisk/arm32/resize.c): run on an
+    // iPhone 4s with iOS 9.3.6, with and without a passcode. What the
+    // program finds that it can't change (another file system, a table it
+    // doesn't know) it names and leaves alone.
     ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003", "t8010", "t8011"].contains(&chip)
+        || ARM32.contains(&chip)
         || (chip == A11 && A11_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
@@ -99,7 +109,6 @@ fn mismatch(ramdisk: &str, installed: &str) -> Option<String> {
 /// Starts the ramdisk on the device in DFU mode, waits for it on USB and
 /// puts the full program there. `say` gets each step.
 pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
-    let (starter, full) = executor.ramdisk_programs(files)?;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
     let chip = catalog.board_chip(&board)?;
@@ -111,9 +120,28 @@ pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: D
             false => refused,
         });
     }
+    let token = crate::overlay::Identity::random().token_hex();
+    let socket = Path::new(usbmux::SOCKET);
+    if chip.image_format == "img3" {
+        let program = executor.ramdisk_program_arm32(files)?;
+        let firmware = orchard_boards::boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?.firmware().clone();
+        say(&format!("Apple's restore ramdisk of iOS {} ({})", firmware.version, firmware.build));
+        let program = orchard_boards::ramdisk::Program { binary: &program, token: &token, trusted: &[], whole: None };
+        save_token(executor.cache(), &device.id.0, &token)?;
+        let mut session = chain::session(device)?;
+        say("Starting Apple's restore ramdisk");
+        crate::ibss::start_ramdisk(executor, &mut session, &board.name, None, Some(&program), None, None)?;
+        drop(session);
+        say("Waiting for the ramdisk on USB");
+        // The one program is the whole of it, and the ramdisk is the
+        // firmware's own whatever is installed: nothing to put there or
+        // to compare.
+        let (udid, _, _) = answered(socket, device, &token, Instant::now() + most)?;
+        return Ok(Started { udid, token, hint: None });
+    }
+    let (starter, full) = executor.ramdisk_programs(files)?;
     let restore = firmware(&catalog, device)?;
     say(&format!("Apple's restore ramdisk of iOS {} ({})", restore.version, restore.build));
-    let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
     let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted, whole: Some(&full) };
     // Kept before the boot: a run that ends meanwhile leaves a ramdisk the
@@ -143,31 +171,8 @@ pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: D
     // The ramdisk shows up on usbmux within a minute; the starter answers
     // on its first connection.
     say("Waiting for the ramdisk on USB");
-    let socket = Path::new(usbmux::SOCKET);
-    let until = Instant::now() + most;
-    let (udid, mut client, ram_error, whole) = loop {
-        let there: Vec<_> = usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).collect();
-        // The ramdisk's kernel stopped, and the device started its own
-        // system: no ramdisk comes any more. Nothing was written yet.
-        if there.iter().any(|d| lockdown::query_type(socket, &d.udid).is_ok_and(|kind| runs_ios(&kind, &device.id.0, || lockdown::ask(socket, &d.udid).ok()?.ecid))) {
-            orchard_cache::note!("ramdisk: the device answers as iOS again");
-            return Err(Error::new(Code::DeviceChanged, orchard_flow::for_device("Your iPad restarted into iPadOS")).hint("Nothing was changed."));
-        }
-        let restored = there.into_iter().find(|d| is_ramdisk(socket, &d.udid));
-        let tried = restored.map(|d| (Client::connect_port(socket, &d.udid, orchard_boards::ramdisk::PROBE_PORT, &token), d.udid));
-        match tried {
-            Some((Ok((client, hello)), udid)) => {
-                if hello.ecid.as_deref() != Some(device.id.0.as_str()) {
-                    return Err(Error::new(Code::DeviceChanged, "the device in the ramdisk is not the one that was in DFU mode"));
-                }
-                break (udid, client, hello.ram_error, hello.split);
-            }
-            _ if Instant::now() > until => {
-                return Err(Error::new(Code::Timeout, "the ramdisk did not answer on USB").hint("restart the device by holding its buttons; nothing was written"));
-            }
-            _ => std::thread::sleep(Duration::from_secs(2)),
-        }
-    };
+    let (udid, mut client, hello) = answered(socket, device, &token, Instant::now() + most)?;
+    let (ram_error, whole) = (hello.ram_error, hello.split);
     // An older ramdisk has the whole program in it already (its root takes
     // no files, and the program keeps what it must in memory).
     if whole {
@@ -185,6 +190,35 @@ pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: D
             Ok(Started { udid, token, hint })
         }
         Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
+    }
+}
+
+/// Waits until `until` for our program in the ramdisk that `device` was
+/// started into: the ramdisk shows up on usbmux within a minute, and the
+/// program answers on its first connection.
+fn answered(socket: &Path, device: &Device, token: &str, until: Instant) -> Result<(String, Client, crate::companion::Hello)> {
+    loop {
+        let there: Vec<_> = usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).collect();
+        // The ramdisk's kernel stopped, and the device started its own
+        // system: no ramdisk comes any more. Nothing was written yet.
+        if there.iter().any(|d| lockdown::query_type(socket, &d.udid).is_ok_and(|kind| runs_ios(&kind, &device.id.0, || lockdown::ask(socket, &d.udid).ok()?.ecid))) {
+            orchard_cache::note!("ramdisk: the device answers as iOS again");
+            return Err(Error::new(Code::DeviceChanged, orchard_flow::for_device("Your iPad restarted into iPadOS")).hint("Nothing was changed."));
+        }
+        let restored = there.into_iter().find(|d| is_ramdisk(socket, &d.udid));
+        let tried = restored.map(|d| (Client::connect_port(socket, &d.udid, orchard_boards::ramdisk::PROBE_PORT, token), d.udid));
+        match tried {
+            Some((Ok((client, hello)), udid)) => {
+                if hello.ecid.as_deref() != Some(device.id.0.as_str()) {
+                    return Err(Error::new(Code::DeviceChanged, "the device in the ramdisk is not the one that was in DFU mode"));
+                }
+                return Ok((udid, client, hello));
+            }
+            _ if Instant::now() > until => {
+                return Err(Error::new(Code::Timeout, "the ramdisk did not answer on USB").hint("restart the device by holding its buttons; nothing was written"));
+            }
+            _ => std::thread::sleep(Duration::from_secs(2)),
+        }
     }
 }
 
@@ -422,6 +456,13 @@ mod tests {
     fn the_a7_to_a9_go_through_the_patched_ibss() {
         for soc in ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003"] {
             assert!(super::fits(soc) && !super::THROUGH_PONGO.contains(&soc));
+        }
+    }
+
+    #[test]
+    fn the_32_bit_chips_take_the_route() {
+        for soc in ["s5l8940x", "s5l8942x", "s5l8945x", "s5l8950x", "s5l8955x"] {
+            assert!(super::fits(soc) && !super::through_pongo(soc));
         }
     }
 
