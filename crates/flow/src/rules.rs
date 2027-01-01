@@ -276,6 +276,14 @@ pub fn kdfu_from_ios(options: &Options, device: &Device, mode: UsbMode) -> bool 
     mode == UsbMode::Normal && options.kloader && device.routes.kdfu && device.routes.boot.contains(&Start::Ibss)
 }
 
+/// Whether the helper that makes room on `device` is the ramdisk of a
+/// 32-bit board, which only a patched iBSS starts: the round for it ends
+/// in kDFU from the device's own iOS or in pwned DFU mode from the user's
+/// board, never in plain DFU mode.
+pub fn ramdisk_needs_pwned(options: &Options, device: &Device) -> bool {
+    device.arm && device.routes.needs_pwned() && helper(options, device) == Some(Helper::Ramdisk)
+}
+
 /// Whether `device` can take a system on its whole disk, iPadOS erased
 /// ("Use the whole iPad instead", 8.1 to 8.21): only where iBSS starts it,
 /// since palera1n and checkra1n start nothing once iPadOS is gone (orchard#714:

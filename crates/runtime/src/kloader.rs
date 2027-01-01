@@ -169,13 +169,28 @@ fn kloader() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// What kDFU is entered for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// m1n1 follows, for this use.
+    M1n1(crate::ibss::ArmUse),
+    /// Apple's restore system follows, with the resize in it: no m1n1 is
+    /// chosen, and the iBSS is the restore system's firmware's, as the
+    /// iBEC sent after it is.
+    Ramdisk,
+}
+
 /// The board's patched iBSS for kloader: `fw build`'s `ibss.raw` (the
-/// decrypted iBSS with the chain's patches, signature checks off).
-pub fn ibss(executor: &Executor, board: &str) -> Result<Vec<u8>> {
+/// decrypted iBSS with the chain's patches, signature checks off), of the
+/// firmware that what follows (`after`) starts from.
+pub fn ibss(executor: &Executor, board: &str, after: After) -> Result<Vec<u8>> {
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(board)?;
     let store = Store::open(Some(executor.cache()))?;
-    let plan = boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?;
+    let plan = match after {
+        After::M1n1(_) => boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?,
+        After::Ramdisk => boot_firmware::Plan::restore(&catalog, &board)?,
+    };
     let images = plan.images(&board, &store, &Boot { chain: Some("iboot"), keys: None, im4m: None })?;
     let raw = pack::file(&images, "ibss.raw")?.to_vec();
     if !is_raw_arm_image(&raw) {
@@ -557,25 +572,27 @@ fn confirmed(ssh: &Ssh) -> Result<()> {
     Ok(())
 }
 
-pub fn enter(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate::ibss::ArmUse, password: Option<String>, say: &dyn Fn(&str)) -> Outcome {
-    match run(executor, udid, board, ecid, purpose, password, say) {
+pub fn enter(executor: &Executor, udid: &str, board: &str, ecid: &str, after: After, password: Option<String>, say: &dyn Fn(&str)) -> Outcome {
+    match run(executor, udid, board, ecid, after, password, say) {
         Ok(outcome) => outcome,
         Err(e) => Outcome::Failed(e.to_string()),
     }
 }
 
-fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate::ibss::ArmUse, password: Option<String>, say: &dyn Fn(&str)) -> Result<Outcome> {
+fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, after: After, password: Option<String>, say: &dyn Fn(&str)) -> Result<Outcome> {
     // What iOS confirmed before was for that try.
     orchard_formats::lwvm::allow_n42_release(None);
     say("Preparing the patched iBSS");
-    let ibss = ibss(executor, board)?;
+    let ibss = ibss(executor, board, after)?;
     // The m1n1 that follows kDFU, while the phone is still in iOS: without
     // one that starts on the board (and, for a launch, starts the installed
     // system) the phone would only wait in kDFU or m1n1.
-    say("Choosing m1n1");
-    crate::ibss::arm_m1n1_ready(executor, board, Some(ecid), purpose)?;
-    if let Some(from) = crate::ibss::chosen_m1n1() {
-        say(&format!("m1n1: {from}"));
+    if let After::M1n1(purpose) = after {
+        say("Choosing m1n1");
+        crate::ibss::arm_m1n1_ready(executor, board, Some(ecid), purpose)?;
+        if let Some(from) = crate::ibss::chosen_m1n1() {
+            say(&format!("m1n1: {from}"));
+        }
     }
     let kloader = kloader()?;
 

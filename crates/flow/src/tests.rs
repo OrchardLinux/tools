@@ -6599,6 +6599,28 @@ fn review_5_a_run_that_only_makes_room_never_installs() {
     assert_eq!((view.next, view.can_continue, view.can_make_room), (rules::Next::RoomFromDfu, true, false));
     let (flow, e) = steps_in(App::Installer, Flow { options: options.clone(), ..Flow::new() }, vec![Event::Started, seen(phone.clone(), UsbMode::PwnedDfu), Event::Continue]);
     assert!(matches!(flow.state, State::WaitingForIpados { .. }) && e.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))) && !e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{:?}: {e:?}", flow.state);
+    // Running iOS, it is never restarted into recovery mode for it: the
+    // user's board takes it into pwned DFU mode, and the ramdisk follows.
+    let ios = on(phone.clone(), "9.3.6");
+    let stick = Options { kloader: false, ..options.clone() };
+    for (options, ios) in [(options.clone(), ios.clone()), (stick.clone(), Device { routes: Routes { kdfu: true, ..ios.routes.clone() }, ..ios.clone() })] {
+        let (flow, e) = steps_in(App::Installer, Flow { options, ..Flow::new() }, vec![Event::Started, seen(ios.clone(), UsbMode::Normal), Event::Continue]);
+        assert!(matches!(flow.state, State::WaitPwned { why: Again::Prepare, failed: 0, left: false, .. }) && !e.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::EnterKdfu { .. })), "{:?}: {e:?}", flow.state);
+        let (flow, e) = steps_in(App::Installer, flow, vec![Event::Detached { id: ios.id.clone() }, seen(ios.clone(), UsbMode::PwnedDfu)]);
+        assert!(matches!(flow.state, State::WaitingForIpados { .. }) && e.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))) && !e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{:?}: {e:?}", flow.state);
+    }
+    // Where its own iOS takes it into kDFU and the Options allow it, that
+    // is the way there; the ramdisk follows, never the install.
+    let jailbroken = Device { routes: Routes { kdfu: true, ..ios.routes.clone() }, ..ios.clone() };
+    let (flow, e) = steps_in(App::Installer, Flow { options: options.clone(), ..Flow::new() }, vec![Event::Started, seen(jailbroken.clone(), UsbMode::Normal), Event::Continue]);
+    assert!(matches!(flow.state, State::EnteringKdfu { why: Again::Prepare, .. }), "{:?}", flow.state);
+    assert!(e.contains(&Effect::EnterKdfu { id: jailbroken.id.clone(), password: None }) && !e.iter().any(|e| matches!(e, Effect::EnterRecovery(_))), "{e:?}");
+    let (flow, e) = steps_in(App::Installer, flow, vec![Event::KdfuLaunched, Event::Detached { id: jailbroken.id.clone() }, seen(jailbroken.clone(), UsbMode::PwnedDfu)]);
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }) && e.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))) && !e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{:?}: {e:?}", flow.state);
+    // An install makes room the same way first (Continue), on both ways in.
+    let installs = Options { only_room: false, ..options.clone() };
+    let (flow, _) = steps_in(App::Installer, Flow { options: installs.clone(), ..Flow::new() }, vec![Event::Started, seen(jailbroken.clone(), UsbMode::Normal), Event::Continue]);
+    assert!(matches!(flow.state, State::EnteringKdfu { why: Again::Prepare, .. }), "{:?}", flow.state);
     // An install from there is the install, as before.
     assert_eq!(rules::found(App::Installer, &Options { only_room: false, ..options }, &phone, UsbMode::PwnedDfu, false).next, rules::Next::Install);
 }

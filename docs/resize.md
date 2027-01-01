@@ -221,10 +221,12 @@ for the device (iOS 8.4.1 on the iPhone 4s) with a program of ours in place of A
 kernel's own HFS resize moves the files, and the program writes the
 partition table. A passcode may be set.
 
-- **The device has to be in pwned DFU mode already.** No tool of ours
-  enters the boot ROM of these chips: a Pico with checkm8 does (as for
-  `orchard install` there). The command starts the ramdisk from there.
-  Starting from the device's running iOS is not there yet.
+- **The ramdisk starts from pwned DFU mode.** No tool of ours enters the
+  boot ROM of these chips: a Pico with checkm8 does (as for
+  `orchard install` there). Found running iOS, the device is waited for in
+  pwned DFU mode (`--no-kloader`), or taken into kDFU from its own
+  jailbroken iOS over SSH, as the install does there. The way through kDFU
+  has not been run on a device yet.
 - Sizes go in steps of the storage's chunks (32 MB on an iPhone 4s).
 - A resize that runs can't be cancelled: the kernel finishes it. A lost
   cable or a closed terminal doesn't stop it either.
