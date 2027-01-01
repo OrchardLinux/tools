@@ -27,6 +27,9 @@ const MAX_IMAGE: u64 = 64 << 20;
 const MAX_MANIFEST: u64 = 1 << 20;
 /// A 32-bit restore ramdisk; real ones are 20 to 60 MiB.
 const MAX_RAMDISK: u64 = 256 << 20;
+/// The inputs that are Apple's restore system in a board's firmware.
+const RESTORE_RAMDISK: &str = "RestoreRamDisk";
+const RESTORE_KERNEL: &str = "RestoreKernelCache";
 /// The program launchd starts in a 32-bit restore ramdisk, which drives
 /// Apple's restore. Ours takes its place (ramdisk/arm32/resize.c).
 pub const RESTORED: &str = "usr/local/bin/restored_external";
@@ -307,7 +310,31 @@ struct Stage {
 
 impl Plan {
     pub fn new(catalog: &Catalog, board: &Board, chain: Option<&str>) -> Result<Self> {
+        Self::of(catalog, board, chain, false)
+    }
+
+    /// The `iboot` chain of the firmware whose restore system the 32-bit
+    /// ramdisk route starts: the newest one of the board's that names it
+    /// (`RestoreRamDisk`, `RestoreKernelCache`). A board can have a newer
+    /// firmware beside it, which its install starts from.
+    pub fn restore(catalog: &Catalog, board: &Board) -> Result<Self> {
+        Self::of(catalog, board, Some("iboot"), true)
+    }
+
+    fn of(catalog: &Catalog, board: &Board, chain: Option<&str>, restore: bool) -> Result<Self> {
         let data = board.boot_data()?;
+        // The firmware a plain chain is made from: the newest, or the
+        // newest with a restore system.
+        let version = |f: &crate::catalog::Firmware| f.ipsw.version.split('.').map(|part| part.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+        let build = data
+            .firmware
+            .iter()
+            .filter(|(_, f)| !restore || [RESTORE_RAMDISK, RESTORE_KERNEL].iter().all(|name| f.inputs.contains_key(*name)))
+            .max_by_key(|(_, f)| version(f))
+            .map(|(build, _)| build);
+        if restore && build.is_none() {
+            return Err(Error::new(Code::NotFound, format!("the board data names no {RESTORE_RAMDISK} for the {}", board.name)).hint("update: orchard data update"));
+        }
         let chip = catalog.board_chip(board)?;
         // No chain named and none in the data (orchard's plain boot.json,
         // every board's now): the `iboot` chain, the one the ibss route
@@ -325,7 +352,7 @@ impl Plan {
             ("", "img3") => Some("iboot32patcher"),
             _ => None,
         };
-        let plain = match (chain, data.firmware.keys().next(), patcher) {
+        let plain = match (chain, build, patcher) {
             (Some("iboot"), Some(build), Some(patcher)) if !data.chains.contains_key("iboot") => {
                 let mut params = serde_json::Map::new();
                 if patcher == "cascadia-anchor" {
@@ -1110,6 +1137,30 @@ mod tests {
         let catalog = Catalog::open(dir.path()).unwrap();
         let board = catalog.board("x").unwrap();
         (dir, catalog, board)
+    }
+
+    /// A board with two firmwares and no chains of its own: the install's
+    /// iBoot is the newest one's, the ramdisk route's the newest one's that
+    /// names Apple's restore system.
+    #[test]
+    fn the_restore_system_is_the_newest_firmwares_that_names_it() {
+        let (dir, _, _) = catalog(r#"["iBSS", "iBEC"]"#, "img3");
+        let one = |build: &str, version: &str, restore: bool| {
+            let restore = if restore { r#","RestoreRamDisk":{"ipsw":{"zip":"r.dmg"}},"RestoreKernelCache":{"ipsw":{"zip":"k"}}"# } else { "" };
+            format!(r#""{build}":{{"version":"{version}","url":"https://e/{build}.ipsw","bytes":1,"sha256":"00","inputs":{{"iBSS":{{"ipsw":{{"zip":"s"}}}},"iBEC":{{"ipsw":{{"zip":"e"}}}}{restore}}}}}"#)
+        };
+        let write = |firmware: String| {
+            fs::write(dir.path().join("devices/x/boot.json"), format!(r#"{{"schema":2,"device":"Test1,1","firmware":{{{firmware}}}}}"#)).unwrap();
+            let catalog = Catalog::open(dir.path()).unwrap();
+            let board = catalog.board("x").unwrap();
+            (catalog, board)
+        };
+        let (catalog, board) = write([one("14G60", "10.3.3", false), one("9B206", "5.1.1", true), one("12H321", "8.4.1", true)].join(","));
+        assert_eq!(Plan::new(&catalog, &board, Some("iboot")).unwrap().firmware().build, "14G60");
+        assert_eq!(Plan::restore(&catalog, &board).unwrap().firmware().build, "12H321");
+        let (catalog, board) = write(one("14G60", "10.3.3", false));
+        let e = Plan::restore(&catalog, &board).map(|_| ()).unwrap_err();
+        assert_eq!(e.message, "the board data names no RestoreRamDisk for the x");
     }
 
     fn plan(stages: &str, image_format: &str, chain: &str) -> Result<()> {

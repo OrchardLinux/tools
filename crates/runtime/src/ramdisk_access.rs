@@ -124,7 +124,7 @@ pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: D
     let socket = Path::new(usbmux::SOCKET);
     if chip.image_format == "img3" {
         let program = executor.ramdisk_program_arm32(files)?;
-        let firmware = orchard_boards::boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?.firmware().clone();
+        let firmware = orchard_boards::boot_firmware::Plan::restore(&catalog, &board)?.firmware().clone();
         say(&format!("Apple's restore ramdisk of iOS {} ({})", firmware.version, firmware.build));
         let program = orchard_boards::ramdisk::Program { binary: &program, token: &token, trusted: &[], whole: None };
         save_token(executor.cache(), &device.id.0, &token)?;

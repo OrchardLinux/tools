@@ -17,7 +17,7 @@ fn main() {
     let catalog = Catalog::open(std::path::Path::new(data)).unwrap();
     let board = catalog.board(board).unwrap();
     let store = Store::open(None).unwrap();
-    let plan = Plan::new(&catalog, &board, Some("iboot")).unwrap();
+    let plan = Plan::restore(&catalog, &board).unwrap();
     let made = plan.img3_restore(&board, &store, None, &std::fs::read(program).unwrap(), token).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(1);

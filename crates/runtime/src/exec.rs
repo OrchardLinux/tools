@@ -917,7 +917,7 @@ impl Executor {
                 // iBoot is from too.
                 if catalog.board_chip(&entry)?.image_format == "img3" {
                     orchard_cache::note!("fetch ahead: Apple's restore system of the {}'s firmware", entry.name);
-                    return orchard_cache::http::while_needed(still_needed(), || orchard_boards::boot_firmware::Plan::new(&catalog, &entry, Some("iboot"))?.fetch_restore32(&entry, &store));
+                    return orchard_cache::http::while_needed(still_needed(), || orchard_boards::boot_firmware::Plan::restore(&catalog, &entry)?.fetch_restore32(&entry, &store));
                 }
                 let restore = crate::ramdisk_access::firmware(&catalog, &device)?;
                 orchard_cache::note!("fetch ahead: Apple's restore system of iOS {} ({})", restore.version, restore.build);

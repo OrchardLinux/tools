@@ -738,7 +738,7 @@ fn start_arm_ramdisk(session: &mut Session<Host>, catalog: &Catalog, board: &Boa
     if !bootargs.split(' ').any(|a| a == "rd=md0") || bootargs.contains("nand-enable-reformat") {
         return Err(Error::new(Code::InvalidInput, "ORCHARD_IBOOT32_BOOTARGS must name rd=md0 and must not have nand-enable-reformat"));
     }
-    let plan = boot_firmware::Plan::new(catalog, board, Some("iboot"))?.with_boot_args(&bootargs);
+    let plan = boot_firmware::Plan::restore(catalog, board)?.with_boot_args(&bootargs);
     let restore = match from {
         Restore32From::Firmware(program) => {
             say("Preparing Apple's restore system");
