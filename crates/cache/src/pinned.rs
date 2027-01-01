@@ -74,7 +74,9 @@ pub fn fetch(
     let place = files.join(pin.sha256);
     let there = || std::fs::metadata(&place).is_ok_and(|m| m.len() == pin.bytes);
     let reused = || Fetched { path: place.clone(), fetched: 0, kept: 0, took: Duration::ZERO };
-    if there() {
+    // Held from here on, so that nothing that keeps the cache within its
+    // limit deletes it while this command uses it (crate::downloads).
+    if there() && crate::downloads::hold(&place) {
         return Ok(Some(reused()));
     }
     let name = pin.url.rsplit('/').next().unwrap_or(pin.url);
@@ -84,7 +86,7 @@ pub fn fetch(
     else {
         return Ok(None);
     };
-    if there() {
+    if there() && crate::downloads::hold(&place) {
         return Ok(Some(reused()));
     }
     let partial = files.join(format!("{}.partial", pin.sha256));
@@ -151,6 +153,8 @@ pub fn fetch(
         let _ = std::fs::remove_file(&aside);
         fetched += pin.bytes;
     }
+    // Held before it gets its name: the file it becomes is never unheld.
+    crate::downloads::hold(&partial);
     std::fs::rename(&partial, &place)?;
     Ok(Some(Fetched { path: place, fetched, kept, took: started.elapsed() }))
 }

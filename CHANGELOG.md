@@ -19,6 +19,21 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   position, so it took the control interface for the data one. It now claims
   each by class, as the Odin and fastboot ports already do, so either order
   works.
+- Orchard's cache limit (20 GiB, `ORCHARD_CACHE_BUDGET_GB`) covers the
+  downloaded files too, not only the build cache: after each download, and
+  before each build, the least recently used go first, such as the root
+  images of older releases. A file a running command uses and a download in
+  progress always stay. `orchard cache ls` shows the downloads' size beside
+  the build cache's (`downloads_size` in `--json`).
+- A device that stops answering while it finishes the install (its last
+  steps after the system is written) is reported within two minutes, on every
+  device: "the install system stopped answering", in the terminal and the
+  installer app. On 64-bit devices the install waited for it without end.
+  A finishing step that runs for half an hour without ending is reported
+  too, and the run log says every minute which step the device is on.
+- `orchard install omarchy-a --channel dev` takes the system's `edge` channel
+  (and `edge` its `dev`) in a terminal too, in place of "Omarchy A has no dev
+  channel".
 - While the files that start the device download, the install says
   "Downloading boot files", in the terminal and the window.
 - An installed system's `ssh` name is its device's model: `ssh iphone-6s`,
@@ -503,6 +518,18 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- While iPadOS shrinks, the status line shows how long the current step has
+  run ("current step 35 s"). A shrink step that runs for 45 minutes without
+  finishing is reported as a failed split ("A shrink step has run for 45 min
+  without finishing. Restart your iPad, then try again."), in the window, the
+  terminal and the in-app installer, in place of "still working" without
+  end. Real steps take about 40 seconds; the largest one resize-apfs can
+  start ends within 27 minutes even on the slowest storage it has measured.
+- The shrink through Apple's restore ramdisk, which shrinks iPadOS in one
+  step, shows that step's time and is reported as failed once it runs past
+  a bound that grows with how much it shrinks: 45 minutes for up to 16 GiB
+  and as long again for every further 16 GiB (3 hours for 64 GiB). Before,
+  it said "still working" without end.
 - "Use the whole iPad instead" also stands where the storage isn't prepared
   yet, for an iPad whose storage can't be split.
 - The installer's run log no longer contains your Apple ID, its password or

@@ -41,7 +41,7 @@ pub fn problem(cx: &Cx) -> Option<End> {
     let answers = &cx.program.answers;
     // A channel the named system doesn't have.
     if let (Some(system), Some(wanted)) = (flow.systems.first().filter(|_| flow.only_system.is_some()), &answers.channel) {
-        if !system.channels.iter().any(|offer| offer.channel.name() == wanted) {
+        if orchard_flow::Channel::parse(wanted).and_then(|wanted| system.named(wanted)).is_none() {
             let names: Vec<&str> = system.channels.iter().map(|offer| offer.channel.name()).collect();
             return Some(End::Failed(Error::new(Code::InvalidInput, format!("{} has no channel {wanted}", system.name)).hint(format!("It has: {}", names.join(", ")))));
         }
@@ -77,5 +77,30 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
         }
         (_, Answer::Left) => Act::left(),
         _ => Act::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::flow_view::tests::program;
+    use super::super::flow_view::{Answers, Program};
+    use super::*;
+    use orchard_flow::{rules::Orchard, App, Channel, Flow, Offer, System};
+
+    /// tools#439: the flag's dev or edge is the system's channel of either name.
+    #[test]
+    fn the_flags_dev_and_edge_are_the_same_channel() {
+        let refused = |own: &[&str], asked: &str| {
+            let channels = own.iter().map(|name| Offer::new(Channel::parse(name).unwrap(), Orchard::Dev)).collect();
+            let system = System { id: "omarchy-a".into(), name: "Omarchy A".into(), formerly: Vec::new(), unavailable: Default::default(), channels };
+            let flow = Flow { only_system: Some("omarchy-a".into()), systems: vec![system], ..Flow::new() };
+            let program = Program { answers: Answers { channel: Some(asked.into()), ..Default::default() }, ..program(App::Installer) };
+            problem(&Cx { flow: &flow, program: &program, local: &Local::default() }).is_some()
+        };
+        assert!(!refused(&["stable", "edge"], "dev"));
+        assert!(!refused(&["stable", "dev"], "edge"));
+        // One it really lacks is still refused.
+        assert!(refused(&["stable", "edge"], "nightly"));
+        assert!(refused(&["stable"], "dev"));
     }
 }

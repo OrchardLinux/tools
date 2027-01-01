@@ -139,6 +139,9 @@ pub struct Operation {
     pub started_at: Option<f64>,
     #[serde(default)]
     pub last_confirmed_at: Option<f64>,
+    /// When the current step started.
+    #[serde(default)]
+    pub step_started_at: Option<f64>,
     /// The shrink step running (or run last).
     #[serde(default)]
     pub apfs_step: Option<ApfsStep>,
@@ -163,6 +166,9 @@ pub struct PlanBefore {
 #[serde(rename_all = "camelCase")]
 pub struct ApfsStep {
     pub target_bytes: i64,
+    /// The size the step started from: what it moves is the difference.
+    #[serde(default)]
+    pub from_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -199,8 +205,10 @@ impl Snapshot {
             target_bytes: bytes(plan.target_bytes),
             measured_bytes: bytes(op.observed_capacity_bytes.unwrap_or(before)),
             step_target_bytes: op.apfs_step.as_ref().map(|s| bytes(s.target_bytes)),
+            step_from_bytes: op.apfs_step.as_ref().and_then(|s| s.from_bytes).map(bytes),
             confirmed_at: here(op.last_confirmed_at),
             started_at: here(op.started_at),
+            step_started_at: here(op.step_started_at),
         })
     }
 }
@@ -579,9 +587,12 @@ const LOG_EVERY: Duration = Duration::from_secs(30);
 fn unknown_outcome(op: &Operation) -> Option<String> {
     (op.status == "unknown").then(|| {
         let why = op.message.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("The split stopped.");
-        format!("{why} Restart your iPad, then try again.")
+        format!("{why} {RESTART_AND_RETRY}")
     })
 }
+
+/// What a split whose outcome is unknown asks for.
+const RESTART_AND_RETRY: &str = "Restart your iPad, then try again.";
 
 /// The test switch that asks APFS for sizes below the minimum it reports.
 fn below_minimum() -> bool {
@@ -964,11 +975,26 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     // An older helper answers "unknown" until its first inspection
                     // after a restart turns it into the restart's message.
                     Some("unknown") if connected_at.elapsed() < UNKNOWN_GRACE => {}
-                    Some("stopped" | "unknown") => {
+                    status => {
+                        let op = snapshot.operation.as_ref();
+                        let progress = snapshot.progress(unix_now());
+                        // A step past the bound no real step reaches is stuck: the
+                        // split has failed, as one whose outcome is unknown.
+                        let stuck = progress.as_ref().and_then(|p| p.stuck(unix_now() as u64)).map(|why| format!("{why} {RESTART_AND_RETRY}"));
+                        let why = match (status, stuck) {
+                            (_, Some(stuck)) => stuck,
+                            (Some("stopped" | "unknown"), None) => {
+                                op.and_then(unknown_outcome).or_else(|| op.and_then(|o| o.message.clone())).unwrap_or_else(|| "The split stopped.".into())
+                            }
+                            (_, None) => {
+                                if let Some(progress) = progress {
+                                    let _ = events.send(named(&target, Event::SplitProgress(progress)));
+                                }
+                                return Ok(());
+                            }
+                        };
                         s.splitting = false;
                         split_pending = false;
-                        let op = snapshot.operation.as_ref();
-                        let why = op.and_then(unknown_outcome).or_else(|| op.and_then(|o| o.message.clone())).unwrap_or_else(|| "The split stopped.".into());
                         orchard_cache::note!("companion: split stopped: {why}");
                         // What stopped it is in the helper's log, and the device may
                         // restart next: its copy is taken first.
@@ -986,11 +1012,6 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         let fresh = s.client.snapshot()?;
                         s.layout = fresh.layout;
                         let _ = events.send(named(&target, read_by(&target, s.layout.flow_layout())));
-                    }
-                    _ => {
-                        if let Some(progress) = snapshot.progress(unix_now()) {
-                            let _ = events.send(named(&target, Event::SplitProgress(progress)));
-                        }
                     }
                 }
             }
@@ -1423,6 +1444,30 @@ mod tests {
         raw
     }
 
+    /// The ramdisk route's record (ramdisk/orchard-ramdisk.c, operation_write):
+    /// the whole shrink is one step, from plan.before, started at
+    /// stepStartedAt, and its bound grows with it.
+    #[test]
+    fn the_ramdisk_route_shrink_is_bounded_by_its_size() {
+        let gib = 1i64 << 30;
+        let before = 120 * gib;
+        let mut raw = snapshot();
+        raw["capturedAt"] = json!(786_000_100.5);
+        raw["operation"] = json!({
+            "id": "ramdisk", "status": "running", "message": null,
+            "plan": {"targetBytes": 56 * gib, "before": {"containerBytes": before}}, "observedCapacityBytes": 100 * gib,
+            "startedAt": 786_000_000.0, "lastConfirmedAt": 786_000_090.0,
+            "apfsStep": {"fromBytes": before, "targetBytes": 56 * gib}, "stepStartedAt": 786_000_030.0
+        });
+        let now = 1_765_000_000.;
+        let p = parse(raw).progress(now).unwrap();
+        assert_eq!((p.step_from_bytes, p.step_running_for(now as u64)), (Some(before as u64), Some(71)));
+        // 64 GiB in one call: 3 h, not 45 min.
+        assert_eq!(p.stuck_after(), 3 * 3600);
+        assert_eq!(p.stuck(now as u64 + 46 * 60), None);
+        assert_eq!(p.stuck(now as u64 + 3 * 3600).as_deref(), Some("A shrink step has run for 3 h 1 min without finishing."));
+    }
+
     #[test]
     fn a_running_shrink_reports_how_far_it_got() {
         let s = parse(running(Some(27_000_000_000)));
@@ -1436,6 +1481,14 @@ mod tests {
         assert_eq!(p.percent(), 39);
         assert_eq!(p.confirmed_ago(now as u64), Some(4));
         assert_eq!(p.running_for(now as u64), Some(720));
+        // Its step started 100.5 s before the snapshot: running, not stuck.
+        assert_eq!(p.step_running_for(now as u64), Some(101));
+        assert_eq!(p.stuck(now as u64), None);
+        // A step that started 46 minutes before it is stuck.
+        let mut raw = running(Some(27_000_000_000));
+        raw["operation"]["stepStartedAt"] = json!(786_000_100.5 - 46.0 * 60.);
+        let p = parse(raw).progress(now).unwrap();
+        assert_eq!(p.stuck(now as u64).as_deref(), Some("A shrink step has run for 46 min without finishing."));
     }
 
     #[test]
@@ -1448,12 +1501,12 @@ mod tests {
         raw["operation"]["plan"].as_object_mut().unwrap().remove("before");
         assert!(parse(raw).progress(1e9).is_none());
         let mut raw = running(Some(27_000_000_000));
-        for key in ["lastConfirmedAt", "startedAt", "apfsStep"] {
+        for key in ["lastConfirmedAt", "startedAt", "stepStartedAt", "apfsStep"] {
             raw["operation"].as_object_mut().unwrap().remove(key);
         }
         raw.as_object_mut().unwrap().remove("capturedAt");
         let p = parse(raw).progress(1e9).unwrap();
-        assert_eq!((p.confirmed_at, p.started_at, p.step_target_bytes), (None, None, None));
+        assert_eq!((p.confirmed_at, p.started_at, p.step_started_at, p.step_target_bytes), (None, None, None, None));
         // Finished, stopped, or growing: none.
         let mut raw = running(Some(20_000_000_000));
         raw["operation"]["status"] = json!("completed");

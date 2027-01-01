@@ -15,12 +15,35 @@ pub struct SplitProgress {
     pub measured_bytes: u64,
     /// The running step's target (apfsStep.targetBytes), while one runs.
     pub step_target_bytes: Option<u64>,
+    /// The size the running step started from (apfsStep.fromBytes): what
+    /// the step moves is the difference. The ramdisk route's one step is
+    /// the whole shrink, from plan.before.
+    pub step_from_bytes: Option<u64>,
     /// When the engine last confirmed the operation (lastConfirmedAt) and
     /// when it started (startedAt), in Unix seconds on this computer's
     /// clock: the device's own times, taken relative to the snapshot's.
     pub confirmed_at: Option<u64>,
     pub started_at: Option<u64>,
+    /// When the current step started (stepStartedAt), on the same clock.
+    pub step_started_at: Option<u64>,
 }
+
+/// How long one APFS shrink step may run before it counts as stuck: 45
+/// minutes. No step the engine starts comes near it. resize-apfs sizes each
+/// step to take about 40 s (`ShrinkSteps.targetCallSeconds`) and halves the
+/// next after one past 60 s. The largest step it can start moves 16 GiB
+/// (`maximumFallbackStepBytes`, a step without a space map; with one, at
+/// most 8 GiB, `maximumBudget`), and the slowest storage its code names
+/// moves 256 MiB in about 25 s (`firstBudget`), so 100 s per GiB: even a
+/// 16 GiB step there ends within 27 minutes. A step still running at 45
+/// minutes is stuck, not slow. A larger step (the ramdisk route shrinks
+/// the whole container in one APFSContainerResize call) gets the same time
+/// per byte: see [`SplitProgress::stuck_after`].
+pub const STEP_STUCK_SECONDS: u64 = 45 * 60;
+
+/// The largest step [`STEP_STUCK_SECONDS`] was measured against: 16 GiB,
+/// resize-apfs's `maximumFallbackStepBytes`.
+pub const LARGEST_STEP_BYTES: u64 = 16 << 30;
 
 impl SplitProgress {
     /// What the whole shrink releases.
@@ -69,6 +92,36 @@ impl SplitProgress {
     pub fn running_for(&self, now: u64) -> Option<u64> {
         self.started_at.map(|t| now.saturating_sub(t))
     }
+
+    /// Seconds the running shrink step has run, at NOW (Unix seconds):
+    /// only while one runs, a step whose target the measured size hasn't
+    /// reached yet. Between steps, and before the first, None.
+    pub fn step_running_for(&self, now: u64) -> Option<u64> {
+        let target = self.step_target_bytes?;
+        (target < self.measured_bytes).then_some(())?;
+        self.step_started_at.map(|t| now.saturating_sub(t))
+    }
+
+    /// Seconds the running step may run before it counts as stuck:
+    /// [`STEP_STUCK_SECONDS`] for a step of up to [`LARGEST_STEP_BYTES`],
+    /// and as long again for every further 16 GiB it moves (about 169 s per
+    /// GiB, against the 100 s per GiB of the slowest storage resize-apfs
+    /// names: the same margin). A step whose size isn't known gets 45 min.
+    pub fn stuck_after(&self) -> u64 {
+        let moved = match (self.step_from_bytes, self.step_target_bytes) {
+            (Some(from), Some(target)) => from.saturating_sub(target),
+            _ => 0,
+        };
+        let scaled = u128::from(moved) * u128::from(STEP_STUCK_SECONDS) / u128::from(LARGEST_STEP_BYTES);
+        STEP_STUCK_SECONDS.max(u64::try_from(scaled).unwrap_or(u64::MAX))
+    }
+
+    /// The step has run past [`SplitProgress::stuck_after`] at NOW: why the
+    /// split is given up ("A shrink step has run for 47 min without finishing.").
+    pub fn stuck(&self, now: u64) -> Option<String> {
+        let ran = self.step_running_for(now).filter(|&s| s >= self.stuck_after())?;
+        Some(format!("A shrink step has run for {} without finishing.", minutes_text(ran)))
+    }
 }
 
 /// Bytes as GB (10^9) with one decimal, without a trailing ".0": "12.4", "32".
@@ -99,12 +152,15 @@ pub fn ago_text(seconds: u64) -> String {
 }
 
 /// The splitting screen's status line: "still working · confirmed 4 s ago ·
-/// 12 min so far". Without the engine's times, `window_seconds` (how long
+/// current step 35 s · 12 min so far". Without the engine's times, `window_seconds` (how long
 /// the window has watched the split) stands in for how long it has run.
 pub fn liveness_text(progress: Option<&SplitProgress>, now: u64, window_seconds: u64) -> String {
     let mut parts = vec!["still working".to_owned()];
     if let Some(ago) = progress.and_then(|p| p.confirmed_ago(now)) {
         parts.push(format!("confirmed {} ago", ago_text(ago)));
+    }
+    if let Some(step) = progress.and_then(|p| p.step_running_for(now)) {
+        parts.push(format!("current step {}", ago_text(step)));
     }
     let ran = progress.and_then(|p| p.running_for(now)).unwrap_or(window_seconds);
     parts.push(format!("{} so far", minutes_text(ran)));
@@ -130,8 +186,10 @@ mod tests {
             target_bytes: 96 * GB,
             measured_bytes: 128 * GB - 12_400_000_000,
             step_target_bytes: Some(128 * GB - 14_500_000_000),
+            step_from_bytes: None,
             confirmed_at: Some(1_000_000),
             started_at: Some(1_000_000 - 12 * 60),
+            step_started_at: Some(1_000_000 - 31),
         }
     }
 
@@ -193,11 +251,48 @@ mod tests {
     #[test]
     fn the_status_line_takes_the_engine_times_or_the_window_timer() {
         let p = ipad();
-        assert_eq!(liveness_text(Some(&p), 1_000_004, 30), "still working · confirmed 4 s ago · 12 min so far");
-        let long = SplitProgress { confirmed_at: Some(2_000_000 - 2), started_at: Some(2_000_000 - 74 * 60), ..p };
-        assert_eq!(liveness_text(Some(&long), 2_000_000, 30), "still working · confirmed 2 s ago · 1 h 14 min so far");
+        assert_eq!(liveness_text(Some(&p), 1_000_004, 30), "still working · confirmed 4 s ago · current step 35 s · 12 min so far");
+        let long = SplitProgress { confirmed_at: Some(2_000_000 - 2), started_at: Some(2_000_000 - 74 * 60), step_started_at: Some(2_000_000 - 200), ..p };
+        assert_eq!(liveness_text(Some(&long), 2_000_000, 30), "still working · confirmed 2 s ago · current step 3 min · 1 h 14 min so far");
         assert_eq!(liveness_text(None, 0, 125), "still working · 2 min so far");
-        let unconfirmed = SplitProgress { confirmed_at: None, started_at: None, ..p };
+        // Between two steps (the last one confirmed): no step time.
+        let between = SplitProgress { step_target_bytes: Some(p.measured_bytes), ..p };
+        assert_eq!(liveness_text(Some(&between), 1_000_004, 30), "still working · confirmed 4 s ago · 12 min so far");
+        let unconfirmed = SplitProgress { confirmed_at: None, started_at: None, step_started_at: None, ..p };
         assert_eq!(liveness_text(Some(&unconfirmed), 1_000_000, 60), "still working · 1 min so far");
+    }
+
+    #[test]
+    fn a_step_past_the_bound_is_stuck_and_only_a_running_one() {
+        let p = ipad();
+        let start = p.step_started_at.unwrap();
+        assert_eq!(p.stuck(start + STEP_STUCK_SECONDS - 1), None);
+        assert_eq!(p.stuck(start + 47 * 60).as_deref(), Some("A shrink step has run for 47 min without finishing."));
+        // Confirmed (measured at its target), or no step yet, or no start time: never.
+        let between = SplitProgress { step_target_bytes: Some(p.measured_bytes), ..p };
+        assert_eq!(between.stuck(start + 5 * 3600), None);
+        let before_first = SplitProgress { step_target_bytes: None, ..p };
+        assert_eq!(before_first.stuck(start + 5 * 3600), None);
+        let older = SplitProgress { step_started_at: None, ..p };
+        assert_eq!(older.stuck(start + 5 * 3600), None);
+    }
+
+    #[test]
+    fn the_bound_grows_with_what_the_step_moves() {
+        const GIB: u64 = 1 << 30;
+        let p = ipad();
+        // A step of unknown size, or of up to 16 GiB (every resize-apfs
+        // step): 45 min.
+        assert_eq!(p.stuck_after(), STEP_STUCK_SECONDS);
+        let step = |from: u64, target: u64| SplitProgress { step_from_bytes: Some(from), step_target_bytes: Some(target), measured_bytes: from, ..p };
+        assert_eq!(step(120 * GIB, 104 * GIB).stuck_after(), STEP_STUCK_SECONDS);
+        assert_eq!(step(120 * GIB, 118 * GIB).stuck_after(), STEP_STUCK_SECONDS);
+        // The ramdisk route's one call for a whole 64 GiB shrink: 3 h, the
+        // same time per byte.
+        let whole = step(120 * GIB, 56 * GIB);
+        assert_eq!(whole.stuck_after(), 4 * STEP_STUCK_SECONDS);
+        let start = whole.step_started_at.unwrap();
+        assert_eq!(whole.stuck(start + 3 * 3600 - 1), None);
+        assert_eq!(whole.stuck(start + 3 * 3600).as_deref(), Some("A shrink step has run for 3 h 0 min without finishing."));
     }
 }

@@ -574,7 +574,7 @@ fn interrupted(before: u64, target: u64, total: u64) -> Vec<(f32, Event)> {
     let mut script: Vec<(f32, Event)> = (0..=10u64)
         .map(|i| {
             let measured = before - (before - at) * i / 10;
-            (0.1 * i as f32, Event::SplitProgress(orchard_flow::SplitProgress { before_bytes: before, target_bytes: target, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None }))
+            (0.1 * i as f32, Event::SplitProgress(orchard_flow::SplitProgress { before_bytes: before, target_bytes: target, measured_bytes: measured, step_target_bytes: None, step_from_bytes: None, confirmed_at: None, started_at: None, step_started_at: None }))
         })
         .collect();
     let record = orchard_flow::SplitRecord { running: true, interrupted: false, approved_apfs_bytes: target, splittable_bytes: total, apfs_bytes: at, step: Some((2, 10, before, at)), restarts: 0, route: None };
@@ -898,7 +898,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                         RESIZED.store(ipados_bytes, std::sync::atomic::Ordering::Relaxed);
                         for i in 0..=50u64 {
                             let measured = if before > ipados_bytes { before - (before - ipados_bytes) * i / 50 } else { ipados_bytes };
-                            let progress = orchard_flow::SplitProgress { before_bytes: before, target_bytes: ipados_bytes, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None };
+                            let progress = orchard_flow::SplitProgress { before_bytes: before, target_bytes: ipados_bytes, measured_bytes: measured, step_target_bytes: None, step_from_bytes: None, confirmed_at: None, started_at: None, step_started_at: None };
                             due.push((at(0.1 * i as f32), Event::SplitProgress(progress)));
                         }
                         due.push((at(5.2), Event::SplitFinished { ok: true }));
@@ -920,7 +920,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                     RESIZED.store(apfs_bytes, std::sync::atomic::Ordering::Relaxed);
                     for i in 0..=30u64 {
                         let measured = from - from.saturating_sub(apfs_bytes) * i / 30;
-                        let progress = orchard_flow::SplitProgress { before_bytes: from, target_bytes: apfs_bytes, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None };
+                        let progress = orchard_flow::SplitProgress { before_bytes: from, target_bytes: apfs_bytes, measured_bytes: measured, step_target_bytes: None, step_from_bytes: None, confirmed_at: None, started_at: None, step_started_at: None };
                         due.push((at(0.1 * i as f32), Event::SplitProgress(progress)));
                     }
                     due.push((at(3.2), Event::SplitFinished { ok: true }));
@@ -968,8 +968,10 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
                             target_bytes: target,
                             measured_bytes: measured,
                             step_target_bytes: Some(step.max(target)),
+                            step_from_bytes: None,
                             confirmed_at: Some(now + ran.saturating_sub(4)),
                             started_at: Some(now),
+                            step_started_at: Some(now + ran),
                         };
                         if before > target && std::env::var("ORCHARD_DEMO_SPLIT").as_deref() == Ok("held") {
                             let measured = before - (before - target) * 31 / 80;
