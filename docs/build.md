@@ -246,10 +246,11 @@ against) and a board's layer (its external modules).
 ## Space
 
 A build refuses to start below 10 GB free (`ORCHARD_MIN_FREE_GB`). Before
-it starts it deletes least recently used entries until the build cache fits
-its limit of 20 GiB (`ORCHARD_CACHE_BUDGET_GB`): older components, work
-directories and kernel trees without local edits, never the newest of each,
-and what interrupted builds left.
+it starts it deletes least recently used entries until the build cache and the
+downloaded files together fit their limit of 20 GiB
+(`ORCHARD_CACHE_BUDGET_GB`): older components, work directories and kernel
+trees without local edits, never the newest of each, what interrupted builds
+left, and downloads no running command uses ([cache.md](cache.md)).
 
 ## Several builds, and Ctrl-C
 

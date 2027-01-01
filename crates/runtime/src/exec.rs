@@ -1460,6 +1460,9 @@ impl Executor {
         };
         if got.fetched > 0 {
             orchard_cache::note!("{}", download_timing(&receipt.url, got.fetched, got.kept, got.took));
+            // What older releases left goes, least recently used first, so
+            // the cache keeps its limit (what this run holds stays).
+            orchard_cache::downloads::keep_within(&self.cache, &|line| orchard_cache::note!("{line}"));
         }
         Ok(got.path)
     }
@@ -1473,7 +1476,11 @@ impl Executor {
             return Ok(());
         }
         let pin = orchard_cache::pinned::Pin { url: &receipt.url, bytes: receipt.bytes, sha256: &receipt.sha256 };
-        orchard_cache::pinned::fetch(&pin, &self.cache.join("files"), TIMEOUT, &mut |_| {}, needed, &|line| orchard_cache::note!("{line}")).map(drop)
+        let got = orchard_cache::pinned::fetch(&pin, &self.cache.join("files"), TIMEOUT, &mut |_| {}, needed, &|line| orchard_cache::note!("{line}"))?;
+        if got.is_some_and(|got| got.fetched > 0) {
+            orchard_cache::downloads::keep_within(&self.cache, &|line| orchard_cache::note!("{line}"));
+        }
+        Ok(())
     }
 }
 

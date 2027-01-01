@@ -63,6 +63,11 @@ pub fn fetch(cache: &Path, receipt: &Receipt, go: &dyn Fn() -> bool, got: &dyn F
         got(done.saturating_sub(reported));
         reported = done;
     }, go, &|line| eprintln!("{line}"))?;
+    // What older releases left goes, least recently used first, so the
+    // cache keeps its limit (what this run holds stays).
+    if fetched.as_ref().is_some_and(|f| f.fetched > 0) {
+        orchard_cache::downloads::keep_within(cache, &|line| eprintln!("{line}"));
+    }
     Ok(fetched.map(|f| f.path))
 }
 

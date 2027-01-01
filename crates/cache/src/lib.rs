@@ -1,6 +1,7 @@
 //! What every layer above USB shares: the one error type, the on-disk
 //! store, byte-range sources, HTTPS downloads, and the lock on a device.
 pub mod component;
+pub mod downloads;
 pub mod error;
 pub mod guard;
 pub mod http;

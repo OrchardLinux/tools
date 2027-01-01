@@ -1,20 +1,20 @@
 //! Looking after the build cache: what is in it, removing entries, and
 //! keeping it within its size limit.
 //!
-//! Before a build the least recently used entries are deleted until the
-//! build cache fits its limit. Only what can be made again goes: older
-//! component entries and work directories, and kernel trees without local
-//! edits. The newest entry of each component and work recipe and the newest
-//! kernel tree always stay.
+//! Before a build the least recently used entries are deleted until
+//! Orchard's cache, the build cache and the downloaded files together, fits
+//! its limit. Only what can be made again goes: older component entries and
+//! work directories, kernel trees without local edits, and downloaded files
+//! (fetched again when needed; never one a running command holds, nor a
+//! download in progress: orchard_cache::downloads). The newest entry of each
+//! component and work recipe and the newest kernel tree always stay.
 use crate::{invalid, sources};
 use orchard_cache::component::{free_space, on_disk, records, try_lock, Components, Entry, INPUTS};
+use orchard_cache::downloads::{self, Download};
 use orchard_cache::{Code, Context, Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// GiB the build cache may use; `ORCHARD_CACHE_BUDGET_GB` changes it, 0
-/// turns the limit off.
-const BUDGET_GB: f64 = 20.0;
 /// GB a build needs free; `ORCHARD_MIN_FREE_GB` changes it, 0 turns the
 /// check off.
 const MIN_FREE_GB: f64 = 10.0;
@@ -31,9 +31,10 @@ pub fn min_free() -> f64 {
     setting("ORCHARD_MIN_FREE_GB", MIN_FREE_GB)
 }
 
-/// Bytes the build cache may use.
+/// Bytes Orchard's cache may use, the build cache and the downloaded files
+/// together (`ORCHARD_CACHE_BUDGET_GB`, 20 GiB; 0: no limit).
 pub fn budget() -> u64 {
-    (setting("ORCHARD_CACHE_BUDGET_GB", BUDGET_GB) * (1u64 << 30) as f64) as u64
+    downloads::budget()
 }
 
 /// A size as people read it.
@@ -373,21 +374,30 @@ pub fn prune(cache: &Components, keep: usize, say: &dyn Fn(&str)) -> Result<u64>
     Ok(before.saturating_sub(after))
 }
 
-/// Deletes least recently used entries until the build cache fits in
-/// `limit` bytes; 0 is no limit. Never waits for a running build: what it
-/// uses is skipped. Returns the bytes still in use.
+/// What [`fit`] may delete.
+enum Candidate {
+    Entry(PathBuf),
+    Tree(PathBuf),
+    Download(Download),
+}
+
+/// Deletes least recently used entries and downloaded files until Orchard's
+/// cache (the build cache and the downloads together) fits in `limit`
+/// bytes; 0 is no limit. Never waits for a running build: what it uses is
+/// skipped, as is a download a running command holds. Returns the bytes
+/// still in use.
 pub fn fit(cache: &Components, limit: u64, say: &dyn Fn(&str)) -> u64 {
     let idle = cache.try_lock().ok().flatten();
     if idle.is_some() {
         sweep(cache);
     }
-    let start = usage(cache);
+    let total = |cache: &Components| usage(cache) + downloads::usage(cache.root());
+    let start = total(cache);
     if limit == 0 || start <= limit {
         return start;
     }
     let mut used = start;
-    // (last use, path, label, whether it is a kernel tree)
-    let mut candidates: Vec<(SystemTime, PathBuf, String, bool)> = Vec::new();
+    let mut candidates: Vec<(SystemTime, String, Candidate)> = Vec::new();
     if idle.is_some() {
         // Component entries and work directories, all but the newest of each.
         for (rows, kind) in [(cache.entries(), ""), (cache.work_entries(), "work ")] {
@@ -398,9 +408,8 @@ pub fn fit(cache: &Components, limit: u64, say: &dyn Fn(&str)) -> u64 {
                 if !newest {
                     candidates.push((
                         entry.used,
-                        entry.path.clone(),
                         format!("{kind}{}/{}", entry.name, short(&entry.key)),
-                        false,
+                        Candidate::Entry(entry.path.clone()),
                     ));
                 }
             }
@@ -414,21 +423,25 @@ pub fn fit(cache: &Components, limit: u64, say: &dyn Fn(&str)) -> u64 {
     {
         candidates.push((
             tree.used,
-            tree.path.clone(),
             format!("kernel tree {}", name_of(&tree.path)),
-            true,
+            Candidate::Tree(tree.path.clone()),
         ));
     }
+    for download in downloads::listed(&cache.root().join("files")) {
+        let label = format!("download {}", short(&name_of(&download.path)));
+        candidates.push((download.used, label, Candidate::Download(download)));
+    }
     candidates.sort_by_key(|candidate| candidate.0);
-    for (_, path, label, tree) in candidates {
+    for (_, label, candidate) in candidates {
         if used <= limit {
             break;
         }
-        let size = on_disk(&path);
-        // A kernel tree in use by a build is locked; it is skipped.
-        let removed = match tree {
-            true => remove_tree(&path),
-            false => std::fs::remove_dir_all(&path).is_ok(),
+        // A kernel tree in use by a build is locked, a download in use is
+        // held: either is skipped.
+        let (size, removed) = match &candidate {
+            Candidate::Tree(path) => (on_disk(path), remove_tree(path)),
+            Candidate::Entry(path) => (on_disk(path), std::fs::remove_dir_all(path).is_ok()),
+            Candidate::Download(download) => (download.size, downloads::remove(download)),
         };
         if removed {
             used = used.saturating_sub(size);
@@ -442,10 +455,10 @@ pub fn fit(cache: &Components, limit: u64, say: &dyn Fn(&str)) -> u64 {
         cache.remove_unshared();
         remove_unused_patches(cache);
     }
-    let used = usage(cache);
+    let used = total(cache);
     if used < start {
         say(&format!(
-            "Freed {}; the build cache uses {} of its {} limit",
+            "Freed {}; Orchard's cache uses {} of its {} limit",
             human(start - used),
             human(used),
             human(limit)
@@ -465,7 +478,7 @@ pub fn fit(cache: &Components, limit: u64, say: &dyn Fn(&str)) -> u64 {
             ),
         };
         say(&format!(
-            "The build cache uses {}, over its {} limit{note}. See orchard cache ls; ORCHARD_CACHE_BUDGET_GB changes the limit",
+            "Orchard's cache uses {}, over its {} limit{note}. See orchard cache ls; ORCHARD_CACHE_BUDGET_GB changes the limit",
             human(used),
             human(limit)
         ));
@@ -614,6 +627,36 @@ mod tests {
         entry(&cache, "kernel", "more", 4000, 5);
         fit(&cache, 0, &quiet);
         assert_eq!(cache.entries().len(), 3);
+    }
+
+    #[test]
+    fn downloads_count_and_go_least_recently_used_first_unless_held() {
+        let (_dir, cache) = cache();
+        let old = entry(&cache, "kernel", "old", 4000, 3);
+        let new = entry(&cache, "kernel", "new", 4000, 1);
+        let files = cache.root().join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let download = |name: &str, age: u64| {
+            let path = files.join(name);
+            std::fs::write(&path, vec![7u8; 8000]).unwrap();
+            let at = SystemTime::now() - Duration::from_secs(age * 3600);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+            path
+        };
+        let oldest = download(&"a".repeat(64), 9);
+        let held = download(&"b".repeat(64), 8);
+        let recent = download(&"c".repeat(64), 0);
+        assert!(orchard_cache::downloads::hold(&held));
+        // Over by what the oldest download and the older kernel entry take:
+        // those two go, the held download is skipped.
+        let start = usage(&cache) + orchard_cache::downloads::usage(cache.root());
+        let limit = start - on_disk(&oldest) - on_disk(&old);
+        assert!(usage(&cache) <= limit, "the build cache alone fits");
+        fit(&cache, limit, &quiet);
+        assert!(!oldest.exists(), "the least recently used download goes first");
+        assert!(held.exists(), "a held download stays");
+        assert!(!old.exists(), "then the older kernel entry");
+        assert!(new.exists() && recent.exists());
     }
 
     #[test]

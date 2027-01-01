@@ -54,8 +54,9 @@ nothing itself, so a payload's format is its producer's.
   it. A kernel tree has its own lock, the one `kernel/build` takes.
 - **Space**: a build refuses to start below 10 GB free
   (`ORCHARD_MIN_FREE_GB`) and first deletes least recently used entries
-  until the build cache fits 20 GiB (`ORCHARD_CACHE_BUDGET_GB`): older
-  components and work directories and kernel trees without local edits,
+  until the build cache and the downloaded files together fit 20 GiB
+  (`ORCHARD_CACHE_BUDGET_GB`): older components and work directories,
+  kernel trees without local edits and downloads no running command holds,
   never the newest of each.
 - **Output**: producers print to stderr; the result is one document on
   stdout. A failed producer gives the error code `build`, with a hint when
