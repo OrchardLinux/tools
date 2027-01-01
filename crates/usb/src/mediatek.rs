@@ -416,8 +416,24 @@ mod linux {
             .find(|info| crate::Mode::from_ids(info.vendor_id(), info.product_id()) == Some(device.mode) && location(info) == device.location)
             .ok_or_else(|| Fault::new(Kind::Disconnected, format!("nothing in {} mode at {}", device.mode.as_str(), device.location)))?;
         let opened = crate::error::open_device(&info)?;
-        let control = opened.detach_and_claim_interface(0).wait()?;
-        let data = opened.detach_and_claim_interface(1).wait()?;
+        // Most MediaTek download ports list the CDC control interface first
+        // (interface 0) and the data interface (class 0x0a, the bulk
+        // endpoints) second, but the Fire TV Stick (tank) preloader reverses
+        // them. Pick each interface by its class, not its position, so either
+        // order works.
+        const CDC_DATA: u8 = 0x0a;
+        let data_number = info
+            .interfaces()
+            .find(|i| i.class() == CDC_DATA)
+            .map(|i| i.interface_number())
+            .ok_or_else(|| Fault::unexpected("no CDC data interface"))?;
+        let control_number = info
+            .interfaces()
+            .map(|i| i.interface_number())
+            .find(|&n| n != data_number)
+            .unwrap_or(if data_number == 0 { 1 } else { 0 });
+        let control = opened.detach_and_claim_interface(control_number).wait()?;
+        let data = opened.detach_and_claim_interface(data_number).wait()?;
         let endpoint = |input: bool| {
             data.descriptor()
                 .and_then(|d| d.endpoints().find(|e| e.transfer_type() == TransferType::Bulk && (e.address() & 0x80 != 0) == input).map(|e| e.address()))

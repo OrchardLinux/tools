@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard run` on the Fire TV Stick (tank) stopped with "the CDC data
+  interface has no bulk endpoints". Its preloader lists the two USB download
+  interfaces in the reverse of the usual order, and Orchard claimed them by
+  position, so it took the control interface for the data one. It now claims
+  each by class, as the Odin and fastboot ports already do, so either order
+  works.
 - While the files that start the device download, the install says
   "Downloading boot files", in the terminal and the window.
 - An installed system's `ssh` name is its device's model: `ssh iphone-6s`,
