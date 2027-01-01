@@ -1348,15 +1348,29 @@ static void serve_computer(void)
 	a.sin_family = AF_INET;
 	a.sin_port = htons(1082);
 	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	int bound = bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1);
+	int bound = bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 8);
 	say("port 1082 for the computer: %s", bound ? strerror(errno) : "listening");
 	for (;;) {
 		int c = bound ? -1 : accept(s, 0, 0);
+		/* Those that have hung up. */
+		while (waitpid(-1, 0, WNOHANG) > 0)
+			;
 		if (c < 0) {
-			sleep(60);
+			sleep(bound ? 60 : 1);
 			continue;
 		}
-		serve(c, c);
+		/* Each connection by itself: the computer keeps one open and asks
+		 * on a second one whether this is the ramdisk, and one that waited
+		 * its turn behind the first was taken for iOS (iPhone 4s,
+		 * 2027-01-01). What a resize is doing is in shared memory. */
+		pid_t child = fork();
+		if (child == 0) {
+			close(s);
+			serve(c, c);
+			_exit(0);
+		}
+		if (child < 0)
+			serve(c, c);
 		close(c);
 	}
 }
