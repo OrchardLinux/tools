@@ -151,13 +151,15 @@ pub struct Brom {
     pub boot_arguments: u32,
 }
 
-/// How the `mediatek-brom` route starts a board's preloader, from
-/// `mediatek.toml` beside its `device.toml`.
+/// How the `mediatek-brom` route starts a board's preloader, and where the
+/// board's peripheral firmware lies, from `mediatek.toml` beside its
+/// `device.toml`. A board on another route names only the firmware.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mediatek {
     pub schema: u32,
-    pub preloader: Preloader,
+    #[serde(default)]
+    pub preloader: Option<Preloader>,
     #[serde(default, rename = "patch")]
     pub patches: Vec<Patch>,
     /// Firmware for the board's peripherals, from the maker's update too.
@@ -174,6 +176,10 @@ pub struct UpdateFirmware {
     pub url: String,
     pub size: u64,
     pub member: String,
+    /// How the member is compressed where its format is not raw: `brotli`
+    /// (Android's `.new.dat.br`), inflated before the offsets are counted.
+    #[serde(default)]
+    pub compression: Option<String>,
     #[serde(rename = "file")]
     pub files: Vec<UpdateFile>,
 }
@@ -837,17 +843,24 @@ impl Board {
         boot_data(&text).context(path.display())
     }
 
-    /// How the `mediatek-brom` route starts the board's preloader, from
-    /// `mediatek.toml`.
+    /// How the `mediatek-brom` route starts the board's preloader, and the
+    /// firmware from its maker's update, from `mediatek.toml`.
     pub fn mediatek(&self) -> Result<Mediatek> {
         let path = self.dir.join("mediatek.toml");
         if !path.is_file() {
-            return Err(Error::new(Code::NotFound, "the board's data has no mediatek.toml for the mediatek-brom route").context(&self.name));
+            return Err(Error::new(Code::NotFound, "the board's data has no mediatek.toml").context(&self.name));
         }
         let text = std::fs::read_to_string(&path).context(path.display())?;
         let data: Mediatek = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
         if data.schema != 1 {
             return Err(Error::new(Code::Format, format!("schema {} is newer than this orchard reads", data.schema)).context(path.display()));
+        }
+        for update in data.firmware.iter() {
+            if let Some(compression) = &update.compression {
+                if compression != "brotli" {
+                    return Err(Error::new(Code::Format, format!("firmware compression {compression} is not one orchard reads")).context(path.display()));
+                }
+            }
         }
         for file in data.firmware.iter().flat_map(|f| &f.files) {
             let safe = file.destination.strip_prefix("lib/firmware/").is_some_and(|rest| !rest.is_empty() && rest.split('/').all(|p| !p.is_empty() && p != "." && p != ".."));
@@ -1668,6 +1681,30 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn mediatek_data_may_name_firmware_without_a_preloader() {
+        let (root, catalog) = sample();
+        let file = root.path().join("devices/x1/mediatek.toml");
+        let firmware = |compression: &str| {
+            format!(
+                "schema = 1\n[firmware]\nurl = \"https://example.org/update.bin\"\nsize = 10\nmember = \"vendor.new.dat.br\"\ncompression = \"{compression}\"\n\
+                 [[firmware.file]]\ndestination = \"lib/firmware/x.bin\"\nfrom = \"/vendor/firmware/x.bin\"\noffset = 0\nbytes = 1\nsha256 = \"aa\"\n"
+            )
+        };
+        fs::write(&file, firmware("brotli")).unwrap();
+        let data = catalog.board("x1").unwrap().mediatek().unwrap();
+        assert_eq!(data.preloader, None);
+        assert_eq!(
+            data.firmware.unwrap().compression.as_deref(),
+            Some("brotli")
+        );
+        fs::write(&file, firmware("zstd")).unwrap();
+        assert_eq!(
+            catalog.board("x1").unwrap().mediatek().unwrap_err().code,
+            Code::Format
+        );
     }
 
     #[test]

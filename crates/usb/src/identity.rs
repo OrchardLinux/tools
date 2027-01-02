@@ -119,8 +119,9 @@ pub fn classify(vendor: u16, product: u16) -> Option<(Mode, Option<System>)> {
         (M1N1_VID, M1N1_PID) => Some((Mode::M1n1, None)),
         (MEDIATEK_VID, 0x0003) => Some((Mode::Brom, None)),
         (MEDIATEK_VID, 0x2000) => Some((Mode::Preloader, None)),
-        // Google's id, which CAF lk and lk2nd keep for fastboot.
-        (0x18d1, 0xd00d) => Some((Mode::Fastboot, None)),
+        // Google's ids for fastboot: CAF lk and lk2nd keep 0xd00d; U-Boot on
+        // MediaTek tablets (amazon-onyx) uses 0x4ee0.
+        (0x18d1, 0xd00d | 0x4ee0) => Some((Mode::Fastboot, None)),
         // Samsung's download mode, as Heimdall finds it (BridgeManager.h,
         // kPidGalaxyS2: the id download mode has kept since).
         (SAMSUNG_VID, 0x685d) => Some((Mode::SamsungDownload, None)),
@@ -290,6 +291,8 @@ mod tests {
         assert_eq!(Mode::from_ids(0x1209, 0x316d), Some(Mode::M1n1));
         assert_eq!(Mode::from_ids(0x05ac, 0x12a8), Some(Mode::Normal));
         assert_eq!(Mode::from_ids(0x05ac, 0x12b0), None);
+        assert_eq!(Mode::from_ids(0x18d1, 0xd00d), Some(Mode::Fastboot));
+        assert_eq!(Mode::from_ids(0x18d1, 0x4ee0), Some(Mode::Fastboot));
     }
 
     #[test]

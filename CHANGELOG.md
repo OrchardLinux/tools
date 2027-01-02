@@ -346,6 +346,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   `orchard run --bare --u-boot DIR` builds U-Boot and puts it on the phone in
   Samsung's download mode, after your approval; `orchard run` then starts Linux
   from RAM and `orchard install` installs a system the phone starts by itself.
+- Amazon Fire HD 8 / HD 8 Plus (2020, `onyx`) starts Linux through U-Boot's
+  fastboot, which is recognized by its USB id `18d1:4ee0` and its
+  `product=amazon-onyx`; its MT6631 Wi-Fi/Bluetooth and Goodix touch firmware
+  comes from Amazon's Fire OS update, inflated from Brotli as needed, and a
+  board that starts another way needs no preloader in `mediatek.toml`.
 - `orchard kernel update --kernel TREE` replaces an installed system's own
   kernel with one built from a kernel tree and keeps everything else. If the
   new one can't be put in place, the old one goes back.

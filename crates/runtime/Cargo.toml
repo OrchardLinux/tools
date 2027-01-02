@@ -19,6 +19,7 @@ orchard-inapp = { path = "../inapp" }
 orchard-remote.workspace = true
 sha2.workspace = true
 flate2.workspace = true
+brotli-decompressor.workspace = true
 toml.workspace = true
 serde_json.workspace = true
 serde.workspace = true
